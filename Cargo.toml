@@ -9,6 +9,7 @@ default-members = ["crates/highball-core", "crates/highball"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
+license = "MIT"
 
 [workspace.dependencies]
 highball-core = { path = "crates/highball-core" }

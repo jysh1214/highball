@@ -7,6 +7,8 @@ name = "highball"
 description = "A breadboard hardware simulator you can script"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
 dynamic = ["version"]
 
 [dependency-groups]

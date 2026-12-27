@@ -4,6 +4,7 @@ description = "Breadboard model, netlist compiler and digital simulation engine 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 serde.workspace = true
