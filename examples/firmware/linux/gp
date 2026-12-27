@@ -1,0 +1,24 @@
+#!/bin/sh
+# Work one of the computer's pins from a shell.
+#
+#   gp 3        read GP3: prints 0 or 1
+#   gp 3 1      drive GP3 high (gp 3 0: low)
+#   gp 3 in     let GP3 go, to be an input again
+#
+# Linux numbers the pins from wherever it put the chip: GP0 is the chip's
+# base, GP1 the one after.
+if [ $# -lt 1 ] || [ "$1" -gt 15 ] 2>/dev/null; then
+    echo "usage: gp PIN [0|1|in]   (PIN is 0 to 15)" >&2
+    exit 2
+fi
+base=$(cat /sys/class/gpio/gpiochip*/base)
+line=$((base + $1))
+pin=/sys/class/gpio/gpio$line
+[ -d $pin ] || echo $line > /sys/class/gpio/export
+case ${2:-} in
+"") cat $pin/value ;;
+0) echo low > $pin/direction ;;
+1) echo high > $pin/direction ;;
+in) echo in > $pin/direction ;;
+*) echo "gp: $2 is not 0, 1 or in" >&2; exit 2 ;;
+esac

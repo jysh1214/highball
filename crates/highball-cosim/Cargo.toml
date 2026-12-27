@@ -1,0 +1,13 @@
+[package]
+name = "highball-cosim"
+description = "Runs the processors of highball's computer modules in the Spike RISC-V simulator, in step with the board"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+include = ["src/**", "spike/**", "Cargo.toml"]
+
+[dependencies]
+highball-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

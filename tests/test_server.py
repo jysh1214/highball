@@ -17,6 +17,7 @@ import urllib.request
 import pytest
 
 import highball as hb
+import machines
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 example = runpy.run_path(str(ROOT / "examples" / "nand_led.py"))
@@ -345,3 +346,83 @@ def test_chip_command(binary, tmp_path):
     bad = subprocess.run([str(binary), "chip", str(wrong)], capture_output=True, text=True)
     assert bad.returncode == 1
     assert "FAIL" in bad.stdout and "Y7_n is 0, expected 1" in bad.stdout
+
+
+def get(url: str, headers: dict | None = None) -> tuple[int, dict, bytes]:
+    """A GET that reports refusals too: (status, headers by lower-case name, body)."""
+    request = urllib.request.Request(url, headers=headers or {})
+    lower = lambda found: {name.lower(): value for name, value in found.items()}
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, lower(response.headers), response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, lower(error.headers), error.read()
+
+
+def wait_until(condition, seconds: float = 20.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
+
+
+@machines.needs_spike
+def test_a_computer_runs_on_the_server_and_its_screen_is_served(serve):
+    url = serve(ROOT / "examples" / "pin_monitor.json")
+    s = hb.attach(url)
+    # The server's clock is running: the computer boots by itself, from the
+    # firmware that the project names relative to where it lives.
+    wait_until(lambda: s.part("SCR1")["state"]["source"] == "CPU1")
+    assert s.part("CPU1")["state"]["status"] == "running"
+    s.pause()
+    s.step("5ms")
+    assert "paint: color bars" in s.console("CPU1")
+
+    # The picture, as the protocol gives it and as plain bytes for the page.
+    picture = s.screen("SCR1")
+    assert picture.pixel(40, 100) == (255, 255, 255)
+    status, headers, body = get(url + "/api/screen/SCR1")
+    assert status == 200 and body == picture.rgba
+    assert headers["content-type"] == "application/octet-stream"
+    assert (headers["x-frame"], headers["x-width"], headers["x-height"], headers["x-source"]) == (picture.frame, "640", "480", "CPU1")
+    # Asked again by someone who has that picture: nothing to send.
+    assert get(url + f"/api/screen/SCR1?seen={picture.frame}")[0] == 304
+    assert get(url + "/api/screen/SCR1?seen=0123456789abcdef")[0] == 200
+    assert get(url + "/api/screen/CPU1")[2] == picture.rgba
+
+    # Close a switch (the clock is stopped, so step): another picture.
+    s.set_switch("SW2", True)
+    s.step("3ms")
+    status, headers, body = get(url + f"/api/screen/SCR1?seen={picture.frame}")
+    assert status == 200 and headers["x-frame"] != picture.frame and body != picture.rgba
+
+    # A screen with no signal has no picture; what is not a screen is refused.
+    wire = next(part["id"] for part in s.state()["parts"] if part.get("to") == "C24")
+    s.remove(wire)
+    assert get(url + "/api/screen/SCR1")[0] == 204
+    assert s.screen("SCR1") is None
+    status, _, body = get(url + "/api/screen/SW2")
+    assert status == 400 and json.loads(body)["error"]["code"] == "bad_target"
+    assert get(url + "/api/screen/NOPE")[0] == 404
+    # Like the rest of the API, it is not for pages from elsewhere.
+    assert get(url + "/api/screen/CPU1", {"Origin": "http://evil.example"})[0] == 403
+
+
+@machines.needs_spike
+def test_a_computer_keeps_time_with_the_servers_clock(serve):
+    url = serve(ROOT / "examples" / "computer_blink.json")
+    s = hb.attach(url)
+    s.watch("CPU1.GP0", "led")
+    wait_until(lambda: s.time_ps > 1_200_000_000_000)
+    s.pause()
+    # Twice a second in simulated time, whatever the pace of the real clock.
+    # (The first entry is what the pin read when the probe went on, not a change.)
+    rises = [time for time, level in s.trace()["led"][1:] if level == "1"]
+    assert len(rises) >= 2
+    assert all(abs(b - a - 500_000_000_000) < 20_000_000 for a, b in zip(rises, rises[1:])), rises
+    # Stopping the server stops the simulators it started.
+    children = lambda: subprocess.run(["pgrep", "-P", str(serve.processes[-1].pid)], capture_output=True, text=True).stdout.split()
+    assert len(children()) == 1
+    serve.processes[-1].send_signal(signal.SIGINT)
+    serve.processes[-1].wait(timeout=5)
+    wait_until(lambda: not any(pathlib.Path(f"/proc/{pid}").exists() for pid in children()), 5)

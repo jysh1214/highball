@@ -12,13 +12,17 @@ Anything not wrapped here can be sent with :meth:`Session.command`.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
+import struct
 import urllib.error
 import urllib.request
+import zlib
 from typing import Any, Callable
 
-__all__ = ["HighballError", "Session", "attach", "load"]
+__all__ = ["HighballError", "Picture", "Session", "attach", "load"]
 
 Transport = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -35,6 +39,66 @@ class HighballError(Exception):
         super().__init__(f"{message} [{code}]")
         self.code = code
         self.message = message
+
+
+class Picture:
+    """What a screen shows: ``width`` x ``height`` pixels.
+
+    ``rgba`` holds four bytes a pixel (red, green, blue, 255), the top row
+    first. ``source`` is the computer the picture comes from, and ``frame``
+    a checksum that changes when the picture does.
+    """
+
+    def __init__(self, width: int, height: int, rgba: bytes, source: str, frame: str) -> None:
+        self.width = width
+        self.height = height
+        self.rgba = rgba
+        self.source = source
+        self.frame = frame
+
+    def __repr__(self) -> str:
+        return f"<highball.Picture {self.width}x{self.height} from {self.source}, frame {self.frame}>"
+
+    def pixel(self, x: int, y: int) -> tuple[int, int, int]:
+        """The color at column ``x`` of row ``y``, as (red, green, blue)."""
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            raise IndexError(f"({x}, {y}) is not on a {self.width}x{self.height} screen")
+        at = (y * self.width + x) * 4
+        return tuple(self.rgba[at : at + 3])
+
+    def png(self) -> bytes:
+        """The picture as a PNG file."""
+        rgb = bytearray(self.width * self.height * 3)
+        for channel in range(3):
+            rgb[channel::3] = self.rgba[channel::4]
+        row = self.width * 3
+        rows = b"".join(b"\x00" + rgb[at : at + row] for at in range(0, len(rgb), row))
+
+        def chunk(kind: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        header = struct.pack(">IIBBBBB", self.width, self.height, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Write the picture to ``path`` as a PNG file."""
+        with open(path, "wb") as file:
+            file.write(self.png())
+
+
+# What a terminal would not show as text: color and cursor sequences.
+_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\^_]")
+
+
+def _plain(text: str) -> str:
+    """Console output as the text a terminal would end up showing."""
+    lines = []
+    for line in _ESCAPES.sub("", text).replace("\r\n", "\n").split("\n"):
+        line = line.rsplit("\r", 1)[-1]  # a carriage return starts the line over
+        while "\x08" in line:  # a backspace rubs out the character before it
+            line = re.sub(r"[^\x08]?\x08", "", line, count=1)
+        lines.append("".join(c for c in line if c == "\t" or c >= " "))
+    return "\n".join(lines)
 
 
 class _Local:
@@ -150,17 +214,37 @@ class Session:
         if path is not None:
             with open(path, "w", encoding="utf-8") as file:
                 file.write(saved["text"])
+            self._lives_beside(path)
         return saved["project"]
+
+    def _lives_beside(self, path: str | os.PathLike[str]) -> None:
+        """The project is the file at ``path``: firmware it names by a
+        relative path is looked for next to that file. (A server knows
+        where its own project file is.)"""
+        if isinstance(self._send, _Local):
+            self.set_dir(os.path.dirname(os.path.abspath(path)))
+
+    def set_dir(self, path: str | os.PathLike[str] | None) -> None:
+        """Say where the project lives: the directory in which firmware files
+        named by a relative path are looked for first. :meth:`load` and
+        :meth:`save` do this for the file they are given; a script that
+        builds a board from nothing does it itself. ``None`` forgets the
+        place."""
+        self.command("dir", path=None if path is None else os.path.abspath(path))
 
     def load(self, project: dict[str, Any] | str | os.PathLike[str]) -> None:
         """Replace the project with a saved one (a dict or a path to a JSON file).
 
         The simulation restarts from time zero.
         """
+        path = None
         if not isinstance(project, dict):
-            with open(project, encoding="utf-8") as file:
+            path = project
+            with open(path, encoding="utf-8") as file:
                 project = json.load(file)
         self.command("load", project=project)
+        if path is not None:
+            self._lives_beside(path)
 
     # ------------------------------------------------------------ editing
 
@@ -172,6 +256,11 @@ class Session:
         * ``"power"``: ``vcc``, ``gnd`` (holes), ``volts``
         * a chip name such as ``"74HC00"``: ``at`` (the hole of pin 1; put it
           in row F so the chip straddles the centre channel)
+        * ``"computer"``: ``at`` (pin 1; a 0.6" wide module, so e.g. row G),
+          ``firmware`` (see :meth:`flash`). Pins ``GP0``-``GP15``, ``VIDEO``,
+          ``RST``, ``VCC``, ``GND``
+        * ``"screen"``: ``at`` (pin 1 of three in a row: ``VCC``, ``GND``,
+          ``IN``)
         * ``"resistor"``: ``a``, ``b``, ``ohms``
         * ``"led"``: ``anode``, ``cathode``, ``color``
         * ``"seven_segment"``: ``at`` (pin 1; a 0.6" wide package, so e.g.
@@ -236,6 +325,80 @@ class Session:
             with open(text, encoding="utf-8") as file:
                 text = file.read()
         return self.command("define_chip", toml=text)
+
+    # ------------------------------------------------------------ computers
+
+    def flash(
+        self,
+        id: str,
+        elf: str | os.PathLike[str] | None = None,
+        *,
+        kernel: str | os.PathLike[str] | None = None,
+        initrd: str | os.PathLike[str] | None = None,
+        bootargs: str | None = None,
+    ) -> None:
+        """Say what a computer runs: its firmware, by file name.
+
+        ``elf`` is a bare-metal program, or the boot firmware (OpenSBI) that
+        starts the ``kernel`` with its ``initrd`` and ``bootargs``. With no
+        file at all the computer is wiped.
+
+        The files are named, not copied: the project remembers the names. A
+        relative name is looked for next to the project file (if the session
+        was loaded from or saved to one), then in the current directory, then
+        in the directory the ``HIGHBALL_FIRMWARE`` environment variable names.
+
+        A flashed computer starts from the beginning the next time simulated
+        time moves, if it has power. It needs the Spike simulator; without
+        it, :meth:`diagnostics` says what is missing.
+        """
+        names = {"elf": elf, "kernel": kernel, "initrd": initrd}
+        files = {key: os.fspath(name) for key, name in names.items() if name is not None}
+        self.command("flash", id=id, bootargs=bootargs, **files)
+
+    def console(self, id: str, *, raw: bool = False) -> str:
+        """Everything a computer has printed on its serial port since it started.
+
+        Color and cursor codes are taken out, so that what is left reads as
+        text; ``raw=True`` keeps the bytes as they were sent.
+        """
+        text = self.command("console", id=id)["text"]
+        return text if raw else _plain(text)
+
+    def expect(self, id: str, text: str, within: str | float = "10s", *, every: str | float = "10ms") -> str:
+        """Let time pass until ``text`` shows in the console of computer
+        ``id``, and return the console so far.
+
+        Time advances ``every`` at a time, for at most ``within``; if the
+        text has not appeared by then, ``HighballError("timeout")`` says what
+        the console held instead.
+        """
+        limit = self.time_ps + _picoseconds(within)
+        while True:
+            seen = self.console(id)
+            if text in seen:
+                return seen
+            if self.time_ps >= limit:
+                status = self.part(id).get("state", {}).get("status")
+                raise HighballError(
+                    "timeout",
+                    f"{id} ({status}) did not print {text!r} within {within}; its console ends:\n"
+                    + "\n".join(seen.splitlines()[-8:]),
+                )
+            self.step(every)
+
+    def screen(self, id: str) -> Picture | None:
+        """The picture on a screen, or ``None`` while it has nothing to show
+        (no power, no video signal, or a computer that is not running).
+
+        ``id`` may also name a computer, for its picture whether or not a
+        screen is wired to it. ``screen("SCR1").save("screen.png")`` writes
+        the picture to a file.
+        """
+        reply = self.command("screen", id=id)
+        if reply["data"] is None:
+            return None
+        return Picture(reply["width"], reply["height"], base64.b64decode(reply["data"]), reply["source"], reply["frame"])
 
     # ------------------------------------------------------------ stimulus
 
@@ -425,6 +588,20 @@ class Session:
         """Attached sessions only: let the server advance time on its own.
         ``speed`` is simulated seconds per real second."""
         self._server_only("run", speed=speed)
+
+
+_UNITS = {"ps": 1, "ns": 10**3, "us": 10**6, "µs": 10**6, "ms": 10**9, "s": 10**12}
+
+
+def _picoseconds(time: str | float) -> int:
+    """A time as the protocol writes it, in picoseconds: a number with a
+    unit, or a bare number of nanoseconds."""
+    if isinstance(time, (int, float)):
+        return round(time * 1000)
+    match = re.fullmatch(r"\s*([0-9.]+)\s*([a-zµ]*)\s*", time)
+    if not match or match[2] not in _UNITS | {"": 0}:
+        raise HighballError("bad_time", f"{time!r} is not a time such as \"20ns\" or \"3ms\"")
+    return round(float(match[1]) * _UNITS.get(match[2], 1000))
 
 
 def load(path: str | os.PathLike[str]) -> Session:

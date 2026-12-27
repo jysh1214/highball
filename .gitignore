@@ -5,3 +5,9 @@ __pycache__/
 *.so
 /dist
 .pytest_cache/
+
+# Built by examples/firmware/linux/build.sh: too big to keep, and not ours.
+/examples/firmware/linux/build/
+/examples/firmware/linux/fw_jump.elf
+/examples/firmware/linux/Image
+/examples/firmware/linux/rootfs.cpio

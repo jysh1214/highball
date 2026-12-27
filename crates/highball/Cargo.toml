@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 highball-core.workspace = true
+highball-cosim.workspace = true
 serde_json.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }

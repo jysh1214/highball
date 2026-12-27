@@ -11,6 +11,12 @@
 //! That is the only thing the server adds, plus two commands to control it
 //! (`run`, `pause`) and one to write the project back to its file
 //! (`save_file`).
+//!
+//! The session is held by a [`Host`], which runs the processors of any
+//! computer modules on the board. A computer may well be slower than real
+//! time (a kernel booting is); the clock then gives it what time there is
+//! between two ticks, and simulated time falls behind rather than the
+//! server becoming deaf.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,15 +25,16 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use highball_core::Result;
 use highball_core::error::Error;
 use highball_core::session::envelope;
 use highball_core::time::format_time;
-use highball_core::{Result, Session};
+use highball_cosim::Host;
 use serde_json::{Value as Json, json};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
@@ -37,6 +44,12 @@ const TICK: Duration = Duration::from_millis(33);
 /// Events one tick may process; beyond that the simulation falls behind real
 /// time instead of freezing the server.
 const TICK_EVENT_BUDGET: u64 = 200_000;
+/// How long one tick may keep the session to itself while a computer runs.
+const TICK_WORK: Duration = Duration::from_millis(24);
+/// How far behind real time the clock may fall and still make it up later.
+/// A computer is busy in bursts; what a busy tick could not fit in, the
+/// quiet ones after it can. Beyond this, the time is simply lost.
+const CATCH_UP: Duration = Duration::from_millis(250);
 
 pub struct Options {
     pub project: Option<PathBuf>,
@@ -98,7 +111,7 @@ const ASSETS: &[(&str, &str, &str)] = &[
 ];
 
 struct Hub {
-    session: Session,
+    host: Host,
     /// Whether simulated time advances on its own.
     running: bool,
     /// Simulated seconds per real second while running.
@@ -107,7 +120,7 @@ struct Hub {
     web_dir: Option<PathBuf>,
     updates: broadcast::Sender<Arc<str>>,
     /// What the last pushed state reflected, to push only real changes.
-    pushed: Option<(u64, u64, bool, u64)>,
+    pushed: Option<(u64, u64, u64, bool, u64)>,
     pushed_time: u64,
 }
 
@@ -121,7 +134,7 @@ fn lock(shared: &Shared) -> MutexGuard<'_, Hub> {
 
 impl Hub {
     fn state(&self) -> Json {
-        let mut state = self.session.state();
+        let mut state = self.host.state();
         state["running"] = json!(self.running);
         state["speed"] = json!(self.speed);
         state["file"] = json!(self.file.as_ref().map(|path| path.display().to_string()));
@@ -133,10 +146,11 @@ impl Hub {
     }
 
     /// Changes exactly when something in the pushed state does.
-    fn stamp(&self) -> (u64, u64, bool, u64) {
+    fn stamp(&self) -> (u64, u64, u64, bool, u64) {
         (
-            self.session.version(),
-            self.session.sim().changes(),
+            self.host.session().version(),
+            self.host.session().sim().changes(),
+            self.host.changes(),
             self.running,
             self.speed.to_bits(),
         )
@@ -147,7 +161,7 @@ impl Hub {
         let stamp = self.stamp();
         if self.pushed != Some(stamp) {
             self.pushed = Some(stamp);
-            self.pushed_time = self.session.sim().time();
+            self.pushed_time = self.host.session().sim().time();
             // An error only means nobody is listening right now.
             let _ = self.updates.send(self.state_event().into());
         }
@@ -156,7 +170,7 @@ impl Hub {
     /// While the clock runs and nothing else changes, clients still want to
     /// see the time move.
     fn publish_time(&mut self) {
-        let time = self.session.sim().time();
+        let time = self.host.session().sim().time();
         if time != self.pushed_time {
             self.pushed_time = time;
             let event = json!({ "event": "time", "time_ps": time, "time": format_time(time) });
@@ -171,7 +185,7 @@ impl Hub {
                 "the server was started without a project file; use \"save\" and keep the text yourself",
             ));
         };
-        std::fs::write(path, self.session.project().to_file_text())
+        std::fs::write(path, self.host.session().project().to_file_text())
             .map_err(|e| Error::new("io_error", format!("cannot write {}: {e}", path.display())))?;
         Ok(json!({ "file": path.display().to_string() }))
     }
@@ -206,7 +220,7 @@ impl Hub {
             }
             "save_file" => self.save_file(),
             _ => {
-                let mut result = self.session.execute(request)?;
+                let mut result = self.host.execute(request)?;
                 match cmd.as_str() {
                     "state" => {
                         result = self.state();
@@ -262,6 +276,8 @@ async fn clock(shared: Shared) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = Instant::now();
     let mut ticks: u32 = 0;
+    // Simulated picoseconds that have been due for longer than a tick.
+    let mut owed: f64 = 0.0;
     loop {
         ticker.tick().await;
         let now = Instant::now();
@@ -272,9 +288,16 @@ async fn clock(shared: Shared) {
 
         let mut hub = lock(&shared);
         if hub.running {
-            let advance = (elapsed.as_secs_f64() * hub.speed * 1e12) as u64;
-            let until = hub.session.sim().time().saturating_add(advance);
-            hub.session.sim_mut().run_until(until, TICK_EVENT_BUDGET);
+            let per_second = hub.speed * 1e12;
+            owed = (owed + elapsed.as_secs_f64() * per_second)
+                .min(CATCH_UP.as_secs_f64() * per_second);
+            let before = hub.host.session().sim().time();
+            let until = before.saturating_add(owed as u64);
+            hub.host
+                .advance(until, TICK_EVENT_BUDGET, Some(now + TICK_WORK));
+            owed -= (hub.host.session().sim().time() - before) as f64;
+        } else {
+            owed = 0.0;
         }
         hub.publish();
         if ticks % 8 == 0 {
@@ -286,6 +309,61 @@ async fn clock(shared: Shared) {
 async fn command(State(shared): State<Shared>, body: String) -> Response {
     let reply = lock(&shared).respond(&body);
     ([(header::CONTENT_TYPE, "application/json")], reply).into_response()
+}
+
+/// The picture on a screen, as bytes: `width` x `height` pixels of four
+/// bytes each (red, green, blue, 255), the top row first. The JSON command
+/// `screen` gives the same picture in base64; a browser that redraws it
+/// several times a second is better off without that.
+///
+/// `?seen=<frame>` asks only for a picture other than the one already had:
+/// 200 with a new picture (its checksum in `X-Frame`), 304 if it has not
+/// changed, 204 if the screen has nothing to show.
+async fn screen(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let frame = lock(&shared).host.frame(&id);
+    match frame {
+        Err(e) => {
+            let status = match e.code {
+                "unknown_part" => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (
+                status,
+                [(header::CONTENT_TYPE, "application/json")],
+                envelope(Err(e)).to_string(),
+            )
+                .into_response()
+        }
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Some(frame)) => {
+            let checksum = format!("{:016x}", frame.checksum);
+            if query.get("seen") == Some(&checksum) {
+                return StatusCode::NOT_MODIFIED.into_response();
+            }
+            (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                    (header::HeaderName::from_static("x-frame"), checksum),
+                    (
+                        header::HeaderName::from_static("x-width"),
+                        frame.width.to_string(),
+                    ),
+                    (
+                        header::HeaderName::from_static("x-height"),
+                        frame.height.to_string(),
+                    ),
+                    (header::HeaderName::from_static("x-source"), frame.source),
+                ],
+                frame.rgba,
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn websocket(State(shared): State<Shared>, upgrade: WebSocketUpgrade) -> Response {
@@ -410,7 +488,7 @@ pub fn serve(options: Options) -> std::result::Result<(), String> {
                 "{} does not exist yet; it will be created when you save",
                 path.display()
             );
-            Session::default()
+            highball_core::Session::default()
         }
         // A mistyped path, or the right path from the wrong directory, must
         // not quietly turn into an empty board.
@@ -424,11 +502,18 @@ pub fn serve(options: Options) -> std::result::Result<(), String> {
                 path.display()
             ));
         }
-        None => Session::default(),
+        None => highball_core::Session::default(),
     };
+    let mut host = Host::new(session);
+    // Firmware that the project names is looked for next to the project.
+    let beside = options.project.as_deref().and_then(std::path::Path::parent);
+    host.set_dir(beside.map(|dir| match dir.as_os_str().is_empty() {
+        true => PathBuf::from("."),
+        false => dir.to_path_buf(),
+    }));
     let (updates, _) = broadcast::channel(64);
     let mut hub = Hub {
-        session,
+        host,
         running: !options.paused,
         speed: 1.0,
         file: options.project.clone(),
@@ -472,6 +557,7 @@ pub fn serve(options: Options) -> std::result::Result<(), String> {
         let api = Router::new()
             .route("/api/command", post(command))
             .route("/api/ws", get(websocket))
+            .route("/api/screen/{id}", get(screen))
             .layer(middleware::from_fn_with_state(Arc::new(own_hosts), local_requests_only));
         let app = Router::new()
             .route("/", get(asset))

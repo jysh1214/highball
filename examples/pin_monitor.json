@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "board": "half",
+  "parts": [
+    {"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1", "volts": 5},
+    {"id": "W1", "kind": "wire", "from": "T-25", "to": "B-25", "color": "black"},
+    {"id": "CPU1", "kind": "computer", "at": "G3", "firmware": {"elf": "firmware/paint.elf"}},
+    {"id": "W2", "kind": "wire", "from": "A3", "to": "T+3", "color": "red"},
+    {"id": "W3", "kind": "wire", "from": "I12", "to": "B-10", "color": "black"},
+    {"id": "SCR1", "kind": "screen", "at": "A22"},
+    {"id": "W4", "kind": "wire", "from": "B22", "to": "T+18", "color": "red"},
+    {"id": "W5", "kind": "wire", "from": "B23", "to": "T-19", "color": "black"},
+    {"id": "W6", "kind": "wire", "from": "H11", "to": "C24", "color": "yellow"},
+    {"id": "SW0", "kind": "switch", "a": "J3", "b": "B-3"},
+    {"id": "SW2", "kind": "switch", "a": "J5", "b": "B-5"},
+    {"id": "SW4", "kind": "switch", "a": "J7", "b": "B-6"},
+    {"id": "SW6", "kind": "switch", "a": "J9", "b": "B-8"}
+  ]
+}

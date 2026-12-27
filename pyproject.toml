@@ -27,6 +27,7 @@ cache-keys = [
     { file = "crates/**/Cargo.toml" },
     { file = "crates/**/*.rs" },
     { file = "crates/highball-core/chips/*.toml" },
+    { file = "crates/highball-cosim/spike/*.cc" },
 ]
 
 [tool.pytest.ini_options]

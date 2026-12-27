@@ -324,6 +324,7 @@ dependencies = [
  "axum",
  "clap",
  "highball-core",
+ "highball-cosim",
  "serde_json",
  "tokio",
 ]
@@ -338,10 +339,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "highball-cosim"
+version = "0.1.0"
+dependencies = [
+ "highball-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "highball-py"
 version = "0.1.0"
 dependencies = [
  "highball-core",
+ "highball-cosim",
  "pyo3",
 ]
 

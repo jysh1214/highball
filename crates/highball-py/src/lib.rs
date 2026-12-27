@@ -6,13 +6,13 @@
 //! `python/highball`), so the in-process transport and the HTTP transport to
 //! a running server expose exactly the same commands.
 
-use highball_core::Session;
+use highball_cosim::Host;
 use pyo3::prelude::*;
 
 /// A simulator session running inside this Python process.
 #[pyclass(module = "highball._core")]
 struct Core {
-    session: Session,
+    host: Host,
 }
 
 #[pymethods]
@@ -20,7 +20,7 @@ impl Core {
     #[new]
     fn new() -> Self {
         Core {
-            session: Session::default(),
+            host: Host::default(),
         }
     }
 
@@ -29,7 +29,7 @@ impl Core {
     /// The interpreter lock is released while the simulator works, so a long
     /// `step` does not freeze other Python threads.
     fn command(&mut self, py: Python<'_>, request: &str) -> String {
-        py.detach(|| self.session.execute_json(request))
+        py.detach(|| self.host.execute_json(request))
     }
 }
 

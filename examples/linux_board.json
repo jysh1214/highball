@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "board": "half",
+  "parts": [
+    {"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1", "volts": 5},
+    {"id": "W1", "kind": "wire", "from": "T-25", "to": "B-25", "color": "black"},
+    {"id": "CPU1", "kind": "computer", "at": "G3", "firmware": {"elf": "firmware/linux/fw_jump.elf", "kernel": "firmware/linux/Image", "initrd": "firmware/linux/rootfs.cpio", "bootargs": "console=tty0 console=ttyS0 earlycon hb.run=/bin/demo"}},
+    {"id": "W2", "kind": "wire", "from": "A3", "to": "T+3", "color": "red"},
+    {"id": "W3", "kind": "wire", "from": "J12", "to": "B-10", "color": "black"},
+    {"id": "R1", "kind": "resistor", "a": "I3", "b": "I1", "ohms": 330},
+    {"id": "LED_BEAT", "kind": "led", "anode": "J1", "cathode": "B-1", "color": "red"},
+    {"id": "W4", "kind": "wire", "from": "I4", "to": "I25", "color": "green"},
+    {"id": "R2", "kind": "resistor", "a": "J25", "b": "B-21", "ohms": 10000},
+    {"id": "SW1", "kind": "switch", "a": "F25", "b": "E25"},
+    {"id": "W5", "kind": "wire", "from": "A25", "to": "T+21", "color": "red"},
+    {"id": "W6", "kind": "wire", "from": "A12", "to": "A15", "color": "blue"},
+    {"id": "R3", "kind": "resistor", "a": "B15", "b": "B18", "ohms": 330},
+    {"id": "LED_SW", "kind": "led", "anode": "A18", "cathode": "T-15", "color": "green"},
+    {"id": "SCR1", "kind": "screen", "at": "C27"},
+    {"id": "W7", "kind": "wire", "from": "A27", "to": "T+22", "color": "red"},
+    {"id": "W8", "kind": "wire", "from": "A28", "to": "T-23", "color": "black"},
+    {"id": "W9", "kind": "wire", "from": "H11", "to": "H29", "color": "yellow"},
+    {"id": "W10", "kind": "wire", "from": "F29", "to": "E29", "color": "yellow"}
+  ]
+}

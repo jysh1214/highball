@@ -18,6 +18,6 @@ running ``highball serve`` is showing in the browser. See ``help(hb.Session)``.
 """
 
 from ._core import __version__
-from ._session import HighballError, Session, attach, load
+from ._session import HighballError, Picture, Session, attach, load
 
-__all__ = ["HighballError", "Session", "attach", "load", "__version__"]
+__all__ = ["HighballError", "Picture", "Session", "attach", "load", "__version__"]

@@ -11,6 +11,7 @@ import pytest
 
 import highball as hb
 import highball._session
+import machines
 import pcb_rules
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -73,21 +74,41 @@ def test_bcd_display_example_counts_from_0_to_9():
     assert saved == s.save(), "re-run: python examples/bcd_display.py --save examples/bcd_display.json"
 
 
-@pytest.mark.parametrize("name", ["sr_latch", "full_adder", "decoder_chaser", "shared_bus", "hex_display"])
+# What an example with a computer on it needs before it can check itself.
+COMPUTERS = {"computer_blink": machines.missing, "pin_monitor": machines.missing, "linux_board": machines.linux_missing}
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["sr_latch", "full_adder", "decoder_chaser", "shared_bus", "hex_display", *COMPUTERS],
+)
 def test_example_builds_checks_itself_and_matches_its_saved_project(name):
     module = runpy.run_path(str(ROOT / "examples" / f"{name}.py"))
     s = hb.Session()
     module["build"](s)
     saved = json.loads((ROOT / "examples" / f"{name}.json").read_text())
     assert saved == s.save(), f"re-run: python examples/{name}.py --save examples/{name}.json"
+    # The saved file loads back as the same project.
+    assert hb.load(ROOT / "examples" / f"{name}.json").save() == saved
+    if name in COMPUTERS and (reason := COMPUTERS[name]()):
+        pytest.skip(f"built and saved as expected, but it cannot run here: {reason}")
     module["check"](s)  # each example walks through its own behaviour
     # ...and leaves a board with nothing wrong on it.
     assert [d for d in s.diagnostics() if d["severity"] != "info"] == []
-    # The saved file loads back as the same project.
-    assert hb.load(ROOT / "examples" / f"{name}.json").save() == saved
 
 
-EXAMPLES = ["nand_led", "bcd_display", "sr_latch", "full_adder", "decoder_chaser", "shared_bus", "hex_display"]
+EXAMPLES = [
+    "nand_led",
+    "bcd_display",
+    "sr_latch",
+    "full_adder",
+    "decoder_chaser",
+    "shared_bus",
+    "hex_display",
+    "computer_blink",
+    "pin_monitor",
+    "linux_board",
+]
 
 
 @pytest.mark.parametrize("name", EXAMPLES)
@@ -457,3 +478,162 @@ def test_clock_controls_need_a_server(demo):
 def test_docstring_examples():
     results = doctest.testmod(highball._session)
     assert results.attempted >= 6 and results.failed == 0
+
+
+# ------------------------------------------------------------ computers
+
+
+def computer(firmware: str | None = None) -> hb.Session:
+    """A powered computer with an LED on GP0, and a screen wired to it."""
+    s = hb.Session()
+    s.place("power", vcc="T+1", gnd="T-1")
+    s.place("computer", at="G3")
+    s.place("screen", at="A20")
+    for a, b in [("CPU1.VCC", "T+"), ("CPU1.GND", "T-"), ("SCR1.VCC", "T+"), ("SCR1.GND", "T-")]:
+        s.connect(a, b)
+    s.connect("CPU1.VIDEO", "SCR1.IN")
+    s.place("resistor", a="J3", b="J16", ohms=330)
+    s.place("led", anode="I16", cathode="T-16")
+    if firmware:
+        s.flash("CPU1", machines.FIRMWARE / firmware)
+    return s
+
+
+def test_flashing_names_the_firmware_and_wipes_it():
+    s = computer()
+    assert s.part("CPU1")["state"] == {"powered": True, "reset": False, "on": True, "status": "blank"}
+    assert [d["code"] for d in s.diagnostics()] == ["no_signal", "no_firmware"]
+
+    s.flash("CPU1", "boot.elf", kernel=pathlib.Path("linux") / "Image", initrd="rootfs.cpio", bootargs="quiet")
+    assert s.part("CPU1")["firmware"] == {
+        "elf": "boot.elf",
+        "kernel": "linux/Image",
+        "initrd": "rootfs.cpio",
+        "bootargs": "quiet",
+    }
+    assert s.part("CPU1")["state"]["status"] == "ready"
+    assert s.save()["parts"][1]["firmware"]["kernel"] == "linux/Image"
+    s.flash("CPU1")
+    assert "firmware" not in s.part("CPU1")
+    with pytest.raises(hb.HighballError) as refused:
+        s.flash("LED1", "boot.elf")
+    assert refused.value.code == "bad_target"
+    # Without anything to run, nothing does; the rest of the board carries on.
+    s.step("1ms")
+    assert s.console("CPU1") == "" and s.screen("SCR1") is None and s.time == "1ms"
+
+
+def test_firmware_that_is_not_there_is_a_diagnostic_not_a_crash(tmp_path):
+    s = computer()
+    s.flash("CPU1", "nowhere/prog.elf")
+    s.step("1ms")
+    state = s.part("CPU1")["state"]
+    assert state["status"] == "failed"
+    assert '"nowhere/prog.elf" was not found' in state["message"]
+    assert [d["code"] for d in s.diagnostics()] == ["emulator_failed", "no_signal"]
+    # Where a project lives is where its firmware is looked for first.
+    (tmp_path / "nowhere").mkdir()
+    s.set_dir(tmp_path)
+    s.flash("CPU1", "nowhere/prog.elf")
+    s.step("1ms")
+    assert str(tmp_path / "nowhere" / "prog.elf") in s.part("CPU1")["state"]["message"]
+    with pytest.raises(hb.HighballError) as refused:
+        s.set_dir(tmp_path / "not-a-directory")
+    assert refused.value.code == "bad_value"
+    s.set_dir(None)
+
+
+@machines.needs_spike
+def test_a_computer_runs_what_was_flashed_into_it():
+    s = computer("blink.elf")
+    assert s.part("CPU1")["state"]["status"] == "ready" and not s.lit("LED1")
+    s.step("2ms")
+    assert s.part("CPU1")["state"]["status"] == "running" and s.lit("LED1")
+    assert s.console("CPU1") == "blink: LED on GP0, switch to ground on GP1\nslow\n"
+    assert s.command("console", id="CPU1", **{"from": 43}) == {
+        "id": "CPU1",
+        "status": "running",
+        "message": None,
+        "from": 43,
+        "next": 48,
+        "text": "slow\n",
+    }
+    # It has a picture, though this program draws nothing: all black.
+    picture = s.screen("SCR1")
+    assert (picture.width, picture.height, picture.source) == (640, 480, "CPU1")
+    assert set(picture.rgba[0::4]) == {0} and set(picture.rgba[3::4]) == {255}
+
+    # Time passes until something is printed, or it gives up and says what was.
+    assert s.expect("CPU1", "slow", within="1ms").endswith("slow\n")
+    before = s.time_ps
+    with pytest.raises(hb.HighballError) as gave_up:
+        s.expect("CPU1", "never printed", within="20ms", every="5ms")
+    assert gave_up.value.code == "timeout" and "slow" in gave_up.value.message
+    assert s.time_ps == before + 20_000_000_000
+
+    # A program that ends leaves the computer halted, with what it said.
+    s.flash("CPU1", machines.FIRMWARE / "hello.elf")
+    s.step("1ms")
+    state = s.part("CPU1")["state"]
+    assert (state["status"], state["exit_code"]) == ("halted", 0)
+    assert s.console("CPU1") == "hello from the breadboard\n"
+    assert s.screen("SCR1") is None and not s.lit("LED1")
+
+
+@machines.needs_spike
+def test_the_picture_on_a_screen_can_be_saved(tmp_path):
+    s = computer("paint.elf")
+    s.step("5ms")
+    picture = s.screen("SCR1")
+    assert picture.pixel(40, 100) == (255, 255, 255) and picture.pixel(120, 100) == (255, 255, 0)
+    assert repr(picture) == f"<highball.Picture 640x480 from CPU1, frame {picture.frame}>"
+    with pytest.raises(IndexError):
+        picture.pixel(640, 0)
+    assert s.screen("CPU1").frame == picture.frame
+
+    picture.save(tmp_path / "screen.png")
+    data = (tmp_path / "screen.png").read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR"
+    assert int.from_bytes(data[16:20], "big") == 640 and int.from_bytes(data[20:24], "big") == 480
+    # Decoded again, it is the picture: one filter byte, then 640 RGB pixels a row.
+    import zlib
+
+    length = int.from_bytes(data[33:37], "big")
+    assert data[37:41] == b"IDAT"
+    rows = zlib.decompress(data[41 : 41 + length])
+    assert len(rows) == 480 * (1 + 640 * 3)
+    assert rows[1:4] == bytes([255, 255, 255]) and rows[1 + 120 * 3 : 4 + 120 * 3] == bytes([255, 255, 0])
+
+
+@machines.needs_spike
+def test_firmware_cannot_reach_the_files_of_this_machine(tmp_path, monkeypatch):
+    # Spike, left to itself, passes a program's system calls on to the host:
+    # tests/firmware/escape.c asks for a file to be made, one to be removed
+    # and a directory to be made, which plain Spike does. Here it must not.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "highball-victim").write_text("still here")
+    s = computer()
+    s.flash("CPU1", ROOT / "tests" / "firmware" / "escape.elf")
+    s.step("5ms")
+    assert s.console("CPU1") == "open: refused\nunlink: refused\nmkdir: refused\n"
+    state = s.part("CPU1")["state"]
+    assert (state["status"], state["exit_code"]) == ("halted", 0)
+    assert [path.name for path in tmp_path.iterdir()] == ["highball-victim"]
+    assert (tmp_path / "highball-victim").read_text() == "still here"
+
+
+def test_console_text_is_what_a_terminal_would_show():
+    plain = highball._session._plain
+    assert plain("a\r\nb\n") == "a\nb\n"
+    assert plain("\x1b[1;32mgreen\x1b[0m and \x1b[2Jcleared") == "green and cleared"
+    assert plain("\x1b]0;title\x07prompt# ") == "prompt# "
+    assert plain("progress 10%\rprogress 100%\n") == "progress 100%\n"
+    assert plain("typo\b\b\bext\n") == "text\n"
+    assert plain("bell\x07 and tab\there") == "bell and tab\there"
+
+
+def test_times_are_read_the_way_the_protocol_writes_them():
+    ps = highball._session._picoseconds
+    assert [ps("20ns"), ps("1.5us"), ps("3ms"), ps("2s"), ps(7), ps("7")] == [20_000, 1_500_000, 3 * 10**9, 2 * 10**12, 7_000, 7_000]
+    with pytest.raises(hb.HighballError):
+        ps("soon")
