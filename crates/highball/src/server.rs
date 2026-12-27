@@ -40,6 +40,8 @@ const TICK_EVENT_BUDGET: u64 = 200_000;
 
 pub struct Options {
     pub project: Option<PathBuf>,
+    /// Whether a project file that does not exist may be started empty.
+    pub create: bool,
     pub host: String,
     pub port: u16,
     pub paused: bool,
@@ -377,13 +379,30 @@ async fn local_requests_only(
 
 pub fn serve(options: Options) -> std::result::Result<(), String> {
     let session = match &options.project {
-        Some(path) if path.exists() => crate::open(path)?,
-        Some(path) => {
+        Some(path) if path.exists() => {
+            let session = crate::open(path)?;
+            let parts = session.project().parts.len();
+            println!("opened {}: {parts} parts", path.display());
+            session
+        }
+        Some(path) if options.create => {
             println!(
                 "{} does not exist yet; it will be created when you save",
                 path.display()
             );
             Session::default()
+        }
+        // A mistyped path, or the right path from the wrong directory, must
+        // not quietly turn into an empty board.
+        Some(path) => {
+            let from = match std::env::current_dir() {
+                Ok(dir) if path.is_relative() => format!(" (looked in {})", dir.display()),
+                _ => String::new(),
+            };
+            return Err(format!(
+                "{}: no such file{from}. To start an empty board that is saved there, add --new",
+                path.display()
+            ));
         }
         None => Session::default(),
     };

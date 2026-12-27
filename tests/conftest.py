@@ -20,8 +20,9 @@ def binary() -> pathlib.Path:
 def serve(binary):
     """Start servers on free ports; they are stopped when the test ends.
 
-    `serve(project_path, *flags)` returns the server's base URL, and
-    `serve.processes` lists the processes started so far.
+    `serve(project_path, *flags)` returns the server's base URL.
+    `serve.processes` lists the processes started so far, and `serve.lines`
+    holds what the last one printed before announcing its address.
     """
     started = []
 
@@ -31,11 +32,13 @@ def serve(binary):
             command.append(str(project))
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         started.append(process)
+        start.lines = []
         for line in process.stdout:
             found = re.search(r"serving (http://\S+)", line)
             if found:
                 return found.group(1)
-        raise AssertionError("the server did not announce its address")
+            start.lines.append(line.rstrip())
+        raise AssertionError("the server did not start: " + " | ".join(start.lines))
 
     start.processes = started
     yield start

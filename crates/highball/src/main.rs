@@ -31,6 +31,10 @@ enum Command {
     Serve {
         /// Project file to open; "Save" in the UI writes back to it
         project: Option<PathBuf>,
+        /// Start an empty board if PROJECT does not exist yet; the file is
+        /// created on the first save
+        #[arg(long)]
+        new: bool,
         /// Address to listen on
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -145,12 +149,14 @@ fn main() -> ExitCode {
     let outcome = match cli.command {
         Command::Serve {
             project,
+            new,
             host,
             port,
             paused,
             web_dir,
         } => server::serve(server::Options {
             project,
+            create: new,
             host,
             port,
             paused,

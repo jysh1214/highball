@@ -24,9 +24,9 @@ example = runpy.run_path(str(ROOT / "examples" / "nand_led.py"))
 
 @pytest.fixture
 def server(serve, tmp_path):
-    """A server on a free port, opened on a project file that does not exist yet."""
+    """A server on a free port, started empty on a project file that does not exist yet."""
     project = tmp_path / "board.json"
-    return serve(project), project
+    return serve(project, "--new"), project
 
 
 def post(url: str, body: dict, headers: dict | None = None) -> tuple[int, dict | str]:
@@ -286,6 +286,27 @@ def test_ctrl_c_stops_the_server_even_with_a_page_open(serve):
     process.send_signal(signal.SIGINT)
     assert process.wait(timeout=3) == 0
     ui.close()
+
+
+def test_a_missing_project_file_is_an_error_not_an_empty_board(binary, tmp_path):
+    # The path is right, but relative to some other directory.
+    wrong_place = subprocess.run(
+        [str(binary), "serve", "examples/nand_led.json", "--port", "0"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=10,
+    )
+    assert wrong_place.returncode == 1
+    assert wrong_place.stdout == ""
+    assert f"examples/nand_led.json: no such file (looked in {tmp_path})" in wrong_place.stderr
+    assert "--new" in wrong_place.stderr
+
+
+def test_the_server_says_what_it_opened(serve, tmp_path):
+    example = ROOT / "examples" / "nand_led.json"
+    serve(example)
+    assert serve.lines == [f"opened {example}: 13 parts"]
+    fresh = tmp_path / "fresh.json"
+    serve(fresh, "--new")
+    assert serve.lines == [f"{fresh} does not exist yet; it will be created when you save"]
 
 
 def test_check_command(binary, tmp_path):

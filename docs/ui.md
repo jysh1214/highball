@@ -1,12 +1,14 @@
 # The browser UI
 
 ```sh
-highball serve [PROJECT] [--port 7878] [--host 127.0.0.1] [--paused] [--web-dir DIR]
+highball serve [PROJECT] [--new] [--port 7878] [--host 127.0.0.1] [--paused] [--web-dir DIR]
 ```
 
-`PROJECT` is the file to open. **Save** writes back to it; if the file does
-not exist yet it is created on the first save. Without a project file, Save
-downloads the board instead. `--paused` starts with the clock stopped, and
+`PROJECT` is the file to open, and **Save** writes back to it. The path is
+relative to the directory you run the command from; if there is no such file
+the server refuses to start, unless `--new` says to begin an empty board
+that the first save will create. Without a project file, Save downloads the
+board instead. `--paused` starts with the clock stopped, and
 `--web-dir` serves the UI from a directory instead of the copy built into
 the binary, which is what you want while changing the UI.
 
