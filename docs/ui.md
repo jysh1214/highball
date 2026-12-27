@@ -1,0 +1,75 @@
+# The browser UI
+
+```sh
+highball serve [PROJECT] [--port 7878] [--host 127.0.0.1] [--paused] [--web-dir DIR]
+```
+
+`PROJECT` is the file to open. **Save** writes back to it; if the file does
+not exist yet it is created on the first save. Without a project file, Save
+downloads the board instead. `--paused` starts with the clock stopped, and
+`--web-dir` serves the UI from a directory instead of the copy built into
+the binary, which is what you want while changing the UI.
+
+The server holds one board. Every browser tab and every script attached to
+it sees the same board, live.
+
+## Modes
+
+Three modes, so that a click never has two meanings:
+
+| Mode | Key | What reacts | What steps back |
+|---|---|---|---|
+| **Component** | `C` | Parts | Wires fade and let clicks through |
+| **Wire** | `W` | Holes and wires | Parts fade |
+| **Interact** | `I` | The circuit | Nothing can be moved |
+
+**Component.** Pick a part in the palette, then click the board. A chip
+drops with its middle under the pointer and pin 1 in row F; a two-lead part
+takes one click per lead (for an LED the first click is the anode).
+Shift-click keeps the tool for another part of the same kind. Drag a part to
+move it; grab a two-lead part near one end to move just that lead. `R` turns
+the selected chip around, `Delete` removes the selected part. While you move
+something, the outline is green where it fits and red where it does not, and
+the status bar says why.
+
+**Wire.** Click a hole, then another. Free holes are outlined; hovering a
+hole marks every hole on the same net. If both holes are free the wire goes
+exactly there. If one already holds a lead (a chip pin, say), the wire lands
+on the nearest free hole of the same strip. Click a wire to select it, then
+recolor it in the panel or press `Delete`.
+
+**Interact.** Hold a push button, click a toggle switch. Click a hole to
+clip a signal onto it: `1`, then `0`, then released. Shift-click clips on a
+1 Hz clock. Holes are tinted with their live level: red for 1, blue for 0,
+orange for unknown, paler when the level is only weakly held.
+
+## Keys
+
+| Key | Does |
+|---|---|
+| `C` `W` `I` | Component, Wire, Interact mode |
+| `Space` | Run or pause the clock |
+| `Ctrl+Z`, `Ctrl+Shift+Z` | Undo, redo |
+| `Ctrl+S` | Save |
+| `R` | Turn the selected chip around |
+| `Delete` | Remove the selected part or wire |
+| `Esc` | Cancel what you are doing and clear the selection |
+
+## Toolbar and panels
+
+The speed menu next to **Run / Pause** sets how much simulated time passes
+per real second, from real time down to 10 ns per second, slow enough to
+watch a gate delay. **New** starts an empty board of the size chosen next to
+it. **Import chip spec…** at the bottom of the palette adds a chip from a
+[spec file](chip-specs.md).
+
+The right-hand panel shows:
+
+- **Selection**: the selected part and its parameters (a resistor's value,
+  an LED's or wire's color). For a chip, every pin with its hole and live
+  level.
+- **Diagnostics**: what is wrong with the circuit right now
+  ([the list](simulation.md#diagnostics)). Click one to select the part it
+  is about.
+- **Signals**: every signal driver and probe on the board, including the
+  ones a script attached. `×` removes one.

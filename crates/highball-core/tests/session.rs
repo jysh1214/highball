@@ -1,0 +1,989 @@
+//! End-to-end tests of the command protocol: everything here goes through
+//! `Session::execute`, exactly as a UI or an agent would.
+
+use highball_core::Session;
+use serde_json::{Value as Json, json};
+
+fn ok(session: &mut Session, request: Json) -> Json {
+    match session.execute(request.clone()) {
+        Ok(result) => result,
+        Err(e) => panic!("{request} failed: {e}"),
+    }
+}
+
+fn fails(session: &mut Session, request: Json) -> &'static str {
+    match session.execute(request.clone()) {
+        Ok(result) => panic!("{request} should have failed, but returned {result}"),
+        Err(e) => e.code,
+    }
+}
+
+fn run(session: &mut Session, requests: &[Json]) {
+    for request in requests {
+        ok(session, request.clone());
+    }
+}
+
+fn part(session: &mut Session, id: &str) -> Json {
+    let state = ok(session, json!({"cmd": "state"}));
+    let parts = state["parts"].as_array().unwrap();
+    parts
+        .iter()
+        .find(|part| part["id"] == id)
+        .unwrap_or_else(|| panic!("no part {id}"))
+        .clone()
+}
+
+fn lit(session: &mut Session, id: &str) -> bool {
+    part(session, id)["state"]["lit"].as_bool().unwrap()
+}
+
+fn level(session: &mut Session, target: &str) -> String {
+    ok(session, json!({"cmd": "read", "target": target}))["level"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn codes(session: &mut Session) -> Vec<String> {
+    let diagnostics = ok(session, json!({"cmd": "diagnostics"}));
+    diagnostics
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The test circuit: one NAND gate of a 74HC00. Each input has a push button
+/// to VCC and a pull-down resistor; the output drives an LED through a series
+/// resistor. The LED is on unless both buttons are held. (Electrically the
+/// same as `examples/nand_led.py`, which spreads the parts out so that none
+/// of them hides another on screen.)
+fn demo_commands() -> Vec<Json> {
+    vec![
+        json!({"cmd": "place", "kind": "power", "vcc": "T+1", "gnd": "T-1"}),
+        json!({"cmd": "connect", "a": "T+", "b": "B+"}),
+        json!({"cmd": "connect", "a": "T-", "b": "B-"}),
+        json!({"cmd": "place", "kind": "74HC00", "at": "F10"}),
+        json!({"cmd": "connect", "a": "U1.VCC", "b": "T+"}),
+        json!({"cmd": "connect", "a": "U1.GND", "b": "B-"}),
+        json!({"cmd": "place", "kind": "button", "a": "B+8", "b": "J10"}),
+        json!({"cmd": "place", "kind": "resistor", "a": "I10", "b": "B-8", "ohms": 10000}),
+        json!({"cmd": "place", "kind": "button", "a": "B+10", "b": "J11"}),
+        json!({"cmd": "place", "kind": "resistor", "a": "I11", "b": "B-10", "ohms": 10000}),
+        json!({"cmd": "place", "kind": "resistor", "a": "J12", "b": "J20", "ohms": 330}),
+        json!({"cmd": "place", "kind": "led", "anode": "I20", "cathode": "B-17"}),
+    ]
+}
+
+fn demo() -> Session {
+    let mut session = Session::default();
+    run(&mut session, &demo_commands());
+    session
+}
+
+#[test]
+fn nand_gate_with_buttons_and_led() {
+    let mut s = demo();
+    ok(&mut s, json!({"cmd": "settle"}));
+
+    // Both inputs pulled low: the NAND output is high and the LED is on.
+    assert_eq!(level(&mut s, "U1.1A"), "0");
+    assert_eq!(level(&mut s, "U1.1Y"), "1");
+    assert!(lit(&mut s, "LED1"));
+
+    ok(&mut s, json!({"cmd": "press", "id": "SW1"}));
+    ok(&mut s, json!({"cmd": "settle"}));
+    assert_eq!(level(&mut s, "U1.1A"), "1");
+    assert!(lit(&mut s, "LED1"));
+
+    // Second button: the input changes at once, the output 9 ns later.
+    ok(&mut s, json!({"cmd": "press", "id": "SW2"}));
+    assert_eq!(level(&mut s, "U1.1B"), "1");
+    assert!(lit(&mut s, "LED1"));
+    ok(&mut s, json!({"cmd": "step", "duration": "8ns"}));
+    assert!(lit(&mut s, "LED1"));
+    ok(&mut s, json!({"cmd": "step", "duration": "1ns"}));
+    assert!(!lit(&mut s, "LED1"));
+    assert_eq!(level(&mut s, "U1.1Y"), "0");
+
+    ok(&mut s, json!({"cmd": "release", "id": "SW1"}));
+    ok(&mut s, json!({"cmd": "settle"}));
+    assert!(lit(&mut s, "LED1"));
+
+    // Nothing is wrong with this board; the three spare gates get a note.
+    assert_eq!(codes(&mut s), ["unused_input"]);
+}
+
+#[test]
+fn readings_carry_strength_and_net() {
+    let mut s = demo();
+    ok(&mut s, json!({"cmd": "settle"}));
+    let pulled_down = ok(&mut s, json!({"cmd": "read", "target": "U1.1A"}));
+    assert_eq!(
+        pulled_down,
+        json!({"target": "U1.1A", "hole": "F10", "net": "N7", "level": "0", "strength": "weak", "code": "L"})
+    );
+    let rail = ok(&mut s, json!({"cmd": "read", "target": "B+"}));
+    assert_eq!(rail["net"], "VCC");
+    assert_eq!(rail["strength"], "supply");
+    // Pin numbers, pin names and holes are interchangeable.
+    let several = ok(
+        &mut s,
+        json!({"cmd": "read", "targets": ["U1.3", "u1.1y", "G12", "LED1.cathode", "A1"]}),
+    );
+    let levels: Vec<&str> = several
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["level"].as_str().unwrap())
+        .collect();
+    assert_eq!(levels, ["1", "1", "1", "0", "Z"]);
+}
+
+#[test]
+fn an_agent_can_drive_the_inputs_directly() {
+    let mut s = demo();
+    // A strong driver simply overrides the weak pull-down: no conflict.
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "U1.1A", "value": 1}),
+    );
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "U1.1B", "value": true}),
+    );
+    ok(&mut s, json!({"cmd": "settle"}));
+    assert!(!lit(&mut s, "LED1"));
+    assert_eq!(codes(&mut s), ["unused_input"]);
+
+    let state = ok(&mut s, json!({"cmd": "state"}));
+    assert_eq!(
+        state["drivers"],
+        json!([
+            {"hole": "F10", "net": "N7", "kind": "level", "value": "1"},
+            {"hole": "F11", "net": "N8", "kind": "level", "value": "1"},
+        ])
+    );
+
+    // Letting go hands the net back to the pull-down.
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "U1.1A", "value": null}),
+    );
+    ok(&mut s, json!({"cmd": "settle"}));
+    assert!(lit(&mut s, "LED1"));
+    assert_eq!(level(&mut s, "U1.1A"), "0");
+
+    // Driving against a pressed button to VCC is a real conflict.
+    ok(&mut s, json!({"cmd": "press", "id": "SW2"}));
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "U1.1B", "value": 0}),
+    );
+    assert_eq!(codes(&mut s)[0], "overdriven");
+    assert_eq!(
+        fails(
+            &mut s,
+            json!({"cmd": "drive", "target": "U1.1B", "value": 2})
+        ),
+        "bad_value"
+    );
+}
+
+#[test]
+fn rejected_commands_change_nothing() {
+    let mut s = demo();
+    let before = ok(&mut s, json!({"cmd": "state"}));
+    let attempts = [
+        (
+            json!({"cmd": "place", "kind": "resistor", "a": "J10", "b": "A1"}),
+            "hole_occupied",
+        ),
+        (
+            json!({"cmd": "place", "kind": "resistor", "a": "A1", "b": "A1"}),
+            "bad_placement",
+        ),
+        (
+            json!({"cmd": "place", "kind": "resistor", "a": "A1", "b": "A99"}),
+            "bad_hole",
+        ),
+        (
+            json!({"cmd": "place", "kind": "resistor", "a": "A1", "b": "A2", "ohm": 5}),
+            "bad_part",
+        ),
+        (
+            json!({"cmd": "place", "kind": "resistor", "a": "A1", "b": "A2", "id": "U1"}),
+            "duplicate_id",
+        ),
+        (
+            json!({"cmd": "place", "kind": "74HC00", "at": "F10"}),
+            "hole_occupied",
+        ),
+        (
+            json!({"cmd": "place", "kind": "74HC9999", "at": "F20"}),
+            "bad_part",
+        ),
+        (
+            json!({"cmd": "place", "kind": "chip", "chip": "74HC9999", "at": "F20"}),
+            "unknown_chip",
+        ),
+        (
+            json!({"cmd": "place", "kind": "74HC00", "at": "A20"}),
+            "bad_placement",
+        ),
+        (json!({"cmd": "remove", "id": "R99"}), "unknown_part"),
+        (
+            json!({"cmd": "remove", "ids": ["R1", "R99"]}),
+            "unknown_part",
+        ),
+        (
+            json!({"cmd": "update", "id": "R1", "kind": "led"}),
+            "bad_request",
+        ),
+        (
+            json!({"cmd": "update", "id": "R1", "a": "J10"}),
+            "hole_occupied",
+        ),
+        (json!({"cmd": "read", "target": "U1.99"}), "unknown_pin"),
+        (json!({"cmd": "read", "target": "U9.1"}), "unknown_part"),
+        (json!({"cmd": "read", "target": "nowhere"}), "bad_target"),
+        (json!({"cmd": "read"}), "bad_request"),
+        (json!({"cmd": "step"}), "bad_request"),
+        (json!({"cmd": "step", "duration": "soon"}), "bad_request"),
+        (json!({"cmd": "state", "verbose": true}), "bad_request"),
+        (json!({"cmd": "press", "id": "R1"}), "bad_target"),
+        (json!({"cmd": "frobnicate"}), "unknown_command"),
+        (json!({"kind": "resistor"}), "bad_request"),
+        (json!(["place"]), "bad_request"),
+    ];
+    for (request, code) in attempts {
+        assert_eq!(fails(&mut s, request.clone()), code, "{request}");
+    }
+    assert_eq!(ok(&mut s, json!({"cmd": "state"})), before);
+}
+
+#[test]
+fn projects_round_trip_through_save_and_load() {
+    let mut s = demo();
+    let saved = ok(&mut s, json!({"cmd": "save"}));
+    let project = &saved["project"];
+    assert_eq!(project["schema_version"], 1);
+    assert_eq!(project["board"], "half");
+    assert_eq!(project["parts"].as_array().unwrap().len(), 12);
+    // The saved form is plain and stable: fields in a fixed order, short ids.
+    assert_eq!(
+        serde_json::to_string(&project["parts"][0]).unwrap(),
+        r#"{"id":"PWR1","kind":"power","vcc":"T+1","gnd":"T-1","volts":5}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&project["parts"][4]).unwrap(),
+        r#"{"id":"W3","kind":"wire","from":"A10","to":"T+8","color":"red"}"#
+    );
+
+    let mut reloaded = Session::default();
+    ok(&mut reloaded, json!({"cmd": "load", "project": project}));
+    assert_eq!(ok(&mut reloaded, json!({"cmd": "save"})), saved);
+    assert_eq!(
+        ok(&mut reloaded, json!({"cmd": "netlist"})),
+        ok(&mut s, json!({"cmd": "netlist"}))
+    );
+    ok(&mut reloaded, json!({"cmd": "settle"}));
+    assert!(lit(&mut reloaded, "LED1"));
+
+    // A project that breaks a rule is refused, and the session keeps its own.
+    let mut broken = project.clone();
+    broken["parts"][11]["cathode"] = json!("I20");
+    assert_eq!(
+        fails(&mut reloaded, json!({"cmd": "load", "project": broken})),
+        "bad_placement"
+    );
+    assert_eq!(ok(&mut reloaded, json!({"cmd": "save"})), saved);
+}
+
+#[test]
+fn undo_and_redo_walk_the_edit_history() {
+    let mut s = demo();
+    let full = ok(&mut s, json!({"cmd": "save"}));
+    assert_eq!(fails(&mut s, json!({"cmd": "redo"})), "nothing_to_redo");
+
+    ok(&mut s, json!({"cmd": "undo"}));
+    let state = ok(&mut s, json!({"cmd": "state"}));
+    assert_eq!(state["parts"].as_array().unwrap().len(), 11);
+    assert_eq!(state["can_undo"], true);
+    assert_eq!(state["can_redo"], true);
+
+    ok(&mut s, json!({"cmd": "redo"}));
+    assert_eq!(ok(&mut s, json!({"cmd": "save"})), full);
+
+    for _ in 0..12 {
+        ok(&mut s, json!({"cmd": "undo"}));
+    }
+    assert_eq!(
+        ok(&mut s, json!({"cmd": "save"}))["project"]["parts"],
+        json!([])
+    );
+    assert_eq!(fails(&mut s, json!({"cmd": "undo"})), "nothing_to_undo");
+
+    // A new edit after undoing forks history: there is nothing left to redo.
+    ok(&mut s, json!({"cmd": "redo"}));
+    ok(
+        &mut s,
+        json!({"cmd": "place", "kind": "resistor", "a": "A1", "b": "A5"}),
+    );
+    assert_eq!(fails(&mut s, json!({"cmd": "redo"})), "nothing_to_redo");
+    assert_eq!(
+        ok(&mut s, json!({"cmd": "state"}))["parts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn connect_picks_tidy_free_holes() {
+    let mut s = Session::default();
+    ok(
+        &mut s,
+        json!({"cmd": "place", "kind": "power", "vcc": "T+1", "gnd": "T-1"}),
+    );
+    // Rail to rail: the first free hole, and the one across from it.
+    assert_eq!(
+        ok(&mut s, json!({"cmd": "connect", "a": "T+", "b": "B+"})),
+        json!({"id": "W1", "from": "T+2", "to": "B+2"})
+    );
+    ok(
+        &mut s,
+        json!({"cmd": "place", "kind": "74HC00", "at": "F10"}),
+    );
+    // Pin to rail: the hole of the pin's strip nearest the rail.
+    assert_eq!(
+        ok(&mut s, json!({"cmd": "connect", "a": "U1.VCC", "b": "T+"})),
+        json!({"id": "W2", "from": "A10", "to": "T+8"})
+    );
+    assert_eq!(
+        ok(&mut s, json!({"cmd": "connect", "a": "T-", "b": "U1.GND"})),
+        json!({"id": "W3", "from": "T-13", "to": "G16"})
+    );
+    // Pin to pin: the two holes facing each other.
+    assert_eq!(
+        ok(
+            &mut s,
+            json!({"cmd": "connect", "a": "U1.1Y", "b": "U1.2A"})
+        ),
+        json!({"id": "W4", "from": "G12", "to": "G13"})
+    );
+    // A named hole is used as given when it is free.
+    assert_eq!(
+        ok(
+            &mut s,
+            json!({"cmd": "connect", "a": "J20", "b": "J25", "color": "white"})
+        ),
+        json!({"id": "W5", "from": "J20", "to": "J25"})
+    );
+    // Supply wires default to red and black, signal wires to something else.
+    let colors: Vec<String> = ["W1", "W2", "W3", "W4", "W5"]
+        .iter()
+        .map(|id| part(&mut s, id)["color"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(colors, ["red", "red", "black", "orange", "white"]);
+
+    // Already the same net: nothing to do, and no wire is added.
+    assert_eq!(
+        ok(&mut s, json!({"cmd": "connect", "a": "U1.14", "b": "B+"})),
+        json!({"id": null, "already_connected": true, "net": "VCC"})
+    );
+    assert_eq!(
+        ok(&mut s, json!({"cmd": "state"}))["parts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+}
+
+#[test]
+fn connect_reports_a_full_strip() {
+    let mut s = Session::default();
+    ok(
+        &mut s,
+        json!({"cmd": "place", "kind": "74HC00", "at": "F10"}),
+    );
+    for row in ["A", "B", "C", "D"] {
+        ok(
+            &mut s,
+            json!({"cmd": "place", "kind": "resistor", "a": format!("{row}10"), "b": format!("{row}20")}),
+        );
+    }
+    assert_eq!(
+        fails(&mut s, json!({"cmd": "connect", "a": "U1.VCC", "b": "T+"})),
+        "strip_full"
+    );
+    // From the other side of a resistor there is still room.
+    let wire = ok(&mut s, json!({"cmd": "connect", "a": "R1.b", "b": "T+"}));
+    assert_eq!(wire["from"], "E20");
+}
+
+#[test]
+fn clocks_and_probes_record_waveforms() {
+    let mut s = demo();
+    ok(
+        &mut s,
+        json!({"cmd": "watch", "target": "U1.1Y", "name": "y"}),
+    );
+    assert_eq!(
+        ok(&mut s, json!({"cmd": "watch", "target": "U1.1A"}))["name"],
+        "U1.1A"
+    );
+    assert_eq!(
+        fails(&mut s, json!({"cmd": "watch", "target": "A1", "name": "y"})),
+        "duplicate_name"
+    );
+
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "U1.1B", "value": 1}),
+    );
+    let clock = ok(
+        &mut s,
+        json!({"cmd": "clock", "target": "U1.1A", "freq": "10MHz"}),
+    );
+    assert_eq!(clock, json!({"hole": "F10", "period": "100ns"}));
+    let stepped = ok(&mut s, json!({"cmd": "step", "duration": "1us"}));
+    assert_eq!(stepped["time"], "1us");
+
+    let trace = ok(&mut s, json!({"cmd": "trace"}));
+    assert_eq!(trace["time_ps"], 1_000_000);
+    assert_eq!(trace["probes"][0]["name"], "y");
+    // The output follows the clock, inverted and 9 ns late.
+    let y: Vec<(u64, String)> = trace["probes"][0]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c[0].as_u64().unwrap(), c[1].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(y[0], (0, "Z".to_string()));
+    assert_eq!(y[1], (9_000, "1".to_string()));
+    assert_eq!(y[2], (59_000, "0".to_string()));
+    assert_eq!(y[3], (109_000, "1".to_string()));
+    assert_eq!(y.len(), 21);
+    // The clock was clipped on at time zero, replacing the pull-down's weak
+    // 0 ("L") with a strong one in the same instant; only the result shows.
+    let a = trace["probes"][1]["changes"].as_array().unwrap();
+    assert_eq!(a[0], json!([0, "0"]));
+    assert_eq!(a[1], json!([50_000, "1"]));
+
+    let vcd = ok(&mut s, json!({"cmd": "trace", "format": "vcd"}));
+    let vcd = vcd["vcd"].as_str().unwrap();
+    assert!(vcd.contains("$timescale 1ps $end"));
+    assert!(vcd.contains("$var wire 1 ! y $end"));
+    assert!(vcd.contains("$var wire 1 \" U1_1A $end"));
+    assert!(vcd.contains("#59000\n0!\n"));
+
+    ok(&mut s, json!({"cmd": "unwatch", "name": "y"}));
+    assert_eq!(
+        fails(&mut s, json!({"cmd": "unwatch", "name": "y"})),
+        "unknown_probe"
+    );
+
+    // Reset: time zero, no drivers, an empty trace for what is still watched.
+    ok(&mut s, json!({"cmd": "reset"}));
+    let state = ok(&mut s, json!({"cmd": "state"}));
+    assert_eq!(state["time"], "0s");
+    assert_eq!(state["drivers"], json!([]));
+    assert_eq!(state["probes"].as_array().unwrap().len(), 1);
+
+    for bad in [
+        json!({"cmd": "clock", "target": "A1"}),
+        json!({"cmd": "clock", "target": "A1", "period": "1us", "freq": "1MHz"}),
+    ] {
+        assert_eq!(fails(&mut s, bad), "bad_request");
+    }
+    assert_eq!(
+        fails(
+            &mut s,
+            json!({"cmd": "clock", "target": "A1", "period": "1ps"})
+        ),
+        "bad_time"
+    );
+    assert_eq!(
+        fails(
+            &mut s,
+            json!({"cmd": "clock", "target": "A1", "period": "1us", "duty": 1.5})
+        ),
+        "bad_value"
+    );
+    ok(
+        &mut s,
+        json!({"cmd": "clock", "target": "A1", "freq": 1000}),
+    );
+}
+
+const AND_SPEC: &str = r#"
+name = "MYAND"
+title = "One 2-input AND gate"
+package = "DIP-8"
+pins = ["A", "B", "Y", "GND", "NC", "NC", "NC", "VCC"]
+delay_ns = 5
+
+[power]
+vcc = "VCC"
+gnd = "GND"
+
+[[output]]
+pin = "Y"
+expr = "A & B"
+
+[[test]]
+name = "truth table"
+inputs = ["A", "B"]
+outputs = ["Y"]
+vectors = ["00 0", "01 0", "10 0", "11 1"]
+"#;
+
+#[test]
+fn custom_chips_are_tested_on_import_and_travel_with_the_project() {
+    let mut s = Session::default();
+    let defined = ok(&mut s, json!({"cmd": "define_chip", "toml": AND_SPEC}));
+    assert_eq!(
+        defined,
+        json!({"name": "MYAND", "pins": 8, "tests_passed": 4})
+    );
+
+    run(
+        &mut s,
+        &[
+            json!({"cmd": "place", "kind": "power", "vcc": "T+1", "gnd": "T-1"}),
+            json!({"cmd": "place", "kind": "myand", "at": "F5"}),
+            json!({"cmd": "connect", "a": "U1.VCC", "b": "T+"}),
+            json!({"cmd": "connect", "a": "U1.GND", "b": "T-"}),
+            json!({"cmd": "drive", "target": "U1.A", "value": 1}),
+            json!({"cmd": "drive", "target": "U1.B", "value": 1}),
+            json!({"cmd": "settle"}),
+        ],
+    );
+    assert_eq!(part(&mut s, "U1")["chip"], "MYAND");
+    assert_eq!(level(&mut s, "U1.Y"), "1");
+    let library = ok(&mut s, json!({"cmd": "library"}));
+    let chip = library["chips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "MYAND")
+        .unwrap();
+    assert_eq!(chip["builtin"], false);
+    assert_eq!(
+        chip["pins"][2],
+        json!({"n": 3, "name": "Y", "role": "output"})
+    );
+
+    // The spec is embedded in the saved project, so the file stands alone.
+    let saved = ok(&mut s, json!({"cmd": "save"}));
+    assert_eq!(
+        saved["project"]["chips"]["MYAND"]["output"][0]["expr"],
+        "A & B"
+    );
+    let mut elsewhere = Session::default();
+    ok(
+        &mut elsewhere,
+        json!({"cmd": "load", "project": saved["project"]}),
+    );
+    ok(
+        &mut elsewhere,
+        json!({"cmd": "drive", "target": "U1.A", "value": 1}),
+    );
+    ok(
+        &mut elsewhere,
+        json!({"cmd": "drive", "target": "U1.B", "value": 0}),
+    );
+    ok(&mut elsewhere, json!({"cmd": "settle"}));
+    assert_eq!(level(&mut elsewhere, "U1.Y"), "0");
+
+    // Undoing the import takes the chip out of the library again... but not
+    // while it is on the board.
+    let mut fresh = Session::default();
+    ok(&mut fresh, json!({"cmd": "define_chip", "toml": AND_SPEC}));
+    ok(&mut fresh, json!({"cmd": "undo"}));
+    assert_eq!(
+        fails(
+            &mut fresh,
+            json!({"cmd": "place", "kind": "chip", "chip": "MYAND", "at": "F5"})
+        ),
+        "unknown_chip"
+    );
+}
+
+#[test]
+fn a_spec_that_fails_its_own_tests_is_refused() {
+    let mut s = Session::default();
+    let before = ok(&mut s, json!({"cmd": "library"}));
+
+    let wrong = AND_SPEC.replace("A & B", "A | B");
+    let error = s
+        .execute(json!({"cmd": "define_chip", "toml": wrong}))
+        .unwrap_err();
+    assert_eq!(error.code, "spec_test_failed");
+    assert!(
+        error.message.contains("fails 2 of its own test checks"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .contains("vector 2 (\"01 0\"): Y is 1, expected 0"),
+        "{}",
+        error.message
+    );
+
+    assert_eq!(
+        fails(&mut s, json!({"cmd": "define_chip", "toml": "name = 5"})),
+        "bad_spec"
+    );
+    assert_eq!(fails(&mut s, json!({"cmd": "define_chip"})), "bad_request");
+    let builtin = AND_SPEC.replace("MYAND", "74HC00");
+    assert_eq!(
+        fails(&mut s, json!({"cmd": "define_chip", "toml": builtin})),
+        "bad_spec"
+    );
+    assert_eq!(ok(&mut s, json!({"cmd": "library"})), before);
+
+    // A spec may come as JSON, and may lack tests; that earns a warning.
+    let untested = json!({
+        "name": "BUF1", "package": "DIP-4", "pins": ["A", "NC", "NC", "Y"],
+        "output": [{"pin": "Y", "expr": "A"}],
+    });
+    let defined = ok(&mut s, json!({"cmd": "define_chip", "spec": untested}));
+    assert_eq!(defined["tests_passed"], 0);
+    assert!(
+        defined["warning"]
+            .as_str()
+            .unwrap()
+            .contains("no test vectors")
+    );
+}
+
+#[test]
+fn update_moves_parts_and_changes_parameters() {
+    let mut s = demo();
+    ok(&mut s, json!({"cmd": "update", "id": "R3", "ohms": 220}));
+    assert_eq!(part(&mut s, "R3")["ohms"], 220);
+    ok(
+        &mut s,
+        json!({"cmd": "update", "id": "led1", "color": "green"}),
+    );
+    assert_eq!(part(&mut s, "LED1")["color"], "green");
+    assert_eq!(
+        fails(
+            &mut s,
+            json!({"cmd": "update", "id": "LED1", "color": "pink"})
+        ),
+        "bad_part"
+    );
+    assert_eq!(
+        fails(&mut s, json!({"cmd": "update", "id": "LED1", "ohms": 5})),
+        "bad_part"
+    );
+    assert_eq!(
+        fails(&mut s, json!({"cmd": "update", "id": "LED1"})),
+        "bad_request"
+    );
+
+    // Pull the chip out and plug it in two columns to the right: the wires
+    // stay where they were, so it loses power.
+    ok(&mut s, json!({"cmd": "update", "id": "U1", "at": "F18"}));
+    ok(&mut s, json!({"cmd": "settle"}));
+    assert_eq!(part(&mut s, "U1")["pins"][0]["hole"], "F18");
+    assert_eq!(part(&mut s, "U1")["state"]["powered"], false);
+    assert!(codes(&mut s).contains(&"unpowered".to_string()));
+    ok(&mut s, json!({"cmd": "undo"}));
+    ok(&mut s, json!({"cmd": "settle"}));
+    assert_eq!(part(&mut s, "U1")["state"]["powered"], true);
+    assert!(lit(&mut s, "LED1"));
+}
+
+#[test]
+fn oscillation_is_reported_not_endured() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        &[
+            json!({"cmd": "place", "kind": "power", "vcc": "T+1", "gnd": "T-1"}),
+            json!({"cmd": "place", "kind": "74HC00", "at": "F10"}),
+            json!({"cmd": "connect", "a": "U1.VCC", "b": "T+"}),
+            json!({"cmd": "connect", "a": "U1.GND", "b": "T-"}),
+            // Output fed back to one input: a ring oscillator gated by 1A.
+            json!({"cmd": "connect", "a": "U1.1Y", "b": "U1.1B"}),
+            json!({"cmd": "drive", "target": "U1.1A", "value": 0}),
+            json!({"cmd": "settle"}),
+        ],
+    );
+    assert_eq!(level(&mut s, "U1.1Y"), "1");
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "U1.1A", "value": 1}),
+    );
+    let error = s
+        .execute(json!({"cmd": "settle", "max": "1us"}))
+        .unwrap_err();
+    assert_eq!(error.code, "not_settled");
+    let error = s
+        .execute(json!({"cmd": "step", "duration": "1s", "max_events": 1000}))
+        .unwrap_err();
+    assert_eq!(error.code, "event_budget");
+    assert!(
+        error.message.contains("after 1000 events"),
+        "{}",
+        error.message
+    );
+    // The same budget is plenty once the loop is gated off again.
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "U1.1A", "value": 0}),
+    );
+    ok(
+        &mut s,
+        json!({"cmd": "step", "duration": "1s", "max_events": 1000}),
+    );
+    assert_eq!(level(&mut s, "U1.1Y"), "1");
+}
+
+#[test]
+fn the_same_commands_always_give_the_same_result() {
+    let script = || {
+        let mut s = demo();
+        run(
+            &mut s,
+            &[
+                json!({"cmd": "watch", "target": "U1.1Y"}),
+                json!({"cmd": "clock", "target": "U1.1A", "period": "70ns", "duty": 0.3}),
+                json!({"cmd": "clock", "target": "U1.1B", "freq": "3MHz"}),
+                json!({"cmd": "step", "duration": "5us"}),
+                json!({"cmd": "press", "id": "SW1"}),
+                json!({"cmd": "step", "duration": "5us"}),
+            ],
+        );
+        let state = ok(&mut s, json!({"cmd": "state"})).to_string();
+        let trace = ok(&mut s, json!({"cmd": "trace"})).to_string();
+        (state, trace)
+    };
+    let first = script();
+    assert_eq!(first, script());
+    assert!(first.1.len() > 1000);
+}
+
+#[test]
+fn switches_remember_their_position_and_buttons_do_not() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        &[
+            json!({"cmd": "place", "kind": "switch", "a": "A1", "b": "A5"}),
+            json!({"cmd": "place", "kind": "button", "a": "B1", "b": "B9"}),
+            json!({"cmd": "press", "id": "SW1"}),
+            json!({"cmd": "press", "id": "SW2"}),
+        ],
+    );
+    assert_eq!(part(&mut s, "SW1")["state"]["closed"], true);
+    assert_eq!(part(&mut s, "SW2")["state"]["closed"], true);
+    let saved = ok(&mut s, json!({"cmd": "save"}));
+    assert_eq!(saved["project"]["parts"][0]["closed"], true);
+    assert_eq!(saved["project"]["parts"][1].get("closed"), None);
+
+    // Flipping a switch is not an edit: undo removes the button that was
+    // placed last and leaves the switch closed.
+    ok(&mut s, json!({"cmd": "undo"}));
+    assert_eq!(
+        ok(&mut s, json!({"cmd": "state"}))["parts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(part(&mut s, "SW1")["state"]["closed"], true);
+
+    let mut reloaded = Session::default();
+    ok(
+        &mut reloaded,
+        json!({"cmd": "load", "project": saved["project"]}),
+    );
+    assert_eq!(part(&mut reloaded, "SW1")["state"]["closed"], true);
+    assert_eq!(part(&mut reloaded, "SW2")["state"]["closed"], false);
+    ok(
+        &mut reloaded,
+        json!({"cmd": "set_switch", "id": "SW1", "closed": false}),
+    );
+    assert_eq!(part(&mut reloaded, "SW1")["state"]["closed"], false);
+}
+
+#[test]
+fn drivers_stay_clipped_to_their_hole_through_edits() {
+    let mut s = Session::default();
+    ok(&mut s, json!({"cmd": "drive", "target": "A5", "value": 1}));
+    assert_eq!(level(&mut s, "E5"), "1");
+    assert_eq!(level(&mut s, "A9"), "Z");
+    // Wire column 5 to column 9: the driver now reaches both.
+    let wire = ok(
+        &mut s,
+        json!({"cmd": "place", "kind": "wire", "from": "B5", "to": "B9"}),
+    );
+    assert_eq!(wire["id"], "W1");
+    assert_eq!(level(&mut s, "A9"), "1");
+    ok(&mut s, json!({"cmd": "remove", "id": "W1"}));
+    assert_eq!(level(&mut s, "A9"), "Z");
+    assert_eq!(level(&mut s, "A5"), "1");
+    // Time did not move while editing.
+    assert_eq!(ok(&mut s, json!({"cmd": "state"}))["time_ps"], 0);
+}
+
+#[test]
+fn text_envelope() {
+    let mut s = Session::default();
+    let reply: Json =
+        serde_json::from_str(&s.execute_json(r#"{"cmd": "read", "target": "A1"}"#)).unwrap();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["result"]["level"], "Z");
+    let reply: Json = serde_json::from_str(&s.execute_json(r#"{"cmd": "nope"}"#)).unwrap();
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["code"], "unknown_command");
+    let reply: Json = serde_json::from_str(&s.execute_json("{not json")).unwrap();
+    assert_eq!(reply["error"]["code"], "bad_request");
+}
+
+#[test]
+fn help_matches_the_dispatcher() {
+    let mut s = Session::default();
+    let help = ok(&mut s, json!({"cmd": "help"}));
+    let commands = help["commands"].as_object().unwrap();
+    assert!(commands.len() >= 25);
+    // Every advertised command exists; called bare it either works or
+    // complains about its arguments, never about its name.
+    for name in commands.keys() {
+        if let Err(e) = s.execute(json!({"cmd": name})) {
+            assert_ne!(e.code, "unknown_command", "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_full_size_board_has_room_to_the_right() {
+    let mut s = Session::default();
+    assert_eq!(
+        fails(
+            &mut s,
+            json!({"cmd": "place", "kind": "74HC00", "at": "F50"})
+        ),
+        "bad_hole"
+    );
+    ok(&mut s, json!({"cmd": "new", "board": "full"}));
+    ok(
+        &mut s,
+        json!({"cmd": "place", "kind": "74HC00", "at": "F50"}),
+    );
+    let layout = ok(&mut s, json!({"cmd": "layout"}));
+    assert_eq!(layout["holes"].as_array().unwrap().len(), 830);
+    assert_eq!(ok(&mut s, json!({"cmd": "state"}))["board"], "full");
+}
+
+#[test]
+fn state_snapshot_has_what_a_front_end_needs() {
+    let mut s = demo();
+    ok(&mut s, json!({"cmd": "settle"}));
+    let state = ok(&mut s, json!({"cmd": "state"}));
+    let chip = state["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "U1")
+        .unwrap();
+    assert_eq!(chip["chip"], "74HC00");
+    assert_eq!(chip["state"], json!({"powered": true}));
+    assert_eq!(chip["pins"].as_array().unwrap().len(), 14);
+    assert_eq!(
+        chip["pins"][2],
+        json!({"n": 3, "name": "1Y", "hole": "F12", "net": "N9", "level": "1"})
+    );
+    // Wires are listed by their two holes only.
+    let wire = state["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "W1")
+        .unwrap();
+    assert_eq!(
+        wire,
+        &json!({"id": "W1", "kind": "wire", "from": "T+2", "to": "B+2", "color": "red"})
+    );
+    // Only nets with something on them are listed, each with its strips.
+    let vcc = state["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "VCC")
+        .unwrap();
+    assert_eq!(vcc["strips"], json!(["A10:E10", "T+", "B+"]));
+    assert_eq!(vcc["level"], "1");
+    assert_eq!(
+        vcc["pins"][0],
+        json!({"part": "PWR1", "n": 1, "name": "vcc"})
+    );
+    assert!(state["nets"].as_array().unwrap().len() < 30);
+    assert_eq!(state["time"], "9ns");
+    assert_eq!(state["pending"], 0);
+}
+
+#[test]
+fn dry_runs_check_without_changing_anything() {
+    let mut s = demo();
+    let before = ok(&mut s, json!({"cmd": "state"}));
+
+    // A placement that would work: the reply says where the pins would go.
+    let would = ok(
+        &mut s,
+        json!({"cmd": "place", "kind": "74HC04", "at": "F20", "dry_run": true}),
+    );
+    assert_eq!(would["id"], "U2");
+    assert_eq!(would["holes"].as_array().unwrap().len(), 14);
+    assert_eq!(would["holes"][0], "F20");
+    assert_eq!(would["pins"]["VCC"], "E20");
+    // One that would not: the same error a real attempt gives.
+    assert_eq!(
+        fails(
+            &mut s,
+            json!({"cmd": "place", "kind": "74HC04", "at": "F14", "dry_run": true})
+        ),
+        "hole_occupied"
+    );
+
+    // Moving a part does not collide with where it is now.
+    let moved = ok(
+        &mut s,
+        json!({"cmd": "update", "id": "U1", "at": "F11", "dry_run": true}),
+    );
+    assert_eq!(moved["holes"][0], "F11");
+    assert_eq!(
+        fails(
+            &mut s,
+            json!({"cmd": "update", "id": "U1", "at": "F25", "dry_run": true})
+        ),
+        "bad_placement"
+    );
+
+    let wire = ok(
+        &mut s,
+        json!({"cmd": "connect", "a": "U1.2Y", "b": "U1.3A", "dry_run": true}),
+    );
+    assert_eq!(wire, json!({"id": "W5", "from": "G15", "to": "D15"}));
+    assert_eq!(
+        fails(
+            &mut s,
+            json!({"cmd": "place", "kind": "led", "anode": "A1", "cathode": "A2", "dry_run": "yes"})
+        ),
+        "bad_request"
+    );
+
+    assert_eq!(ok(&mut s, json!({"cmd": "state"})), before);
+    assert_eq!(fails(&mut s, json!({"cmd": "redo"})), "nothing_to_redo");
+}

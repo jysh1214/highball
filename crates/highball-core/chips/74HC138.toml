@@ -1,0 +1,67 @@
+# 74HC138: 3-to-8 line decoder, active-low outputs
+# The outputs are enabled only while E3 is high and both E1_n and E2_n are
+# low; then the output selected by A2..A0 goes low and the rest stay high.
+spec_version = 1
+name = "74HC138"
+aliases = ["74138", "74LS138", "74HCT138"]
+title = "3-to-8 line decoder, inverting"
+package = "DIP-16"
+pins = ["A0", "A1", "A2", "E1_n", "E2_n", "E3", "Y7_n", "GND", "Y6_n", "Y5_n", "Y4_n", "Y3_n", "Y2_n", "Y1_n", "Y0_n", "VCC"]
+delay_ns = 13
+
+[power]
+vcc = "VCC"
+gnd = "GND"
+
+[[output]]
+pin = "Y0_n"
+expr = "!(E3 & !E1_n & !E2_n & !A2 & !A1 & !A0)"
+
+[[output]]
+pin = "Y1_n"
+expr = "!(E3 & !E1_n & !E2_n & !A2 & !A1 & A0)"
+
+[[output]]
+pin = "Y2_n"
+expr = "!(E3 & !E1_n & !E2_n & !A2 & A1 & !A0)"
+
+[[output]]
+pin = "Y3_n"
+expr = "!(E3 & !E1_n & !E2_n & !A2 & A1 & A0)"
+
+[[output]]
+pin = "Y4_n"
+expr = "!(E3 & !E1_n & !E2_n & A2 & !A1 & !A0)"
+
+[[output]]
+pin = "Y5_n"
+expr = "!(E3 & !E1_n & !E2_n & A2 & !A1 & A0)"
+
+[[output]]
+pin = "Y6_n"
+expr = "!(E3 & !E1_n & !E2_n & A2 & A1 & !A0)"
+
+[[output]]
+pin = "Y7_n"
+expr = "!(E3 & !E1_n & !E2_n & A2 & A1 & A0)"
+
+[[test]]
+name = "selects one output while enabled"
+inputs = ["E1_n", "E2_n", "E3", "A2", "A1", "A0"]
+outputs = ["Y0_n", "Y1_n", "Y2_n", "Y3_n", "Y4_n", "Y5_n", "Y6_n", "Y7_n"]
+vectors = [
+    "001000 01111111",
+    "001001 10111111",
+    "001010 11011111",
+    "001011 11101111",
+    "001100 11110111",
+    "001101 11111011",
+    "001110 11111101",
+    "001111 11111110",
+]
+
+[[test]]
+name = "all outputs high while disabled"
+inputs = ["E1_n", "E2_n", "E3", "A2", "A1", "A0"]
+outputs = ["Y0_n", "Y1_n", "Y2_n", "Y3_n", "Y4_n", "Y5_n", "Y6_n", "Y7_n"]
+vectors = ["101000 11111111", "011000 11111111", "000000 11111111", "111111 11111111"]

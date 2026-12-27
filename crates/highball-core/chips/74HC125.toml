@@ -1,0 +1,58 @@
+# 74HC125: Quad bus buffer with tri-state outputs
+# Each buffer has its own active-low output enable. While nOE is high the
+# output is high impedance, so several buffers can share one bus line.
+spec_version = 1
+name = "74HC125"
+aliases = ["74125", "74LS125", "74HCT125"]
+title = "Quad tri-state bus buffer"
+package = "DIP-14"
+pins = ["1OE_n", "1A", "1Y", "2OE_n", "2A", "2Y", "GND", "3Y", "3A", "3OE_n", "4Y", "4A", "4OE_n", "VCC"]
+delay_ns = 10
+
+[power]
+vcc = "VCC"
+gnd = "GND"
+
+[[output]]
+pin = "1Y"
+expr = "1A"
+enable = "!1OE_n"
+
+[[output]]
+pin = "2Y"
+expr = "2A"
+enable = "!2OE_n"
+
+[[output]]
+pin = "3Y"
+expr = "3A"
+enable = "!3OE_n"
+
+[[output]]
+pin = "4Y"
+expr = "4A"
+enable = "!4OE_n"
+
+[[test]]
+name = "buffer 1 function table"
+inputs = ["1OE_n", "1A"]
+outputs = ["1Y"]
+vectors = ["00 0", "01 1", "10 Z", "11 Z"]
+
+[[test]]
+name = "buffer 2 function table"
+inputs = ["2OE_n", "2A"]
+outputs = ["2Y"]
+vectors = ["00 0", "01 1", "10 Z", "11 Z"]
+
+[[test]]
+name = "buffer 3 function table"
+inputs = ["3OE_n", "3A"]
+outputs = ["3Y"]
+vectors = ["00 0", "01 1", "10 Z", "11 Z"]
+
+[[test]]
+name = "buffer 4 function table"
+inputs = ["4OE_n", "4A"]
+outputs = ["4Y"]
+vectors = ["00 0", "01 1", "10 Z", "11 Z"]

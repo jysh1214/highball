@@ -1,0 +1,43 @@
+# 74HC04: Hex inverter
+# Function table: Y = !A. Delay is the typical tpd at VCC = 4.5 V.
+spec_version = 1
+name = "74HC04"
+aliases = ["7404", "74LS04", "74HCT04"]
+title = "Hex inverter"
+package = "DIP-14"
+pins = ["1A", "1Y", "2A", "2Y", "3A", "3Y", "GND", "4Y", "4A", "5Y", "5A", "6Y", "6A", "VCC"]
+delay_ns = 8
+
+[power]
+vcc = "VCC"
+gnd = "GND"
+
+[[output]]
+pin = "1Y"
+expr = "!1A"
+
+[[output]]
+pin = "2Y"
+expr = "!2A"
+
+[[output]]
+pin = "3Y"
+expr = "!3A"
+
+[[output]]
+pin = "4Y"
+expr = "!4A"
+
+[[output]]
+pin = "5Y"
+expr = "!5A"
+
+[[output]]
+pin = "6Y"
+expr = "!6A"
+
+[[test]]
+name = "all six inverters"
+inputs = ["1A", "2A", "3A", "4A", "5A", "6A"]
+outputs = ["1Y", "2Y", "3Y", "4Y", "5Y", "6Y"]
+vectors = ["000000 111111", "111111 000000", "101010 010101", "010101 101010", "Z00000 X11111"]

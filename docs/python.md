@@ -1,0 +1,75 @@
+# Python API
+
+```sh
+uv sync    # builds the package into .venv
+```
+
+```python
+import highball as hb
+
+s = hb.Session()                          # an empty half-size board
+s.place("power", vcc="T+1", gnd="T-1")    # -> "PWR1"
+s.place("74HC00", at="F10")               # -> "U1"; pin 1 in hole F10
+s.connect("U1.VCC", "T+")                 # a wire, on free holes it picks itself
+s.connect("U1.GND", "T-")
+
+s.drive("U1.1A", 1)                       # clip a signal onto a pin
+s.drive("U1.1B", 1)
+s.settle()                                # let the gate react (9 ns)
+assert s.read("U1.1Y") == "0"
+
+for d in s.diagnostics():                 # floating inputs, shorts, contention, ...
+    print(d["severity"], d["message"])
+s.save("board.json")
+```
+
+`help(hb.Session)` documents every method. [`examples/nand_led.py`](../examples/nand_led.py)
+is a complete circuit.
+
+## Things worth knowing
+
+- **Targets** name a net by anything on it: a hole (`"A5"`), a rail (`"T+"`)
+  or a pin (`"U1.3"`, `"U1.1Y"`, `"LED1.anode"`).
+- **Times** are strings with a unit (`"20ns"`, `"1.5us"`, `"3ms"`); a bare
+  number means nanoseconds.
+- **Time only moves when you say so**, with `step("20ns")` or `settle()`.
+  Driving a signal takes effect at once; chip outputs follow after their
+  propagation delay. So the same script always gives the same result.
+- **A rejected command changes nothing** and raises `HighballError` with a
+  stable `code` (`hole_occupied`, `not_settled`, ...) and a `message`.
+- `dry_run=True` on `place`, `update` and `connect` only checks: the call
+  raises if the move is not allowed, and changes nothing either way.
+- `read()` returns `"0"`, `"1"`, `"X"` (unknown) or `"Z"` (nothing is
+  driving the net). `probe()` adds the net name and the
+  [strength](simulation.md#levels-and-strengths).
+
+## Methods
+
+| | |
+|---|---|
+| Project | `new` `save` `load`; `hb.load(path)` opens a file in a new session |
+| Edit | `place` `wire` `connect` `update` `remove` `undo` `redo` `define_chip` |
+| Stimulus | `drive` `undrive` `clock` `press` `release` |
+| Time | `step` `settle` `reset`; properties `time`, `time_ps` |
+| Look | `read` `probe` `state` `part` `lit` `diagnostics` `netlist` `library` `layout` |
+| Waveforms | `watch` `unwatch` `trace` `vcd` |
+| Anything else | `command(cmd, **args)` sends a raw [protocol command](protocol.md) |
+
+`watch()` records a net. `trace()` returns the changes as
+`{name: [(time_ps, level), ...]}`, and `vcd()` writes them for GTKWave or
+Surfer.
+
+## Working on the board in the browser
+
+`attach` gives the same API on the session a running `highball serve` is
+showing:
+
+```python
+s = hb.attach("http://127.0.0.1:7878")
+s.pause()                # stop the real-time clock: exact, repeatable timing
+s.place("led", anode="A1", cathode="A2")   # appears on screen as you run this
+```
+
+The server normally advances time on its own. `pause()` stops that, so that
+time moves only with `step()` and `settle()`, as it does in-process;
+`run(speed=...)` starts it again.

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>highball</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="toolbar">
+    <span class="brand">highball</span>
+
+    <div class="group modes" role="radiogroup" aria-label="Mode">
+      <button data-mode="component" title="Place, move and remove parts (C)">Component</button>
+      <button data-mode="wire" title="Connect holes with jumper wires (W)">Wire</button>
+      <button data-mode="interact" title="Press buttons and drive signals (I)">Interact</button>
+    </div>
+
+    <div class="group">
+      <button id="undo" title="Undo (Ctrl+Z)">Undo</button>
+      <button id="redo" title="Redo (Ctrl+Shift+Z)">Redo</button>
+    </div>
+
+    <div class="group">
+      <button id="run" title="Run or pause the clock (Space)">Pause</button>
+      <select id="speed" title="How much simulated time passes per real second">
+        <option value="1">real time</option>
+        <option value="0.001">1 ms / s</option>
+        <option value="0.000001">1 µs / s</option>
+        <option value="0.0000001">100 ns / s</option>
+        <option value="0.00000001">10 ns / s</option>
+      </select>
+      <span id="time" title="Simulated time">0s</span>
+    </div>
+
+    <div class="group right">
+      <select id="board-size" title="Size of the board that New starts">
+        <option value="half">half size</option>
+        <option value="full">full size</option>
+      </select>
+      <button id="new" title="Start an empty board">New</button>
+      <button id="open" title="Open a saved project">Open…</button>
+      <button id="save" title="Save the project">Save</button>
+      <span id="status" title="Connection to the server"></span>
+    </div>
+
+    <input id="open-file" type="file" accept=".json,application/json" hidden>
+    <input id="chip-file" type="file" accept=".toml,.json" hidden>
+  </header>
+
+  <main>
+    <aside id="palette" aria-label="Parts"></aside>
+    <section id="stage">
+      <svg id="board" xmlns="http://www.w3.org/2000/svg"></svg>
+    </section>
+    <aside id="inspector">
+      <section id="selection"></section>
+      <section id="diagnostics"></section>
+      <section id="signals"></section>
+    </aside>
+  </main>
+
+  <footer id="statusbar"><span id="hint"></span><span id="hover"></span></footer>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

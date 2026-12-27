@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "highball"
+description = "A breadboard hardware simulator you can script"
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["version"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.maturin]
+manifest-path = "crates/highball-py/Cargo.toml"
+python-source = "python"
+module-name = "highball._core"
+
+# Rebuild the extension when the Rust side changes, not only pyproject.toml.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "crates/**/Cargo.toml" },
+    { file = "crates/**/*.rs" },
+    { file = "crates/highball-core/chips/*.toml" },
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

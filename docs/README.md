@@ -1,0 +1,35 @@
+# highball documentation
+
+| Page | What is in it |
+|---|---|
+| [The browser UI](ui.md) | Starting the server, the three modes, keys, panels |
+| [Python API](python.md) | Scripting a board, in-process or attached to a running server |
+| [How the simulation works](simulation.md) | Levels and strengths, time, diagnostics, what is not modelled |
+| [Command protocol](protocol.md) | The JSON commands that every client sends |
+| [Chip specs](chip-specs.md) | Describing a chip in TOML, with its own test vectors |
+| [Project files](project-files.md) | The saved format: hole addresses and part kinds |
+| [Architecture](architecture.md) | How the repository is put together |
+
+## What highball is
+
+- **A real breadboard.** Parts go into holes (`A5`, `J30`, `T+3`). The five
+  holes of a strip are joined, the rails run the length of the board, a hole
+  takes one lead, and a DIP chip has to straddle the centre channel. What you
+  build here is what you would build on the bench.
+- **Digital simulation with drive strength.** Nets carry `0`, `1`, `X` or
+  `Z`, driven at supply, strong or weak strength. That is enough for
+  pull-ups, pull-downs, open-drain buses, tri-state outputs and LED series
+  resistors, without an analog solver, and it keeps every result exact and
+  repeatable.
+- **One protocol for everyone.** The UI, the Python package and `curl` all
+  send the same JSON commands to the same session. Anything the UI can do,
+  an agent can do, and each sees what the other did.
+- **Chips are data.** A chip is a small TOML spec: pins, a boolean expression
+  per output, and its own test vectors, which are run on import.
+
+## Not there yet
+
+- Analog behaviour of any kind, and microcontrollers.
+- Sequential chip specs (flip-flops, counters, memories).
+- LEDs and diodes that conduct: two LEDs in series, or diode logic.
+- More than one board; a schematic view.

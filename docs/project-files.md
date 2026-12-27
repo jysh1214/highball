@@ -1,0 +1,67 @@
+# Project files
+
+A project is plain JSON with one part per line, so it reads and diffs like a
+parts list. Only what is plugged in where is stored; which pins are
+connected is worked out from that.
+
+```json
+{
+  "schema_version": 1,
+  "board": "half",
+  "parts": [
+    {"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1", "volts": 5},
+    {"id": "U1", "kind": "chip", "chip": "74HC00", "at": "F10"},
+    {"id": "W1", "kind": "wire", "from": "A10", "to": "T+8", "color": "red"},
+    {"id": "R1", "kind": "resistor", "a": "G10", "b": "G6", "ohms": 10000}
+  ]
+}
+```
+
+[`examples/nand_led.json`](../examples/nand_led.json) is a complete one.
+Custom chips are embedded under a top-level `"chips"` key, as
+[specs](chip-specs.md) keyed by name, so a project file stands alone.
+
+```sh
+highball check board.json          # load, settle, print the diagnostics
+highball check board.json --json   # the same as JSON
+```
+
+`check` exits non-zero if the project has an error.
+
+## Holes
+
+`board` is `"half"` (400 tie points) or `"full"` (830).
+
+| | half | full |
+|---|---|---|
+| Terminal holes | `A1` – `J30` | `A1` – `J63` |
+| Rail holes | `T+1` – `T+25`, and likewise `T-`, `B+`, `B-` | `T+1` – `T+50`, ... |
+
+Rows A–E of a column are one metal strip, rows F–J another; the centre
+channel runs between E and F. Each rail (`T+` and `T-` along the top, `B+`
+and `B-` along the bottom) is one strip from end to end.
+
+The rules a project has to follow are the physical ones: a lead goes in a
+hole that exists, a hole takes one lead, and nothing can be plugged in under
+a chip body.
+
+## Parts
+
+| `kind` | Fields |
+|---|---|
+| `power` | `vcc`, `gnd` (holes), `volts` (default 5) |
+| `chip` | `chip` (part number), `at` (the hole of pin 1) |
+| `resistor` | `a`, `b`, `ohms` (default 1000) |
+| `led` | `anode`, `cathode`, `color`: red, green, yellow, blue, white, orange |
+| `button` | `a`, `b`. Momentary: closed only while held |
+| `switch` | `a`, `b`, `closed`. A toggle; its position is saved |
+| `wire` | `from`, `to`, `color`: red, black, yellow, green, blue, orange, white, purple, brown, gray |
+
+A chip straddles the centre channel. With pin 1 in row F the notch points
+left and the pins count rightwards along row F, then back along row E. With
+pin 1 in row E the chip is turned around.
+
+Ids are a letter followed by letters, digits or `_`. When a part is placed
+without one it gets the next free `U1`, `R1`, `LED1`, `SW1`, `PWR1` or `W1`.
+
+An unknown key anywhere in the file is an error.

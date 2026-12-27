@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/highball-core", "crates/highball", "crates/highball-py"]
+# The Python extension needs a Python toolchain to link; build it with maturin
+# (see pyproject.toml), not with a bare `cargo build`.
+default-members = ["crates/highball-core", "crates/highball"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+highball-core = { path = "crates/highball-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+debug = "line-tables-only"

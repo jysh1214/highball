@@ -1,0 +1,834 @@
+//! Chip definitions ("specs").
+//!
+//! A spec is a small declarative document, TOML or JSON, that says enough
+//! about a chip to simulate it: the package, the pin names, which pins are
+//! power, and a boolean expression for each output. It also carries its own
+//! test vectors, normally the function table from the datasheet. They are run
+//! when a spec is imported, so a spec that does not behave as it claims is
+//! rejected instead of quietly simulating the wrong chip.
+//!
+//! The built-in library is written in exactly this format (see `chips/`).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, bail, err};
+use crate::expr::{self, Expr};
+use crate::logic::{Signal, Value};
+use crate::netlist::Netlist;
+use crate::sim::Sim;
+use crate::time::{NS, Time};
+
+pub const SPEC_VERSION: u32 = 1;
+const DEFAULT_DELAY_NS: f64 = 10.0;
+
+fn default_spec_version() -> u32 {
+    SPEC_VERSION
+}
+
+fn is_push_pull(drive: &DriveKind) -> bool {
+    *drive == DriveKind::PushPull
+}
+
+/// A chip spec exactly as written by its author.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChipSpec {
+    #[serde(default = "default_spec_version")]
+    pub spec_version: u32,
+    /// Part number, e.g. `"74HC00"`.
+    pub name: String,
+    /// Other part numbers that behave the same at this level of detail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// `"DIP-14"`; append `W` for a 0.6" wide body (`"DIP-28W"`).
+    pub package: String,
+    /// Pin names in pin-number order (the first entry is pin 1). Names use
+    /// letters, digits and `_`; use `"NC"` for unconnected pins.
+    pub pins: Vec<String>,
+    /// Default propagation delay for every output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ns: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<PowerSpec>,
+    #[serde(default, rename = "output", skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputSpec>,
+    #[serde(default, rename = "test", skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<TestSpec>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PowerSpec {
+    pub vcc: String,
+    pub gnd: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputSpec {
+    pub pin: String,
+    /// Logic level of the output, as an expression over pin names.
+    pub expr: String,
+    /// When present and false, the output is high impedance (tri-state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable: Option<String>,
+    #[serde(default, skip_serializing_if = "is_push_pull")]
+    pub drive: DriveKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ns: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveKind {
+    /// Drives both 0 and 1.
+    #[default]
+    PushPull,
+    /// Only ever pulls low; a logic 1 lets go of the net.
+    OpenDrain,
+}
+
+/// Test vectors: drive `inputs`, wait for the outputs to settle, compare.
+///
+/// Each vector is `"<inputs> <outputs>"` with one character per listed pin.
+/// Inputs: `0`, `1`, or `Z` (leave undriven). Expected outputs: `0`, `1`,
+/// `Z` (high impedance), `X` (unknown) or `-` (don't care).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestSpec {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub vectors: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinRole {
+    Input,
+    Output,
+    /// Driven by the chip and also read by it.
+    Bidir,
+    Vcc,
+    Gnd,
+    /// Not involved in any expression.
+    Unused,
+}
+
+#[derive(Debug)]
+pub struct Output {
+    /// Pin index (0-based).
+    pub pin: usize,
+    pub expr: Expr,
+    pub enable: Option<Expr>,
+    pub drive: DriveKind,
+    pub delay: Time,
+    /// Pins this output depends on.
+    pub reads: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct Test {
+    name: String,
+    inputs: Vec<usize>,
+    outputs: Vec<usize>,
+    vectors: Vec<Vector>,
+}
+
+#[derive(Debug)]
+struct Vector {
+    text: String,
+    drive: Vec<Option<Value>>,
+    expect: Vec<Expect>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    Level(Value),
+    HighZ,
+    Unknown,
+    Any,
+}
+
+/// A validated, ready-to-simulate chip.
+#[derive(Debug)]
+pub struct ChipDef {
+    pub name: String,
+    pub spec: ChipSpec,
+    pub pin_count: usize,
+    /// Row spacing in hole pitches: 3 or 6.
+    pub width: u8,
+    pub roles: Vec<PinRole>,
+    pub vcc: Option<usize>,
+    pub gnd: Option<usize>,
+    pub outputs: Vec<Output>,
+    /// Pins whose level the chip reacts to (inputs and power).
+    pub watched: Vec<bool>,
+    pub max_delay: Time,
+    tests: Vec<Test>,
+}
+
+fn valid_pin_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_chip_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// `"DIP-14"` → (14, 3); `"DIP-28W"` → (28, 6).
+fn parse_package(text: &str) -> std::result::Result<(usize, u8), String> {
+    let upper = text.trim().to_ascii_uppercase();
+    let bad = || format!("unsupported package {text:?} (expected e.g. \"DIP-14\" or \"DIP-28W\")");
+    let rest = upper
+        .strip_prefix("PDIP")
+        .or_else(|| upper.strip_prefix("DIP"))
+        .ok_or_else(bad)?;
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    let (digits, wide) = match rest.strip_suffix('W') {
+        Some(digits) => (digits, true),
+        None => (rest, false),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let pins: usize = digits.parse().map_err(|_| bad())?;
+    if !(4..=64).contains(&pins) || pins % 2 != 0 {
+        return Err(format!(
+            "package {text:?}: a DIP needs an even pin count between 4 and 64"
+        ));
+    }
+    Ok((pins, if wide { 6 } else { 3 }))
+}
+
+fn delay_ps(ns: f64) -> std::result::Result<Time, String> {
+    if !ns.is_finite() || !(0.0..=1e9).contains(&ns) {
+        return Err(format!("delay_ns {ns} is out of range"));
+    }
+    // An output can never change in zero time: every delay is at least 1 ps,
+    // which keeps the event queue strictly moving forward.
+    Ok(((ns * NS as f64).round() as Time).max(1))
+}
+
+struct Compiled {
+    width: u8,
+    roles: Vec<PinRole>,
+    vcc: Option<usize>,
+    gnd: Option<usize>,
+    outputs: Vec<Output>,
+    watched: Vec<bool>,
+    tests: Vec<Test>,
+}
+
+fn compile(spec: &ChipSpec) -> std::result::Result<Compiled, String> {
+    if spec.spec_version != SPEC_VERSION {
+        return Err(format!(
+            "spec_version {} is not supported (this build reads version {SPEC_VERSION})",
+            spec.spec_version
+        ));
+    }
+    if !valid_chip_name(&spec.name) {
+        return Err("the name may only use letters, digits, '-' and '_'".to_string());
+    }
+    for alias in &spec.aliases {
+        if !valid_chip_name(alias) {
+            return Err(format!(
+                "alias {alias:?} may only use letters, digits, '-' and '_'"
+            ));
+        }
+    }
+    let (pin_count, width) = parse_package(&spec.package)?;
+    if spec.pins.len() != pin_count {
+        return Err(format!(
+            "package {} has {pin_count} pins but `pins` lists {}",
+            spec.package,
+            spec.pins.len()
+        ));
+    }
+    for (i, name) in spec.pins.iter().enumerate() {
+        if !valid_pin_name(name) {
+            return Err(format!(
+                "pin {} is named {name:?}; names use letters, digits and '_' and cannot be a bare number",
+                i + 1
+            ));
+        }
+        if name != "NC" && spec.pins[..i].contains(name) {
+            return Err(format!("pin name {name:?} is used twice"));
+        }
+    }
+    let index = |name: &str| {
+        if name == "NC" {
+            None
+        } else {
+            spec.pins.iter().position(|pin| pin == name)
+        }
+    };
+    let pin = |name: &str, what: &str| {
+        index(name).ok_or_else(|| format!("{what} refers to unknown pin {name:?}"))
+    };
+
+    let (vcc, gnd) = match &spec.power {
+        Some(power) => {
+            let (vcc, gnd) = (pin(&power.vcc, "power.vcc")?, pin(&power.gnd, "power.gnd")?);
+            if vcc == gnd {
+                return Err("power.vcc and power.gnd are the same pin".to_string());
+            }
+            (Some(vcc), Some(gnd))
+        }
+        None => (None, None),
+    };
+    let is_power = |i: usize| Some(i) == vcc || Some(i) == gnd;
+
+    let default_delay = delay_ps(spec.delay_ns.unwrap_or(DEFAULT_DELAY_NS))?;
+    let parse_expr = |src: &str, what: &str| -> std::result::Result<(Expr, Vec<usize>), String> {
+        let expr = expr::parse(src, &index).map_err(|e| format!("{what} {src:?}: {e}"))?;
+        let mut reads = Vec::new();
+        expr.collect_pins(&mut reads);
+        if let Some(&p) = reads.iter().find(|&&p| is_power(p)) {
+            return Err(format!("{what} {src:?} reads power pin {}", spec.pins[p]));
+        }
+        Ok((expr, reads))
+    };
+
+    let mut outputs: Vec<Output> = Vec::new();
+    for out in &spec.outputs {
+        let what = format!("output {:?}", out.pin);
+        let p = pin(&out.pin, "an [[output]]")?;
+        if is_power(p) {
+            return Err(format!("{what} is a power pin"));
+        }
+        if outputs.iter().any(|o| o.pin == p) {
+            return Err(format!("{what} is defined twice"));
+        }
+        let (expr, mut reads) = parse_expr(&out.expr, &format!("{what}: expr"))?;
+        let enable = match &out.enable {
+            Some(src) => {
+                let (enable, more) = parse_expr(src, &format!("{what}: enable"))?;
+                reads.extend(more);
+                Some(enable)
+            }
+            None => None,
+        };
+        reads.sort_unstable();
+        reads.dedup();
+        let delay = match out.delay_ns {
+            Some(ns) => delay_ps(ns)?,
+            None => default_delay,
+        };
+        outputs.push(Output {
+            pin: p,
+            expr,
+            enable,
+            drive: out.drive,
+            delay,
+            reads,
+        });
+    }
+
+    let mut roles = Vec::with_capacity(pin_count);
+    let mut watched = Vec::with_capacity(pin_count);
+    for i in 0..pin_count {
+        let drives = outputs.iter().any(|o| o.pin == i);
+        let reads = outputs.iter().any(|o| o.reads.contains(&i));
+        roles.push(if Some(i) == vcc {
+            PinRole::Vcc
+        } else if Some(i) == gnd {
+            PinRole::Gnd
+        } else {
+            match (drives, reads) {
+                (true, true) => PinRole::Bidir,
+                (true, false) => PinRole::Output,
+                (false, true) => PinRole::Input,
+                (false, false) => PinRole::Unused,
+            }
+        });
+        watched.push(reads || is_power(i));
+    }
+
+    let mut tests = Vec::new();
+    for (t, test) in spec.tests.iter().enumerate() {
+        let label = if test.name.is_empty() {
+            format!("test #{}", t + 1)
+        } else {
+            test.name.clone()
+        };
+        let what = format!("test {label:?}");
+        let mut inputs = Vec::new();
+        for name in &test.inputs {
+            let p = pin(name, &what)?;
+            if is_power(p) {
+                return Err(format!("{what} drives power pin {name}"));
+            }
+            inputs.push(p);
+        }
+        let mut checked = Vec::new();
+        for name in &test.outputs {
+            checked.push(pin(name, &what)?);
+        }
+        let mut vectors = Vec::new();
+        for text in &test.vectors {
+            let groups: Vec<&str> = text.split_whitespace().collect();
+            let [stimulus, expected] = groups[..] else {
+                return Err(format!(
+                    "{what}: vector {text:?} should be \"<inputs> <outputs>\""
+                ));
+            };
+            if stimulus.chars().count() != inputs.len() || expected.chars().count() != checked.len()
+            {
+                return Err(format!(
+                    "{what}: vector {text:?} needs {} input and {} output characters",
+                    inputs.len(),
+                    checked.len()
+                ));
+            }
+            let mut drive = Vec::new();
+            for c in stimulus.chars() {
+                drive.push(match c.to_ascii_uppercase() {
+                    '0' => Some(Value::Zero),
+                    '1' => Some(Value::One),
+                    'Z' => None,
+                    _ => return Err(format!("{what}: vector {text:?}: inputs are 0, 1 or Z")),
+                });
+            }
+            let mut expect = Vec::new();
+            for c in expected.chars() {
+                expect.push(match c.to_ascii_uppercase() {
+                    '0' => Expect::Level(Value::Zero),
+                    '1' => Expect::Level(Value::One),
+                    'Z' => Expect::HighZ,
+                    'X' => Expect::Unknown,
+                    '-' => Expect::Any,
+                    _ => {
+                        return Err(format!(
+                            "{what}: vector {text:?}: expected outputs are 0, 1, Z, X or -"
+                        ));
+                    }
+                });
+            }
+            vectors.push(Vector {
+                text: text.clone(),
+                drive,
+                expect,
+            });
+        }
+        tests.push(Test {
+            name: label,
+            inputs,
+            outputs: checked,
+            vectors,
+        });
+    }
+
+    Ok(Compiled {
+        width,
+        roles,
+        vcc,
+        gnd,
+        outputs,
+        watched,
+        tests,
+    })
+}
+
+impl ChipDef {
+    /// Validate a spec and prepare it for simulation. This checks that the
+    /// spec is well formed; [`ChipDef::run_tests`] checks that it is right.
+    pub fn compile(spec: ChipSpec) -> Result<ChipDef> {
+        let compiled =
+            compile(&spec).map_err(|msg| err!("bad_spec", "chip spec {:?}: {msg}", spec.name))?;
+        let Compiled {
+            width,
+            roles,
+            vcc,
+            gnd,
+            outputs,
+            watched,
+            tests,
+        } = compiled;
+        let max_delay = outputs.iter().map(|o| o.delay).max().unwrap_or(1);
+        Ok(ChipDef {
+            name: spec.name.clone(),
+            pin_count: spec.pins.len(),
+            spec,
+            width,
+            roles,
+            vcc,
+            gnd,
+            outputs,
+            watched,
+            max_delay,
+            tests,
+        })
+    }
+
+    pub fn pin_name(&self, index: usize) -> &str {
+        &self.spec.pins[index]
+    }
+
+    /// Find a pin by number (`"3"`) or by name (`"1Y"`, case-insensitive).
+    pub fn find_pin(&self, text: &str) -> Option<usize> {
+        if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+            let number: usize = text.parse().ok()?;
+            return (1..=self.pin_count).contains(&number).then(|| number - 1);
+        }
+        self.spec
+            .pins
+            .iter()
+            .position(|pin| pin != "NC" && pin.eq_ignore_ascii_case(text))
+    }
+
+    pub fn test_count(&self) -> usize {
+        self.tests.iter().map(|t| t.vectors.len()).sum()
+    }
+
+    /// Run the spec's own test vectors against the simulated chip, alone on
+    /// an ideal supply. Returns one message per failed check.
+    pub fn run_tests(self: &Arc<Self>) -> Vec<String> {
+        let mut failures = Vec::new();
+        for test in &self.tests {
+            // Each test starts from a fresh chip.
+            let mut sim = Sim::new(Netlist::for_chip(self));
+            let budget = self.max_delay * 8 + NS;
+            for (v, vector) in test.vectors.iter().enumerate() {
+                for (&pin, level) in test.inputs.iter().zip(&vector.drive) {
+                    let key = self.pin_name(pin);
+                    match level {
+                        Some(value) => sim.drive_level(key, pin, *value),
+                        None => {
+                            sim.remove_driver(key);
+                        }
+                    }
+                }
+                let deadline = sim.time() + budget;
+                sim.settle(deadline, u64::MAX);
+                for (&pin, expect) in test.outputs.iter().zip(&vector.expect) {
+                    let got = sim.signal(pin);
+                    let ok = match expect {
+                        Expect::Level(value) => !got.is_z() && got.value == *value,
+                        Expect::HighZ => got.is_z(),
+                        Expect::Unknown => !got.is_z() && got.value == Value::X,
+                        Expect::Any => true,
+                    };
+                    if !ok {
+                        failures.push(format!(
+                            "{}: vector {} ({:?}): {} is {}, expected {}",
+                            test.name,
+                            v + 1,
+                            vector.text,
+                            self.pin_name(pin),
+                            got.level(),
+                            match expect {
+                                Expect::Level(value) => value.as_char(),
+                                Expect::HighZ => 'Z',
+                                Expect::Unknown => 'X',
+                                Expect::Any => '-',
+                            }
+                        ));
+                    }
+                }
+            }
+        }
+        failures
+    }
+
+    /// What an output drives for the given pin readings.
+    pub fn output_signal(&self, output: &Output, pins: &[Value]) -> Signal {
+        let enabled = output
+            .enable
+            .as_ref()
+            .map_or(Value::One, |enable| enable.eval(pins));
+        match enabled {
+            Value::Zero => Signal::Z,
+            Value::X => Signal::strong(Value::X),
+            Value::One => match (output.drive, output.expr.eval(pins)) {
+                (DriveKind::OpenDrain, Value::One) => Signal::Z,
+                (_, value) => Signal::strong(value),
+            },
+        }
+    }
+}
+
+/// Read a chip spec written in TOML.
+pub fn parse_spec_toml(text: &str) -> Result<ChipSpec> {
+    toml::from_str(text).map_err(|e| err!("bad_spec", "cannot read chip spec: {e}"))
+}
+
+const BUILTIN_SPECS: &[(&str, &str)] = &[
+    ("74HC00", include_str!("../chips/74HC00.toml")),
+    ("74HC02", include_str!("../chips/74HC02.toml")),
+    ("74HC03", include_str!("../chips/74HC03.toml")),
+    ("74HC04", include_str!("../chips/74HC04.toml")),
+    ("74HC08", include_str!("../chips/74HC08.toml")),
+    ("74HC32", include_str!("../chips/74HC32.toml")),
+    ("74HC86", include_str!("../chips/74HC86.toml")),
+    ("74HC125", include_str!("../chips/74HC125.toml")),
+    ("74HC138", include_str!("../chips/74HC138.toml")),
+];
+
+fn builtin() -> &'static BTreeMap<String, Arc<ChipDef>> {
+    static BUILTIN: OnceLock<BTreeMap<String, Arc<ChipDef>>> = OnceLock::new();
+    BUILTIN.get_or_init(|| {
+        BUILTIN_SPECS
+            .iter()
+            .map(|(file, text)| {
+                let def = parse_spec_toml(text)
+                    .and_then(ChipDef::compile)
+                    .unwrap_or_else(|e| panic!("built-in chip {file}: {e}"));
+                assert_eq!(
+                    def.name, *file,
+                    "built-in chip file name must match its `name`"
+                );
+                (def.name.clone(), Arc::new(def))
+            })
+            .collect()
+    })
+}
+
+/// The chips a project can use: the built-in ones plus its own.
+#[derive(Clone, Debug, Default)]
+pub struct Library {
+    custom: BTreeMap<String, Arc<ChipDef>>,
+}
+
+impl Library {
+    /// Compile a project's embedded chip specs.
+    pub fn from_specs(specs: &BTreeMap<String, ChipSpec>) -> Result<Library> {
+        let mut library = Library::default();
+        for (name, spec) in specs {
+            if *name != spec.name {
+                bail!(
+                    "bad_spec",
+                    "chip {name:?} is stored under the wrong name ({:?})",
+                    spec.name
+                );
+            }
+            library.insert(Arc::new(ChipDef::compile(spec.clone())?))?;
+        }
+        Ok(library)
+    }
+
+    pub fn is_builtin(name: &str) -> bool {
+        builtin()
+            .values()
+            .any(|def| def.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Add or replace a custom chip. Built-in part numbers cannot be reused.
+    pub fn insert(&mut self, def: Arc<ChipDef>) -> Result<()> {
+        if Library::is_builtin(&def.name) {
+            bail!(
+                "bad_spec",
+                "{} is a built-in chip; give your spec a different name",
+                def.name
+            );
+        }
+        self.custom.insert(def.name.clone(), def);
+        Ok(())
+    }
+
+    /// Look a chip up by part number or alias, ignoring case.
+    pub fn get(&self, name: &str) -> Option<&Arc<ChipDef>> {
+        let name = name.trim();
+        let all = || self.custom.values().chain(builtin().values());
+        all()
+            .find(|def| def.name.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                all().find(|def| {
+                    def.spec
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(name))
+                })
+            })
+    }
+
+    pub fn require(&self, name: &str) -> Result<&Arc<ChipDef>> {
+        self.get(name).ok_or_else(|| {
+            let known: Vec<&str> = self.iter().map(|(def, _)| def.name.as_str()).collect();
+            err!(
+                "unknown_chip",
+                "no chip called {name:?} (available: {})",
+                known.join(", ")
+            )
+        })
+    }
+
+    /// Every chip with a flag telling whether it is built in.
+    pub fn iter(&self) -> impl Iterator<Item = (&Arc<ChipDef>, bool)> {
+        builtin()
+            .values()
+            .map(|def| (def, true))
+            .chain(self.custom.values().map(|def| (def, false)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nand_spec() -> ChipSpec {
+        parse_spec_toml(
+            r#"
+            name = "TEST00"
+            package = "DIP-8"
+            pins = ["A", "B", "Y", "GND", "NC", "NC", "OE_n", "VCC"]
+            delay_ns = 5
+
+            [power]
+            vcc = "VCC"
+            gnd = "GND"
+
+            [[output]]
+            pin = "Y"
+            expr = "!(A & B)"
+            enable = "!OE_n"
+
+            [[test]]
+            name = "truth table"
+            inputs = ["OE_n", "A", "B"]
+            outputs = ["Y"]
+            vectors = ["000 1", "001 1", "010 1", "011 0", "111 Z", "0Z1 X", "0Z0 1"]
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn compiles_roles_and_delays() {
+        let def = ChipDef::compile(nand_spec()).unwrap();
+        assert_eq!(def.pin_count, 8);
+        assert_eq!(def.width, 3);
+        use PinRole::*;
+        assert_eq!(
+            def.roles,
+            [Input, Input, Output, Gnd, Unused, Unused, Input, Vcc]
+        );
+        assert_eq!(
+            def.watched,
+            [true, true, false, true, false, false, true, true]
+        );
+        assert_eq!(def.outputs[0].delay, 5 * NS);
+        assert_eq!(def.outputs[0].reads, [0, 1, 6]);
+        assert_eq!(def.find_pin("3"), Some(2));
+        assert_eq!(def.find_pin("y"), Some(2));
+        assert_eq!(def.find_pin("9"), None);
+        assert_eq!(def.find_pin("NC"), None);
+        assert_eq!(def.test_count(), 7);
+    }
+
+    #[test]
+    fn own_tests_pass_and_catch_a_wrong_spec() {
+        let good = Arc::new(ChipDef::compile(nand_spec()).unwrap());
+        assert_eq!(good.run_tests(), Vec::<String>::new());
+
+        let mut wrong = nand_spec();
+        wrong.outputs[0].expr = "A & B".to_string();
+        let wrong = Arc::new(ChipDef::compile(wrong).unwrap());
+        let failures = wrong.run_tests();
+        assert_eq!(failures.len(), 5, "{failures:#?}");
+        assert_eq!(
+            failures[0],
+            "truth table: vector 1 (\"000 1\"): Y is 0, expected 1"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_specs() {
+        let broken = |edit: &dyn Fn(&mut ChipSpec)| {
+            let mut spec = nand_spec();
+            edit(&mut spec);
+            let error = ChipDef::compile(spec).unwrap_err();
+            assert_eq!(error.code, "bad_spec");
+            error.message
+        };
+        assert!(broken(&|s| s.package = "QFN-8".into()).contains("unsupported package"));
+        assert!(broken(&|s| s.package = "DIP-14".into()).contains("14 pins"));
+        assert!(broken(&|s| s.pins[1] = "A".into()).contains("used twice"));
+        assert!(broken(&|s| s.pins[1] = "7".into()).contains("bare number"));
+        assert!(broken(&|s| s.outputs[0].expr = "A & Q".into()).contains("unknown pin"));
+        assert!(broken(&|s| s.outputs[0].expr = "A & VCC".into()).contains("reads power pin"));
+        assert!(broken(&|s| s.outputs[0].pin = "GND".into()).contains("power pin"));
+        assert!(broken(&|s| s.outputs.push(s.outputs[0].clone())).contains("defined twice"));
+        assert!(broken(&|s| s.tests[0].vectors[0] = "00 1".into()).contains("3 input"));
+        assert!(broken(&|s| s.tests[0].vectors[0] = "002 1".into()).contains("0, 1 or Z"));
+        assert!(broken(&|s| s.spec_version = 99).contains("not supported"));
+        assert!(broken(&|s| s.name = "my chip".into()).contains("letters"));
+        assert!(broken(&|s| s.delay_ns = Some(-1.0)).contains("out of range"));
+    }
+
+    #[test]
+    fn unknown_keys_are_errors_not_silently_ignored() {
+        let text = "name = \"T\"\npackage = \"DIP-8\"\npins = []\ndelay = 5\n";
+        assert_eq!(parse_spec_toml(text).unwrap_err().code, "bad_spec");
+    }
+
+    #[test]
+    fn packages() {
+        assert_eq!(parse_package("DIP-14"), Ok((14, 3)));
+        assert_eq!(parse_package("dip16"), Ok((16, 3)));
+        assert_eq!(parse_package("PDIP-8"), Ok((8, 3)));
+        assert_eq!(parse_package("DIP-28W"), Ok((28, 6)));
+        for bad in [
+            "DIP", "DIP-", "DIP-7", "DIP-2", "DIP-66", "SOIC-14", "DIP-+8", "DIP-1x",
+        ] {
+            assert!(parse_package(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_builtin_chip_passes_its_own_tests() {
+        let library = Library::default();
+        let mut count = 0;
+        for (def, is_builtin) in library.iter() {
+            assert!(is_builtin);
+            assert!(def.test_count() > 0, "{} has no test vectors", def.name);
+            assert_eq!(def.run_tests(), Vec::<String>::new(), "{}", def.name);
+            assert!(
+                def.vcc.is_some() && def.gnd.is_some(),
+                "{} has no power pins",
+                def.name
+            );
+            count += 1;
+        }
+        assert_eq!(count, BUILTIN_SPECS.len());
+    }
+
+    #[test]
+    fn lookup_ignores_case_and_knows_aliases() {
+        let library = Library::default();
+        assert_eq!(library.get("74hc00").unwrap().name, "74HC00");
+        assert_eq!(library.get("7400").unwrap().name, "74HC00");
+        assert_eq!(library.get(" 74LS04 ").unwrap().name, "74HC04");
+        assert!(library.get("74HC999").is_none());
+        assert_eq!(library.require("nope").unwrap_err().code, "unknown_chip");
+    }
+
+    #[test]
+    fn custom_chips_cannot_shadow_builtins() {
+        let mut library = Library::default();
+        let mut spec = nand_spec();
+        library
+            .insert(Arc::new(ChipDef::compile(spec.clone()).unwrap()))
+            .unwrap();
+        assert_eq!(library.get("test00").unwrap().name, "TEST00");
+        spec.name = "74hc00".into();
+        let error = library
+            .insert(Arc::new(ChipDef::compile(spec).unwrap()))
+            .unwrap_err();
+        assert_eq!(error.code, "bad_spec");
+    }
+}

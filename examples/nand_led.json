@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "board": "half",
+  "parts": [
+    {"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1", "volts": 5},
+    {"id": "W1", "kind": "wire", "from": "T+2", "to": "B+2", "color": "red"},
+    {"id": "W2", "kind": "wire", "from": "T-3", "to": "B-3", "color": "black"},
+    {"id": "U1", "kind": "chip", "chip": "74HC00", "at": "F10"},
+    {"id": "W3", "kind": "wire", "from": "A10", "to": "T+8", "color": "red"},
+    {"id": "W4", "kind": "wire", "from": "J16", "to": "B-13", "color": "black"},
+    {"id": "SW1", "kind": "button", "a": "B+8", "b": "J10"},
+    {"id": "SW2", "kind": "button", "a": "B+10", "b": "J11"},
+    {"id": "R1", "kind": "resistor", "a": "G10", "b": "G6", "ohms": 10000},
+    {"id": "R2", "kind": "resistor", "a": "H11", "b": "H6", "ohms": 10000},
+    {"id": "W5", "kind": "wire", "from": "J6", "to": "B-5", "color": "black"},
+    {"id": "R3", "kind": "resistor", "a": "H12", "b": "H20", "ohms": 330},
+    {"id": "LED1", "kind": "led", "anode": "I20", "cathode": "B-17", "color": "red"}
+  ]
+}

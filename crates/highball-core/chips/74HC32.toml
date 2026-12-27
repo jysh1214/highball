@@ -1,0 +1,53 @@
+# 74HC32: Quad 2-input OR gate
+# Function table: Y = A | B. Delay is the typical tpd at VCC = 4.5 V.
+spec_version = 1
+name = "74HC32"
+aliases = ["7432", "74LS32", "74HCT32"]
+title = "Quad 2-input OR gate"
+package = "DIP-14"
+pins = ["1A", "1B", "1Y", "2A", "2B", "2Y", "GND", "3Y", "3A", "3B", "4Y", "4A", "4B", "VCC"]
+delay_ns = 9
+
+[power]
+vcc = "VCC"
+gnd = "GND"
+
+[[output]]
+pin = "1Y"
+expr = "1A | 1B"
+
+[[output]]
+pin = "2Y"
+expr = "2A | 2B"
+
+[[output]]
+pin = "3Y"
+expr = "3A | 3B"
+
+[[output]]
+pin = "4Y"
+expr = "4A | 4B"
+
+[[test]]
+name = "gate 1 function table"
+inputs = ["1A", "1B"]
+outputs = ["1Y"]
+vectors = ["00 0", "01 1", "10 1", "11 1"]
+
+[[test]]
+name = "gate 2 function table"
+inputs = ["2A", "2B"]
+outputs = ["2Y"]
+vectors = ["00 0", "01 1", "10 1", "11 1"]
+
+[[test]]
+name = "gate 3 function table"
+inputs = ["3A", "3B"]
+outputs = ["3Y"]
+vectors = ["00 0", "01 1", "10 1", "11 1"]
+
+[[test]]
+name = "gate 4 function table"
+inputs = ["4A", "4B"]
+outputs = ["4Y"]
+vectors = ["00 0", "01 1", "10 1", "11 1"]
