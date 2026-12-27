@@ -1,0 +1,318 @@
+# Computers
+
+A **computer** is placed and wired like any other part: a module that sits
+across the centre channel, with sixteen pins to wire to LEDs, switches and
+chips. What is different is inside it. A 64-bit RISC-V processor runs whatever has been
+flashed into it, a program of your own or Linux, and what that software does
+to the pins is what the board sees. A **screen** wired to its `VIDEO` pin
+shows its picture, and the console shows the screen at full size next to
+what the computer prints on its serial port.
+
+![Linux on the breadboard, with its console](../assets/console.png)
+
+```sh
+highball serve examples/computer_blink.json   # a program that blinks an LED
+highball serve examples/pin_monitor.json      # a program that draws on a screen
+highball serve examples/linux_board.json      # Linux (build its files first, see below)
+```
+
+## What it takes
+
+The processor is not simulated by highball itself but by
+[Spike](https://github.com/riscv-software-src/riscv-isa-sim), the RISC-V
+project's own simulator, which has to be installed:
+
+- `spike` on the `PATH`, or `HIGHBALL_SPIKE` set to where it is.
+- Spike's headers next to it (`make install` puts them in `include`, beside
+  `bin`), or `HIGHBALL_SPIKE_INCLUDE` set to where they are.
+- A C++ compiler (`c++`, or whatever `CXX` names). The piece that joins
+  Spike to the board is compiled the first time a computer starts, once for
+  each Spike, and kept in `~/.cache/highball` (or `HIGHBALL_CACHE`).
+
+It was written against Spike 1.1.1-dev (commit `2c300cd9`), on Linux.
+Without Spike everything else works as before, and a computer that should
+be running says in the [diagnostics](#diagnostics) what is missing.
+
+**Firmware is kept in its box.** Spike by itself lets the program it runs
+open, write and delete files on the machine it runs on, which is not what
+anyone expects of opening a project. Under highball the simulator is
+confined before the program's first request is heard (a seccomp filter):
+it can compute, and use what highball opened for it, and nothing else. The
+files a project names as firmware are still read, so a project can make
+any file you can read part of what its computer sees; the computer has
+nowhere to send it but its own screen and console.
+
+The example programs are in the repository ready to run. Linux has to be
+[built](#linux).
+
+## The module
+
+| Pins | |
+|---|---|
+| `GP0` – `GP15` | General-purpose pins. Each is an input, an output, or an input with a pull-up, as the software says |
+| `VIDEO` | The picture, for a screen's `IN` |
+| `RST` | Reset. Pulled high inside the module; held low, the processor stops |
+| `VCC`, `GND` | Power |
+
+Unlike the chips, **this module is not a part you can buy.** Its processor
+is the generic RV64GC that Spike simulates, not a model of any one chip; its
+timer, interrupt controller and serial port are the usual ones (CLINT, PLIC,
+16550); its pins have the registers of SiFive's GPIO block, at the address
+the FE310 has them, so that existing drivers fit; its screen is plain
+memory. The package and the pinout are highball's own. So firmware written
+for it is not firmware for a board on your desk, and the socket it gets on
+a [circuit board](pcb.md) has nothing real to go in it.
+
+It sits like a 0.6" wide chip: with pin 1 (`GP0`) in row G, the bottom row
+is `GP0` – `GP7`, `VIDEO`, `GND` from the left, and the top row, in row C,
+is `VCC`, `RST`, `GP15` – `GP8`. Every pin's name is printed on the module.
+
+A computer is **on** while `VCC` is a solid 1, `GND` a solid 0 and `RST` is
+not low. Switched on, it starts its firmware from the beginning as soon as
+simulated time moves. Switched off or reset, it lets go of every pin at
+once, and whatever it was doing is gone: there is nothing to resume. So a
+switch in its supply is a power switch, and a button from `RST` to ground is
+a reset button.
+
+Its `status` is one of:
+
+| Status | Meaning |
+|---|---|
+| `off` | No power, or held in reset |
+| `blank` | On, with nothing flashed into it |
+| `ready` | On and flashed; it starts when time moves |
+| `running` | |
+| `halted` | Its program ended (`exit_code` says how), or Linux was shut down |
+| `failed` | It could not be started; `message` says why |
+
+## The screen
+
+Three pins in a row, `VCC`, `GND` and `IN`, anywhere but on a rail. The
+panel itself hangs off the nearer long edge of the board on a short ribbon,
+so it covers no holes. It is 640 × 480 pixels.
+
+A powered screen shows the picture of the one running computer whose `VIDEO`
+pin is connected to its `IN`: by a wire, or through a closed switch. Two
+computers on one screen give no picture, and neither does a level from
+anywhere else. The wire carries a level that says "there is a picture"; the
+pixels themselves are not sent along it as a signal.
+
+## Firmware
+
+Flashing names the files a computer boots from; the project file keeps the
+names, not the contents.
+
+| Field | |
+|---|---|
+| `elf` | The program the processor starts in: a bare-metal program, or the boot firmware (OpenSBI) that starts a kernel |
+| `kernel` | A kernel image for the boot firmware to start |
+| `initrd` | The kernel's initial file system |
+| `bootargs` | The kernel's command line. With a kernel and no command line: `console=tty0 console=ttyS0 earlycon` |
+
+A name that is not absolute is looked for next to the project file, then in
+the directory the server or script runs in, then in the directory
+`HIGHBALL_FIRMWARE` names. Flashing a computer that is on restarts it.
+
+In the browser, select the computer: its panel has the four fields and a
+**Flash and restart** button. From a script it is `flash`
+([below](#from-a-script)).
+
+### Programs without an operating system
+
+The machine a program finds:
+
+| Address | Device | |
+|---|---|---|
+| `0x0200_0000` | Timer (CLINT) | `mtime` at `+0xbff8` counts tenths of a microsecond |
+| `0x0c00_0000` | Interrupt controller (PLIC) | Pin *n* is interrupt 8 + *n* |
+| `0x1000_0000` | Serial port (16550) | What is written to it is the console |
+| `0x1001_2000` | Pins | The register map of SiFive's GPIO block |
+| `0x5000_0000` | Screen | 640 × 480 pixels of 32 bits, `0x00BBGGRR`, top row first |
+| `0x8000_0000` | 256 MiB of memory | An ELF file is loaded where it says |
+
+The processor is RV64GC and runs one instruction a nanosecond.
+
+[`examples/firmware`](../examples/firmware) has what a program needs:
+`board.h` (the registers, and `print`, `sleep_ms`, `fill`), `start.S`,
+`link.ld` and a `Makefile`, with four programs to start from:
+
+| Program | Does |
+|---|---|
+| [`hello.c`](../examples/firmware/hello.c) | Prints a line and ends |
+| [`blink.c`](../examples/firmware/blink.c) | Blinks an LED, faster while a switch is closed |
+| [`paint.c`](../examples/firmware/paint.c) | Draws color bars and a lamp for each pin |
+| [`button.c`](../examples/firmware/button.c) | Sleeps until a pin's interrupt wakes it, and counts the presses |
+
+```sh
+cd examples/firmware && make     # needs riscv64-unknown-elf-gcc; CROSS=... for another
+```
+
+A program that returns from `main` ends, and the computer is `halted` with
+what it returned as its exit code.
+
+To look at what a program prints without a board or a browser:
+
+```sh
+cargo run -p highball-cosim --example boot -- 10ms examples/firmware/hello.elf
+```
+
+### Linux
+
+```sh
+examples/firmware/linux/build.sh
+```
+
+builds, from source, the three files that
+[`examples/linux_board.json`](../examples/linux_board.json) names: OpenSBI
+(`fw_jump.elf`), a kernel (`Image`) and a BusyBox root file system
+(`rootfs.cpio`). It needs a RISC-V Linux cross toolchain
+(`riscv64-unknown-linux-gnu-`, or `CROSS_COMPILE`), downloads about 160 MB of
+sources, and takes anything from under a minute to a few.
+
+The kernel has only what the module has
+([`kernel.config`](../examples/firmware/linux/kernel.config)), which is why
+it is up 50 ms after power on. It finds its devices through a device tree
+that highball generates for the machine: the pins as `sifive,gpio0`, the
+screen as a `simple-framebuffer`, the serial port as `ns16550a`.
+
+On the running system:
+
+- The console on the screen is `tty0`; the shell is on the serial port.
+- `gp 3` reads pin `GP3`, `gp 3 1` and `gp 3 0` drive it, `gp 3 in` lets it
+  go. (A script over `/sys/class/gpio`, in
+  [`examples/firmware/linux`](../examples/firmware/linux) like the rest.)
+- `hb.run=PROGRAM` on the kernel command line starts a program at boot. The
+  example runs `/bin/demo`, a shell script that beats an LED, follows a
+  switch and writes on the screen.
+- Linux's driver for these pins has no pull-ups to offer: an input needs a
+  resistor on the board, as in the example.
+
+## The console
+
+The page has three layouts, chosen at the left of the toolbar or with the
+keys `1`, `2` and `3`:
+
+| Layout | Shows |
+|---|---|
+| **Board** | The breadboard or the circuit board, with the palette and the panels |
+| **Split** | The board on the left, the console on the right |
+| **Console** | The console alone |
+
+The console is a computer's screen at full size and, under it, everything
+the computer has printed on its serial port. **Double-click a screen** to
+open the console on it; double-clicking a computer, or **Open the console**
+in its panel, does the same. `Esc` goes back to the board.
+
+Nothing can be typed into the console yet: what runs has to be started by
+the firmware, as `hb.run=` does for Linux.
+
+## From a script
+
+```python
+import highball as hb
+
+s = hb.Session()
+s.place("power", vcc="T+1", gnd="T-1")
+s.place("computer", at="G3")                     # -> "CPU1"
+s.place("screen", at="A20")                      # -> "SCR1"
+for a, b in [("CPU1.VCC", "T+"), ("CPU1.GND", "T-"), ("SCR1.VCC", "T+"), ("SCR1.GND", "T-")]:
+    s.connect(a, b)
+s.connect("CPU1.VIDEO", "SCR1.IN")
+s.place("resistor", a="J3", b="J16", ohms=330)   # GP0 -> resistor -> LED -> ground
+s.place("led", anode="I16", cathode="T-16")
+
+s.flash("CPU1", "examples/firmware/blink.elf")   # named from the repository's top directory
+assert s.part("CPU1")["state"]["status"] == "ready"
+s.step("2ms")                                    # time moves, and the computer with it
+assert s.part("CPU1")["state"]["status"] == "running" and s.lit("LED1")
+print(s.console("CPU1"))                         # what it has printed on its serial port
+
+s.flash("CPU1", "examples/firmware/paint.elf")   # something else: it starts afresh
+s.step("5ms")
+picture = s.screen("SCR1")                       # None while there is nothing to show
+assert picture.pixel(40, 100) == (255, 255, 255)
+picture.save("screen.png")
+```
+
+| Method | |
+|---|---|
+| `flash(id, elf, kernel=, initrd=, bootargs=)` | Name the firmware. With no file at all, wipe the computer |
+| `console(id)` | What it has printed since it started, as plain text (`raw=True` keeps color codes) |
+| `expect(id, text, within="10s")` | Let time pass until `text` is in the console; `HighballError("timeout")` if it never is |
+| `screen(id)` | The picture on a screen, or straight out of a computer: a `Picture` with `width`, `height`, `rgba`, `pixel(x, y)`, `png()` and `save(path)` |
+| `set_dir(path)` | Where relative firmware names are looked for first. `load` and `save` set it to where the file is |
+
+`expect` is the way to wait for a boot:
+
+```sh
+uv run python examples/linux_board.py --picture linux.png
+```
+
+The [protocol](protocol.md) commands behind these are `flash`, `console`,
+`screen` and `dir`:
+
+```json
+{"cmd": "place", "kind": "computer", "at": "G3", "firmware": {"elf": "firmware/blink.elf"}}
+{"cmd": "flash", "id": "CPU1", "elf": "fw_jump.elf", "kernel": "Image", "initrd": "rootfs.cpio"}
+{"cmd": "console", "id": "CPU1", "from": 0}
+{"cmd": "screen", "id": "CPU1", "data": false}
+```
+
+`console` returns `text` and `next`; pass `next` back as `from` to get only
+what is new. `screen` returns the picture as base64 in `data` (640 × 480
+pixels of four bytes: red, green, blue, 255) and a `frame` checksum that
+changes when the picture does; `"data": false` asks for the checksum alone.
+A server also gives the picture as plain bytes at `GET /api/screen/ID`
+(`?seen=FRAME` answers 304 if it has not changed, and 204 means there is no
+picture).
+
+## Time
+
+The computer keeps the board's time. Spike counts one nanosecond an
+instruction, and that is the clock the software sees too: a program that
+sleeps for a second lets a second of board time pass.
+
+Board and processor meet every 5000 instructions, a **time slice** of 5 µs:
+
+- The pins are read when a slice begins, and read the same for all of it.
+- What the software does to its pins during a slice appears on the board
+  within that slice: in the order it was done, spread evenly over the 5 µs.
+
+So software that changes a pin and then reads what the board made of it has
+to let 5 µs pass in between (as `blink.c` does after switching on a
+pull-up). Everything is exact and repeatable: the same board and firmware
+give the same picture and the same waveforms every time, however the time
+is cut into steps.
+
+In real time it depends on what the software does. Asleep, waiting for its
+timer or for a pin, a computer costs next to nothing; computing flat out, it
+runs at a half to three quarters of real time. The board costs too: every
+change of a pin is worked through the whole circuit, so a program that
+flips a pin as fast as it can (a thousand times in a slice) is slow to
+simulate, though no less exact. A server whose clock is running gives the
+computer what time there is. A busy moment is made up for in the quiet ones
+after it; when the computer cannot keep up at all, simulated time falls
+behind real time, and the page stays responsive.
+
+## Diagnostics
+
+Besides [the usual ones](simulation.md#diagnostics):
+
+| Code | Severity | Meaning |
+|---|---|---|
+| `unpowered` | warning | A computer's or a screen's power pins are not connected |
+| `emulator_failed` | warning | A computer cannot run: Spike or a firmware file was not found, or would not start |
+| `halted` | warning, info | A computer's program has ended (info if it ended with 0) |
+| `in_reset` | info | A computer's `RST` is held low |
+| `no_firmware` | info | A computer is on with nothing flashed into it |
+| `no_signal` | info | A powered screen has no picture |
+
+## What is not there
+
+- Typing into the console.
+- Anything on the pins but levels: no serial port on a pin, no SPI or I2C
+  devices to talk to.
+- More than one processor core, other processors than RV64, other
+  simulators than Spike, other systems than Linux to run it all on.
+- A device tree of your own, for the kernel to drive an LED or a button on
+  a pin itself.

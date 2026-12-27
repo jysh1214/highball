@@ -8,13 +8,19 @@
   <link rel="stylesheet" href="pcb.css">
   <link rel="stylesheet" href="style.css">
 </head>
-<body data-view="breadboard">
+<body data-view="breadboard" data-layout="board">
   <header id="toolbar">
     <span class="brand">highball</span>
 
     <div class="group views" role="radiogroup" aria-label="View">
       <button data-view="breadboard" title="The breadboard, where the circuit is built (B)">Breadboard</button>
       <button data-view="pcb" title="A circuit board laid out from the same circuit (P)">PCB</button>
+    </div>
+
+    <div class="group layouts" role="radiogroup" aria-label="Layout">
+      <button data-layout="board" title="The board alone (1)">Board</button>
+      <button data-layout="split" title="The board on the left, a computer's console on the right (2)">Split</button>
+      <button data-layout="console" title="The console of a computer on the board: its screen and its serial port (3)">Console</button>
     </div>
 
     <div class="group modes" role="radiogroup" aria-label="Mode">
@@ -73,6 +79,20 @@
       <section id="diagnostics"></section>
       <section id="signals"></section>
     </aside>
+    <section id="console" aria-label="Console">
+      <header>
+        <h2>Console</h2>
+        <select id="console-computer" title="The computer whose console this is" hidden></select>
+        <span id="console-status"></span>
+      </header>
+      <figure id="console-screen">
+        <canvas id="console-canvas" width="640" height="480" hidden></canvas>
+        <p id="console-words"></p>
+        <figcaption id="console-screen-name"></figcaption>
+      </figure>
+      <h2>Serial port</h2>
+      <pre id="console-text" tabindex="0" aria-label="What the computer has printed on its serial port"></pre>
+    </section>
   </main>
 
   <footer id="statusbar"><span id="hint"></span><span id="hover"></span></footer>

@@ -55,6 +55,8 @@ a chip body.
 | `resistor` | `a`, `b`, `ohms` (default 1000) |
 | `led` | `anode`, `cathode`, `color`: red, green, yellow, blue, white, orange |
 | `seven_segment` | `at` (the hole of pin 1), `color` as for an LED. One digit, common cathode; sits like a 0.6" wide chip, e.g. with pin 1 in row H |
+| `computer` | `at` (the hole of pin 1), `firmware`: `elf`, `kernel`, `initrd`, `bootargs`, the files it boots from. Sits like a 0.6" wide chip. See [Computers](computers.md) |
+| `screen` | `at` (the hole of pin 1 of three in a row: `VCC`, `GND`, `IN`) |
 | `button` | `a`, `b`. Momentary: closed only while held |
 | `switch` | `a`, `b`, `closed`. A toggle; its position is saved |
 | `wire` | `from`, `to`, `color`: red, black, yellow, green, blue, orange, white, purple, brown, gray |
@@ -67,8 +69,25 @@ The display's pins are named `a` to `g` and `dp` for the segments, and `com`
 and `com2` for the cathode; grounding either one is enough. Its live state
 says which segments are lit and which digit that makes.
 
+A computer's firmware is kept as file names, not contents: a name that is
+not absolute is looked for next to the project file.
+
+```json
+{
+  "schema_version": 1,
+  "board": "half",
+  "parts": [
+    {"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1", "volts": 5},
+    {"id": "CPU1", "kind": "computer", "at": "G3", "firmware": {"elf": "firmware/blink.elf"}},
+    {"id": "W1", "kind": "wire", "from": "A3", "to": "T+3", "color": "red"},
+    {"id": "W2", "kind": "wire", "from": "J12", "to": "T-12", "color": "black"},
+    {"id": "SCR1", "kind": "screen", "at": "A20"}
+  ]
+}
+```
+
 Ids are a letter followed by letters, digits or `_`. When a part is placed
-without one it gets the next free `U1`, `R1`, `LED1`, `DS1`, `SW1`, `PWR1`
-or `W1`.
+without one it gets the next free `U1`, `R1`, `LED1`, `DS1`, `SW1`, `PWR1`,
+`CPU1`, `SCR1` or `W1`.
 
 An unknown key anywhere in the file is an error.

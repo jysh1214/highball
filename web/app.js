@@ -14,11 +14,15 @@
 // There are two views of the one circuit. The breadboard is where it is
 // built, and all of the above happens there. The circuit board is laid out
 // from it by the server: it cannot be edited, but it is just as live.
+//
+// And there are three layouts of the page: the board alone, the console of
+// a computer on the board alone (its screen, and what it prints on its
+// serial port), or the two side by side.
 
 import { connect } from "./api.js";
 import { exportBoard } from "./export.js";
 import { PcbView } from "./pcb.js";
-import { BoardView, LED_COLORS, P, WIRE_COLORS, dipHoles, formatOhms } from "./view.js";
+import { BoardView, LED_COLORS, P, WIRE_COLORS, dipHoles, formatOhms, rowHoles } from "./view.js";
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -38,6 +42,8 @@ const BASIC_PARTS = [
   ["seven_segment", "7-segment display", "One digit, common cathode"],
   ["button", "Push button", "Closed only while held"],
   ["switch", "Toggle switch", "Stays where you put it"],
+  ["computer", "Computer", "A 64-bit RISC-V module: flash a program into it, or Linux"],
+  ["screen", "Screen", "640 × 480, for a computer's VIDEO pin. Double-click it for the console"],
 ];
 
 const HINTS = {
@@ -45,11 +51,32 @@ const HINTS = {
   wire: "Click a hole, then another, to run a wire between them. Click a wire to select it; Delete removes it.",
   interact: "Press buttons and flip switches. Click a hole to drive it to 1, again for 0, again to let go. Shift-click for a 1 Hz clock.",
   pcb: "A circuit board laid out from the circuit: press buttons, flip switches, point at copper to see its net. Edit on the Breadboard.",
+  console: "The console of a computer on the board: its screen, and what it prints on its serial port. 1 shows the board again, 2 both side by side.",
+};
+
+/** What a computer is doing, in words. */
+const STATUS = {
+  off: "off",
+  blank: "nothing flashed",
+  ready: "ready to start",
+  running: "running",
+  halted: "stopped",
+  failed: "cannot run",
 };
 
 const ui = {
   /** @type {"breadboard" | "pcb"} which view of the circuit is showing */
   view: "breadboard",
+  /** @type {"board" | "split" | "console"} what the page shows: the board, the console, or both */
+  layout: "board",
+  /** @type {string | null} the screen the console was opened on, if it was opened on one */
+  consoleScreen: null,
+  /** @type {string | null} the computer the console was opened on, if it was opened on one */
+  consoleComputer: null,
+  /** @type {Map<string, {frame: string, url: string, pixels: ImageData}>} screen id → the picture it shows */
+  pictures: new Map(),
+  /** @type {{computer?: any, screen?: any}} the shapes of the parts that are not chips */
+  shapes: {},
   mode: "component",
   /** @type {string | null} id of the selected part */
   selected: null,
@@ -161,6 +188,7 @@ async function preview(cmd, args, ghost) {
 
 function render() {
   if (!view || !state) return;
+  document.body.dataset.layout = ui.layout;
   $("#board").dataset.mode = ui.mode;
   $("#board").classList.toggle("placing", Boolean(ui.tool));
   view.update(state, ui);
@@ -171,14 +199,25 @@ function render() {
   renderPcbInfo();
   renderDiagnostics();
   renderSignals();
-  $("#hint").textContent = ui.view === "pcb" ? HINTS.pcb : ui.tool
-    ? `Placing ${ui.tool.chip ?? ui.tool.kind}: ${packageOf(ui.tool.kind, ui.tool.chip) ? "click to drop it across the centre channel" : ui.tool.first ? "click the hole for the second lead" : "click the hole for the first lead"}. Esc cancels; Shift-click places several.`
+  renderConsole();
+  $("#hint").textContent = ui.layout === "console" ? HINTS.console : ui.view === "pcb" ? HINTS.pcb : ui.tool
+    ? `Placing ${ui.tool.chip ?? ui.tool.kind}: ${placingHint(ui.tool)}. Esc cancels; Shift-click places several.`
     : HINTS[ui.mode];
+}
+
+function placingHint(tool) {
+  const shape = shapeOf(tool.kind, tool.chip);
+  if (shape?.rows === 2) return "click to drop it across the centre channel";
+  if (shape?.rows === 1) return "click where its pins go; the panel hangs off the nearer edge of the board";
+  return tool.first ? "click the hole for the second lead" : "click the hole for the first lead";
 }
 
 function renderToolbar() {
   for (const button of document.querySelectorAll(".views button")) {
     button.setAttribute("aria-pressed", String(button.dataset.view === ui.view));
+  }
+  for (const button of document.querySelectorAll(".layouts button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.layout === ui.layout));
   }
   // The modes are ways of editing the breadboard.
   for (const button of document.querySelectorAll(".modes button")) {
@@ -242,6 +281,9 @@ function swatches(colors, current, onPick) {
 
 function renderSelection() {
   const box = $("#selection");
+  // A state push must not pull a field out from under whoever is typing in it.
+  if (document.activeElement instanceof HTMLInputElement && box.contains(document.activeElement)
+    && document.activeElement.dataset.part === ui.selected) return;
   box.replaceChildren(h("h2", {}, "Selection"));
   const part = partById(ui.selected);
   if (!part) {
@@ -262,8 +304,11 @@ function renderSelection() {
       row("Leads", `${part.a} – ${part.b}`);
       row("Value", h("span", {},
         h("input", {
-          type: "number", min: "0.1", step: "any", value: part.ohms, class: "ohms",
-          onchange: (event) => update({ ohms: Number(event.target.value) }),
+          type: "number", min: "0.1", step: "any", value: part.ohms, class: "ohms", "data-part": part.id,
+          onchange: (event) => {
+            event.target.blur();
+            update({ ohms: Number(event.target.value) });
+          },
         }),
         ` Ω  (${formatOhms(part.ohms)})`));
       break;
@@ -298,10 +343,27 @@ function renderSelection() {
       row("Lit", part.state.segments || "none");
       break;
     }
+    case "computer": {
+      const now = part.state;
+      row("Pin 1", part.at);
+      row("Power", now.on ? "on" : now.powered ? "held in reset" : "not powered");
+      row("Status", STATUS[now.status] ?? now.status);
+      if (now.message) row("", h("span", { class: "detail" }, now.message));
+      break;
+    }
+    case "screen":
+      row("Pin 1", part.at);
+      row("Power", part.state.powered ? "on" : "not powered");
+      row("Picture", part.state.source ? `from ${part.state.source}` : "no signal");
+      break;
   }
   box.append(h("h3", {}, `${part.id} `, h("small", {}, part.kind)), h("table", { class: "fields" }, ...rows));
+  if (part.kind === "computer") box.append(firmwareForm(part));
+  if (part.kind === "computer" || part.kind === "screen") {
+    box.append(h("button", { class: "open-console", onclick: () => openConsole(part) }, "Open the console"));
+  }
 
-  if (packageOf(part.kind, part.chip)) {
+  if (shapeOf(part.kind, part.chip)) {
     box.append(
       h("table", { class: "pins" },
         h("tr", {}, h("th", {}, "Pin"), h("th", {}, "Name"), h("th", {}, "Hole"), h("th", {}, "Level")),
@@ -312,6 +374,43 @@ function renderSelection() {
     );
   }
   box.append(h("button", { class: "danger", onclick: () => send("remove", { id: part.id }) }, "Remove (Delete)"));
+}
+
+/**
+ * What a computer runs: the names of the files, as the server will look
+ * for them, and a button that flashes them and starts the computer afresh.
+ */
+function firmwareForm(part) {
+  const firmware = part.firmware ?? {};
+  const fields = [
+    ["elf", "Program", "An ELF file: a bare-metal program, or the boot firmware (OpenSBI) for a kernel"],
+    ["kernel", "Kernel", "A kernel image for the boot firmware to start (optional)"],
+    ["initrd", "File system", "The kernel's initial file system (optional)"],
+    ["bootargs", "Boot args", "The kernel's command line (optional)"],
+  ];
+  const inputs = new Map();
+  const flash = async () => {
+    const args = { id: part.id };
+    for (const [name, input] of inputs) if (input.value.trim()) args[name] = input.value.trim();
+    document.activeElement?.blur?.();
+    if (await send("flash", args)) toast(args.elf ? `Flashed ${part.id}; it starts from the beginning.` : `Wiped ${part.id}.`);
+  };
+  const rows = fields.map(([name, label, about]) => {
+    const input = h("input", {
+      type: "text", class: "firmware", value: firmware[name] ?? "", title: about, spellcheck: "false",
+      "data-part": part.id, "data-field": name,
+      onkeydown: (event) => {
+        if (event.key === "Enter") flash();
+      },
+    });
+    inputs.set(name, input);
+    return h("tr", {}, h("th", {}, label), h("td", {}, input));
+  });
+  return h("div", { class: "firmware-form" },
+    h("h4", {}, "Firmware"),
+    h("table", { class: "fields" }, ...rows),
+    h("p", { class: "muted" }, "File names on the server's side; a relative one is looked for next to the project."),
+    h("button", { class: "flash", onclick: flash }, "Flash and restart"));
 }
 
 /** What the circuit board came to: its size and how much copper it took. */
@@ -464,6 +563,190 @@ function setView(next) {
   render();
 }
 
+// --------------------------------------------------------------- console
+
+/** How often the screens and the console are looked at again, in milliseconds. */
+const POLL_MS = 150;
+/** The most serial output kept on the page, in characters. */
+const SERIAL_KEEP = 200_000;
+
+/** What the computer in the console has printed, as far as it has been fetched. */
+const serial = { computer: null, since: null, next: 0, raw: "" };
+let connected = false;
+let polling = false;
+/** Pictures are drawn here on their way to becoming an image on the board. */
+const scratch = document.createElement("canvas");
+
+/** Show the board, the console, or both. */
+function setLayout(next) {
+  if (next === ui.layout || !["board", "split", "console"].includes(next)) return;
+  cancelGesture();
+  ui.layout = next;
+  render();
+  // The text has been laid out afresh: go back to its end.
+  const text = $("#console-text");
+  text.scrollTop = text.scrollHeight;
+  pollMachines();
+}
+
+/** Open the console on a screen, or on a computer. */
+function openConsole(part) {
+  ui.consoleScreen = part.kind === "screen" ? part.id : null;
+  ui.consoleComputer = part.kind === "computer" ? part.id : null;
+  if (ui.layout === "board") {
+    setLayout("console");
+  } else {
+    render();
+    pollMachines();
+  }
+}
+
+/**
+ * The screen and the computer that the console shows, by id. Opened on a
+ * screen, it shows that screen and whichever computer sends it a picture;
+ * opened on a computer, that computer and a screen wired to it. Opened on
+ * neither, the first of each that has anything to show.
+ * @returns {{screen: string | null, computer: string | null}}
+ */
+function consoleTarget() {
+  if (!state) return { screen: null, computer: null };
+  const screens = state.parts.filter((part) => part.kind === "screen");
+  const computers = state.parts.filter((part) => part.kind === "computer");
+  const showing = (computer) => screens.find((part) => part.state.source === computer.id);
+  let screen = screens.find((part) => part.id === ui.consoleScreen) ?? null;
+  let computer = computers.find((part) => part.id === ui.consoleComputer) ?? null;
+  if (!screen && !computer) screen = screens.find((part) => part.state.source) ?? null;
+  if (screen && !computer) computer = computers.find((part) => part.id === screen.state.source) ?? null;
+  // A screen with no picture still has a computer's serial port beside it.
+  computer ??= computers.find((part) => part.state.status === "running") ?? computers[0] ?? null;
+  screen ??= (computer && showing(computer)) ?? (ui.consoleComputer ? null : screens[0]) ?? null;
+  return { screen: screen?.id ?? null, computer: computer?.id ?? null };
+}
+
+// What a terminal would not show as text: color and cursor sequences.
+const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\^_]/g;
+
+/** Serial output as the text a terminal would end up showing. */
+function plainText(raw) {
+  return raw.replace(ESCAPES, "").replace(/\r\n/g, "\n").split("\n").map((line) => {
+    line = line.slice(line.lastIndexOf("\r") + 1); // a carriage return starts the line over
+    while (line.includes("\x08")) line = line.replace(/[^\x08]?\x08/, ""); // a backspace rubs out the character before it
+    return line.replace(/[\x00-\x08\x0b-\x1f]/g, "");
+  }).join("\n");
+}
+
+function renderConsole() {
+  if (ui.layout === "board") return;
+  const target = consoleTarget();
+  const screen = partById(target.screen);
+  const computer = partById(target.computer);
+
+  const computers = state.parts.filter((part) => part.kind === "computer");
+  const picker = $("#console-computer");
+  picker.hidden = computers.length < 2;
+  if (picker !== document.activeElement) {
+    picker.replaceChildren(...computers.map((part) => h("option", { value: part.id, selected: part.id === target.computer }, part.id)));
+  }
+  const status = $("#console-status");
+  status.className = computer ? `status-${computer.state.status}` : "";
+  status.textContent = computer
+    ? `${computer.id}: ${STATUS[computer.state.status] ?? computer.state.status}`
+    : "There is no computer on the board.";
+  status.title = computer?.state.message ?? "";
+
+  const picture = screen?.state.source ? ui.pictures.get(screen.id) : null;
+  const canvas = /** @type {HTMLCanvasElement} */ ($("#console-canvas"));
+  const words = $("#console-words");
+  canvas.hidden = !picture?.pixels;
+  words.hidden = !canvas.hidden;
+  if (picture?.pixels && canvas.dataset.frame !== `${screen.id} ${picture.frame}`) {
+    canvas.dataset.frame = `${screen.id} ${picture.frame}`;
+    canvas.width = picture.pixels.width;
+    canvas.height = picture.pixels.height;
+    canvas.getContext("2d").putImageData(picture.pixels, 0, 0);
+  }
+  words.textContent = !screen && !computer ? "Put a computer and a screen on the board."
+    : !screen ? `No screen is wired to the VIDEO pin of ${computer.id}.`
+      : !screen.state.powered ? `${screen.id} has no power.`
+        : !screen.state.source ? `${screen.id} has no signal.`
+          : "Waiting for the picture…";
+  $("#console-screen-name").textContent = screen ? `${screen.id}${screen.state.source ? `, showing ${screen.state.source}` : ""}` : "";
+  renderSerial();
+}
+
+function renderSerial() {
+  const pre = $("#console-text");
+  const text = plainText(serial.raw);
+  if (pre.dataset.shown === text) return;
+  // Follow the output, unless the reader has scrolled back up it.
+  const following = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+  pre.dataset.shown = text;
+  pre.textContent = text || "Nothing has been printed on the serial port yet.";
+  pre.classList.toggle("empty", !text);
+  if (following) pre.scrollTop = pre.scrollHeight;
+}
+
+/** Fetch the picture on a screen, if it is another one than is showing. */
+async function fetchPicture(id) {
+  const had = ui.pictures.get(id);
+  const response = await fetch(`/api/screen/${encodeURIComponent(id)}?seen=${had?.frame ?? ""}`, { cache: "no-store" });
+  if (response.status === 304) return;
+  if (response.status !== 200) {
+    if (ui.pictures.delete(id)) render();
+    return;
+  }
+  const [width, height] = ["x-width", "x-height"].map((name) => Number(response.headers.get(name)));
+  const pixels = new ImageData(new Uint8ClampedArray(await response.arrayBuffer()), width, height);
+  // The board draws with SVG, which takes an image, not pixels. (Made even
+  // while the board is out of sight: an export is of the board.)
+  scratch.width = width;
+  scratch.height = height;
+  scratch.getContext("2d").putImageData(pixels, 0, 0);
+  const picture = { frame: response.headers.get("x-frame") ?? "", pixels, url: scratch.toDataURL("image/png") };
+  ui.pictures.set(id, picture);
+  // Swap the new picture in where the old one is drawn; redraw only if
+  // there was none.
+  const drawn = document.querySelector(`#board [data-part="${CSS.escape(id)}"] .screen-picture`);
+  if (drawn) {
+    drawn.setAttribute("href", picture.url);
+    if (ui.layout !== "board") renderConsole();
+  } else {
+    render();
+  }
+}
+
+/** Fetch what the console's computer has printed since the last look. */
+async function fetchSerial() {
+  const computer = partById(consoleTarget().computer);
+  const since = computer?.state.since_ps ?? null;
+  if (serial.computer !== (computer?.id ?? null) || serial.since !== since) {
+    Object.assign(serial, { computer: computer?.id ?? null, since, next: 0, raw: "" });
+  }
+  if (computer && since !== null) {
+    const reply = await api.send("console", { id: computer.id, from: serial.next });
+    if (reply.from !== serial.next) serial.raw = ""; // some of it is gone: start from what there is
+    serial.raw = (serial.raw + reply.text).slice(-SERIAL_KEEP);
+    serial.next = reply.next;
+  }
+  renderSerial();
+}
+
+/** Look at the screens and the console again. Runs on a timer. */
+async function pollMachines() {
+  if (polling || !state || !connected) return;
+  polling = true;
+  try {
+    for (const part of state.parts) {
+      if (part.kind === "screen" && part.state.source) await fetchPicture(part.id);
+    }
+    if (ui.layout !== "board") await fetchSerial();
+  } catch {
+    // The server has gone away; the connection says so, and comes back.
+  } finally {
+    polling = false;
+  }
+}
+
 // --------------------------------------------------------------- modes and tools
 
 function cancelGesture() {
@@ -494,44 +777,65 @@ function startTool(tool) {
   render();
 }
 
-/** A seven-segment display sits like a 10-pin, 0.6" wide DIP. */
-const DISPLAY_PACKAGE = { pins: 10, width: 6 };
+/** A hole in the terminal area, as opposed to one on a power rail. */
+const isTerminal = (id) => /^[A-J]\d+$/.test(id);
 
 /**
- * The DIP-shaped package of a chip or a display: its pin count and its row
- * spacing in hole pitches. Null for two-lead parts.
+ * The shape of a part that is placed whole, by the hole of its pin 1,
+ * rather than lead by lead. Two rows of pins across the centre channel (a
+ * chip, a display, a computer: `pins` in all, `width` hole pitches apart),
+ * or one row of `pins` (a screen). Null for two-lead parts.
  */
-function packageOf(kind, chipName) {
-  if (kind === "seven_segment") return DISPLAY_PACKAGE;
+function shapeOf(kind, chipName) {
+  // A seven-segment display sits like a 10-pin, 0.6" wide DIP.
+  if (kind === "seven_segment") return { rows: 2, pins: 10, width: 6 };
+  if (kind === "computer" && ui.shapes.computer) {
+    return { rows: 2, pins: ui.shapes.computer.pins.length, width: ui.shapes.computer.width };
+  }
+  if (kind === "screen" && ui.shapes.screen) return { rows: 1, pins: ui.shapes.screen.pins.length };
   if (kind !== "chip") return null;
   const chip = ui.library.get(chipName);
-  return chip ? { pins: chip.pins.length, width: chip.width } : null;
+  return chip ? { rows: 2, pins: chip.pins.length, width: chip.width } : null;
 }
 
-/** The `place` arguments for dropping a DIP-shaped part with pin 1 in `at`. */
-function dipPlacement(tool, at) {
+/** Where the pins of a shape land when pin 1 is in `at`. */
+function shapeHoles(shape, at) {
+  return shape.rows === 2 ? dipHoles(layout, at, shape.pins, shape.width) : rowHoles(layout, at, shape.pins);
+}
+
+/** What the preview of a shape is drawn as. */
+const ghostKind = (shape) => (shape.rows === 2 ? "chip" : "row");
+
+/** The `place` arguments for dropping a shaped part with pin 1 in `at`. */
+function shapePlacement(tool, at) {
   return tool.kind === "chip" ? { kind: "chip", chip: tool.chip, at } : { kind: tool.kind, at };
 }
 
-/** Pin-1 hole for a DIP dropped with its middle under the pointer. */
-function chipAnchor(event, pack) {
+/** Pin-1 hole for a shaped part dropped with its middle under the pointer. */
+function shapeAnchor(event, shape) {
+  if (shape.rows === 1) {
+    const under = view.holeAt(event, Infinity, isTerminal);
+    if (!under) return null;
+    const column = clamp(Number(under.slice(1)) - Math.floor((shape.pins - 1) / 2), 1, layout.cols - shape.pins + 1);
+    return `${under[0]}${column}`;
+  }
   // Pin 1 goes in the lower block; a 0.3" package has only row F to offer.
-  const rows = pack.width === 3 ? ["F"] : ["F", "G", "H", "I"];
-  const under = view.holeAt(event, Infinity, (id) => rows.includes(id[0]) && /^[A-J]\d+$/.test(id));
+  const rows = shape.width === 3 ? ["F"] : ["F", "G", "H", "I"];
+  const under = view.holeAt(event, Infinity, (id) => rows.includes(id[0]) && isTerminal(id));
   if (!under) return null;
-  const half = pack.pins / 2;
+  const half = shape.pins / 2;
   const column = clamp(Number(under.slice(1)) - Math.floor((half - 1) / 2), 1, layout.cols - half + 1);
   return `${under[0]}${column}`;
 }
 
 function moveTool(event) {
   const tool = ui.tool;
-  const pack = packageOf(tool.kind, tool.chip);
-  if (pack) {
-    const at = chipAnchor(event, pack);
+  const shape = shapeOf(tool.kind, tool.chip);
+  if (shape) {
+    const at = shapeAnchor(event, shape);
     if (!at) return;
-    const holes = dipHoles(layout, at, pack.pins, pack.width) ?? [at];
-    preview("place", dipPlacement(tool, at), { kind: "chip", holes });
+    const holes = shapeHoles(shape, at) ?? [at];
+    preview("place", shapePlacement(tool, at), { kind: ghostKind(shape), holes });
     return;
   }
   const hole = view.holeAt(event);
@@ -550,11 +854,11 @@ function moveTool(event) {
 async function clickTool(event) {
   const tool = ui.tool;
   let args;
-  const pack = packageOf(tool.kind, tool.chip);
-  if (pack) {
-    const at = chipAnchor(event, pack);
+  const shape = shapeOf(tool.kind, tool.chip);
+  if (shape) {
+    const at = shapeAnchor(event, shape);
     if (!at) return;
-    args = dipPlacement(tool, at);
+    args = shapePlacement(tool, at);
   } else {
     const hole = view.holeAt(event);
     const [first, second] = LEADS[tool.kind];
@@ -609,15 +913,23 @@ function moveDrag(event) {
   let args;
   let holes;
 
-  const pack = packageOf(part.kind, part.chip);
-  if (pack) {
-    const half = pack.pins / 2;
+  const shape = shapeOf(part.kind, part.chip);
+  if (shape?.rows === 1) {
+    // A row of pins goes wherever it is dragged: any row, any column it fits.
+    const from = view.pos(part.at);
+    const under = view.nearest({ x: from.x + dx, y: from.y + dy }, Infinity, isTerminal);
+    const column = clamp(Number(under.slice(1)), 1, layout.cols - shape.pins + 1);
+    args = { at: `${under[0]}${column}` };
+    holes = shapeHoles(shape, args.at) ?? [];
+    if (args.at === part.at) args = null;
+  } else if (shape) {
+    const half = shape.pins / 2;
     const row = part.at[0];
     // Pins count rightwards from pin 1 in the lower block, leftwards in the upper.
     const [low, high] = "FGHIJ".includes(row) ? [1, layout.cols - half + 1] : [half, layout.cols];
     const column = clamp(Number(part.at.slice(1)) + Math.round(dx / P), low, high);
     args = { at: `${row}${column}` };
-    holes = dipHoles(layout, args.at, pack.pins, pack.width) ?? [];
+    holes = shapeHoles(shape, args.at) ?? [];
     if (args.at === part.at) args = null;
   } else {
     const leads = LEADS[part.kind];
@@ -637,7 +949,7 @@ function moveDrag(event) {
     clearGhost();
     return;
   }
-  preview("update", { id: part.id, ...args }, { kind: pack ? "chip" : part.kind, holes });
+  preview("update", { id: part.id, ...args }, { kind: shape ? ghostKind(shape) : part.kind, holes });
 }
 
 async function endDrag() {
@@ -666,11 +978,30 @@ async function finishWire(from, to) {
 
 // --------------------------------------------------------------- pointer and keys
 
+/** The last press on a part: which part, and when. */
+let lastPress = { id: null, time: 0 };
+
+/**
+ * Whether this press is the second of a double click on a screen or a
+ * computer, which opens its console. (Told from the presses themselves:
+ * the board is redrawn between them, so the browser's own double click
+ * would have to find the same element twice, and there is none.)
+ */
+function opensConsole(part, event) {
+  const twice = Boolean(part) && lastPress.id === part.id && event.timeStamp - lastPress.time < 450;
+  lastPress = { id: part?.id ?? null, time: twice ? 0 : event.timeStamp };
+  if (!twice || (part.kind !== "screen" && part.kind !== "computer")) return false;
+  cancelGesture();
+  openConsole(part);
+  return true;
+}
+
 function onPointerDown(event) {
   if (!view || !state || event.button !== 0) return;
   event.preventDefault();
   const node = event.target.closest?.("[data-part]");
   const part = node ? partById(node.dataset.part) : null;
+  if (opensConsole(part, event)) return;
 
   if (ui.mode === "component") {
     if (ui.tool) {
@@ -687,7 +1018,7 @@ function onPointerDown(event) {
   }
 
   if (ui.mode === "wire") {
-    if (part && !ui.wireFrom) {
+    if (part?.kind === "wire" && !ui.wireFrom) {
       ui.selected = part.id;
       render();
       return;
@@ -722,6 +1053,7 @@ function onPointerDown(event) {
     send("set_switch", { id: part.id, closed: !part.state.closed });
     return;
   }
+  if (part?.kind === "screen") return; // a click on the panel is not a click on a hole
   const hole = view.holeAt(event, 0.6);
   if (!hole) return;
   const driver = state.drivers.find((candidate) => candidate.hole === hole);
@@ -752,6 +1084,7 @@ function onPcbPointerDown(event) {
   event.preventDefault();
   const node = event.target.closest?.("[data-part]");
   const part = node ? partById(node.dataset.part) : null;
+  if (opensConsole(part, event)) return;
   if (part?.kind === "button") {
     ui.pressed = part.id;
     send("press", { id: part.id });
@@ -792,6 +1125,14 @@ function onKeyDown(event) {
     return;
   }
   if (event.altKey) return;
+  if (key === "1" || key === "2" || key === "3") {
+    setLayout(["board", "split", "console"][Number(key) - 1]);
+    return;
+  }
+  if (key === "escape" && ui.layout === "console") {
+    setLayout("board");
+    return;
+  }
   if (key === "b" || key === "p") {
     setView(key === "p" ? "pcb" : "breadboard");
     return;
@@ -801,7 +1142,7 @@ function onKeyDown(event) {
     toggleRun();
     return;
   }
-  if (ui.view !== "breadboard") return; // the rest are for editing the breadboard
+  if (ui.view !== "breadboard" || ui.layout === "console") return; // the rest are for editing the breadboard
   switch (key) {
     case "c": setMode("component"); break;
     case "w": setMode("wire"); break;
@@ -814,7 +1155,7 @@ function onKeyDown(event) {
     case "r": {
       // Half a turn: pin 1 goes where the first pin of the other row was.
       const part = partById(ui.selected);
-      if (ui.mode === "component" && part && packageOf(part.kind, part.chip)) {
+      if (ui.mode === "component" && part && shapeOf(part.kind, part.chip)?.rows === 2) {
         send("update", { id: part.id, at: part.pins[part.pins.length / 2].hole });
       }
       break;
@@ -908,6 +1249,7 @@ async function importChip(file) {
 async function loadLibrary() {
   const library = await api.send("library");
   ui.library = new Map(library.chips.map((chip) => [chip.name, chip]));
+  ui.shapes = { computer: library.computer, screen: library.screen };
   renderPalette();
 }
 
@@ -932,7 +1274,12 @@ async function applyState(next) {
   if (ui.library.size === 0 || unknownChip) await loadLibrary();
   // The circuit board follows the circuit: lay it out again after an edit.
   if (ui.view === "pcb" && next.version !== pcbFor) refreshPcb();
+  // A screen that has lost its signal shows nothing, at once.
+  for (const id of [...ui.pictures.keys()]) {
+    if (!partById(id)?.state?.source) ui.pictures.delete(id);
+  }
   render();
+  pollMachines();
 }
 
 const api = connect({
@@ -947,12 +1294,17 @@ const api = connect({
     // The server may come back with another circuit under the same version
     // number: whatever board was laid out is no longer to be trusted.
     if (!connected) pcbFor = null;
+    setConnected(connected);
     const status = $("#status");
     status.className = connected ? "connected" : "disconnected";
     status.textContent = connected ? "" : "reconnecting…";
     status.title = connected ? "Connected to the server" : "Lost the connection to the server; retrying";
   },
 });
+
+function setConnected(now) {
+  connected = now;
+}
 
 const board = $("#board");
 board.addEventListener("pointerdown", onPointerDown);
@@ -978,6 +1330,16 @@ for (const button of document.querySelectorAll(".views button")) {
 for (const button of document.querySelectorAll(".modes button")) {
   button.addEventListener("click", () => setMode(button.dataset.mode));
 }
+for (const button of document.querySelectorAll(".layouts button")) {
+  button.addEventListener("click", () => setLayout(button.dataset.layout));
+}
+$("#console-computer").addEventListener("change", (event) => {
+  ui.consoleComputer = event.target.value;
+  ui.consoleScreen = null;
+  render();
+  pollMachines();
+});
+setInterval(pollMachines, POLL_MS);
 $("#undo").addEventListener("click", () => send("undo"));
 $("#redo").addEventListener("click", () => send("redo"));
 $("#run").addEventListener("click", toggleRun);
@@ -1012,10 +1374,13 @@ Object.assign(window, {
     api,
     setMode,
     setView,
+    setLayout,
+    openConsole,
     startTool,
     exportBoard: (format) => exportBoard(showing(), format),
     get state() { return state; },
     get view() { return view; },
     get pcb() { return pcb; },
+    get console() { return { ...consoleTarget(), text: plainText(serial.raw) }; },
   },
 });

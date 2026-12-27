@@ -5,6 +5,7 @@ import pathlib
 import re
 
 import highball as hb
+import machines
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PAGES = sorted((ROOT / "docs").glob("*.md"))
@@ -18,10 +19,16 @@ def blocks(language: str) -> list[tuple[str, str]]:
 
 def test_python_examples_run(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # an example may save a file
+    # ...and firmware is named from the top of the repository.
+    monkeypatch.setenv("HIGHBALL_FIRMWARE", str(ROOT))
     ran = 0
     for page, code in blocks("python"):
         if "attach(" in code:
             continue  # needs a running server; tests/test_server.py covers that
+        if "linux" in code and machines.linux_missing():
+            continue  # boots Linux, which has to be built first
+        if "flash(" in code and machines.missing():
+            continue  # runs a computer, which takes Spike
         exec(compile(code, page, "exec"), {})
         ran += 1
     assert ran >= 1
@@ -67,7 +74,7 @@ def test_links_resolve():
             if "://" in link:
                 continue
             path, _, anchor = link.partition("#")
-            target = page.parent / path
+            target = page.parent / path if path else page  # "#here" is on the same page
             assert target.exists(), f"{page.name} links to {link}"
             if anchor:
                 assert anchor in anchors(target), f"{page.name} links to {link}"

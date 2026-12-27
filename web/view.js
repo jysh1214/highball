@@ -114,6 +114,27 @@ export function drawDigit(cx, cy, segments, colorName) {
   return digit;
 }
 
+/** A screen's panel, in hole pitches: the picture, the frame round it, and
+ * how far it hangs beyond the edge of the board. */
+export const SCREEN = { width: 10, height: 7.5, frame: 0.35, gap: 1.3 };
+/** Room a screen needs beyond the edge of the board, in hole pitches. */
+const SCREEN_ROOM = SCREEN.height + 2 * SCREEN.frame + SCREEN.gap + 0.9;
+
+/** Whether a screen with pin 1 in `hole` hangs off the top edge of the board. */
+export const hangsAbove = (hole) => "ABCDE".includes(hole[0]);
+
+/**
+ * Where a row of pins would land, for a preview: pin 1 in `pin1`, the rest
+ * in the holes to its right.
+ * @returns {string[] | null} hole ids in pin order, or null if off the board
+ */
+export function rowHoles(layout, pin1, pinCount) {
+  const col = Number(pin1.slice(1));
+  if (!layout.rows.includes(pin1[0]) || !Number.isInteger(col)) return null;
+  if (col < 1 || col + pinCount - 1 > layout.cols) return null;
+  return Array.from({ length: pinCount }, (_, i) => `${pin1[0]}${col + i}`);
+}
+
 /**
  * Where a DIP's pins would land, for drawing a preview while the pointer
  * moves. This mirrors the server's rule but is never used to decide whether
@@ -162,6 +183,8 @@ export class BoardView {
     const height = tidy((layout.extent.y_max - layout.extent.y_min + 2 * MARGIN_Y) * P);
     this.width = width;
     this.height = height;
+    /** Room made beyond the top and bottom edges, for screens, in pixels. */
+    this.room = { top: 0, bottom: 0 };
     svg.replaceChildren();
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
     // Scale with the window, but never so small that holes are hard to hit:
@@ -299,11 +322,26 @@ export class BoardView {
   }
 
   /**
+   * Make room beyond the top and bottom edges of the board for the screens
+   * that hang there. The board itself stays where it is in its own
+   * coordinates; the drawing grows around it.
+   */
+  makeRoom(parts) {
+    const screens = parts.filter((part) => part.kind === "screen");
+    const room = (above) => (screens.some((part) => hangsAbove(part.at) === above) ? SCREEN_ROOM * P : 0);
+    const [top, bottom] = [room(true), room(false)];
+    if (top === this.room.top && bottom === this.room.bottom) return;
+    this.room = { top, bottom };
+    this.svg.setAttribute("viewBox", `0 ${-top} ${this.width} ${this.height + top + bottom}`);
+  }
+
+  /**
    * Redraw everything that depends on the state.
    * @param {any} state
-   * @param {{selected: string | null, library: Map<string, any>}} ui
+   * @param {{selected: string | null, library: Map<string, any>, pictures?: Map<string, {url: string}>}} ui
    */
   update(state, ui) {
+    this.makeRoom(state.parts);
     // Which holes hold a lead, and which net each hole is on.
     const occupied = new Set();
     for (const part of state.parts) {
@@ -345,10 +383,10 @@ export class BoardView {
     const parts = [];
     const wires = [];
     // Chips first, so that the smaller parts are drawn over them.
-    const big = (part) => part.kind === "chip" || part.kind === "seven_segment";
+    const big = (part) => ["chip", "seven_segment", "computer", "screen"].includes(part.kind);
     const ordered = [...state.parts].sort((a, b) => big(b) - big(a));
     for (const part of ordered) {
-      const node = this.drawPart(part, ui.library);
+      const node = this.drawPart(part, ui);
       if (!node) continue;
       node.dataset.part = part.id;
       node.classList.add(part.kind === "wire" ? "wire" : "part", `kind-${part.kind}`);
@@ -370,10 +408,12 @@ export class BoardView {
     this.gMarks.replaceChildren(...marks.filter(Boolean));
   }
 
-  drawPart(part, library) {
+  drawPart(part, ui) {
     switch (part.kind) {
       case "wire": return this.drawWire(part);
       case "chip": return this.drawChip(part);
+      case "computer": return this.drawComputer(part);
+      case "screen": return this.drawScreen(part, ui.pictures?.get(part.id));
       case "seven_segment": return this.drawDisplay(part);
       case "resistor": return this.drawResistor(part);
       case "led": return this.drawLed(part);
@@ -448,6 +488,122 @@ export class BoardView {
     g.append(el("text", { class: "chip-name", x: centre, y: middle - 0.08 * P }, part.chip));
     g.append(el("text", { class: "chip-id", x: centre, y: middle + 0.62 * P }, part.id));
     if (part.state && !part.state.powered) g.classList.add("unpowered");
+    return g;
+  }
+
+  /**
+   * A computer module: a small circuit board on two rows of pins, with the
+   * processor in the middle, every pin named along the edges, and a lamp
+   * that is lit while it runs.
+   */
+  drawComputer(part) {
+    const points = part.pins.map((pin) => this.pos(pin.hole));
+    if (points.some((point) => !point)) return null;
+    const xs = points.map((point) => point.x);
+    const ys = points.map((point) => point.y);
+    const [left, right] = [Math.min(...xs), Math.max(...xs)];
+    const [top, bottom] = [Math.min(...ys), Math.max(...ys)];
+    const g = el("g");
+    const body = { x: left - 0.48 * P, y: top - 0.3 * P, width: right - left + 0.96 * P, height: bottom - top + 0.6 * P };
+    g.append(el("rect", { class: "body computer-body", ...body, rx: 4 }));
+
+    for (const [index, point] of points.entries()) {
+      const pin = part.pins[index];
+      const upper = point.y === top;
+      const pad = el("circle", { class: `computer-pin chip-leg lv-${pin.level.toLowerCase()}`, cx: point.x, cy: point.y, r: 0.2 * P });
+      pad.append(el("title", {}, `${part.id}.${pin.n} ${pin.name} (${pin.hole}): ${pin.level}`));
+      // The name of each pin, just inside its pad. GP7 is written 7.
+      const name = pin.name.replace(/^GP/, "").replace("VIDEO", "VID");
+      const kind = /^\d+$/.test(name) ? "gpio" : "other";
+      g.append(pad, el("text", { class: `computer-pin-name ${kind}`, x: point.x, y: point.y + (upper ? 0.62 : -0.62) * P }, name));
+    }
+
+    const centre = { x: body.x + body.width / 2, y: body.y + body.height / 2 };
+    const chip = 1.9 * P;
+    g.append(
+      el("rect", { class: "computer-chip", x: centre.x - chip / 2, y: centre.y - chip / 2, width: chip, height: chip, rx: 2 }),
+      el("text", { class: "chip-name", x: centre.x, y: centre.y - 0.12 * P }, "RV64"),
+      el("text", { class: "chip-id", x: centre.x, y: centre.y + 0.5 * P }, part.id),
+      el("text", { class: "computer-legend", x: body.x + 1.7 * P, y: centre.y }, "GP0 – GP15"),
+    );
+    // The end where pin 1 is.
+    const pin1 = points[0];
+    g.append(el("circle", { class: "computer-mark", cx: pin1.x === left ? body.x + 0.3 * P : body.x + body.width - 0.3 * P, cy: centre.y, r: 0.13 * P }));
+
+    const status = part.state?.status ?? "off";
+    g.append(
+      el("circle", { class: `computer-lamp ${status}`, cx: body.x + body.width - 1.5 * P, cy: centre.y - 0.25 * P, r: 0.2 * P }),
+      el("text", { class: "computer-legend", x: body.x + body.width - 1.5 * P, y: centre.y + 0.4 * P }, status),
+    );
+    if (!part.state?.on) g.classList.add("unpowered");
+    g.append(el("title", {}, `${part.id}: computer, ${status}${part.state?.message ? ` (${part.state.message})` : ""}`));
+    return g;
+  }
+
+  /**
+   * A screen: three pins in the board, and the panel on a short ribbon
+   * beyond the nearer edge, where it covers nothing.
+   * @param {any} part
+   * @param {{url: string} | undefined} picture what it shows, if anything
+   */
+  drawScreen(part, picture) {
+    const points = part.pins.map((pin) => this.pos(pin.hole));
+    if (points.some((point) => !point)) return null;
+    const above = hangsAbove(part.pins[0].hole);
+    const frame = SCREEN.frame * P;
+    const [width, height] = [SCREEN.width * P, SCREEN.height * P];
+    const middle = points[1].x;
+    // Kept within the width of the board, whatever column the pins are in.
+    const centre = Math.min(Math.max(middle, 0.5 * P + frame + width / 2), this.width - 0.5 * P - frame - width / 2);
+    // The edge of the panel that faces the board.
+    const near = above ? 0.5 * P - SCREEN.gap * P : this.height - 0.5 * P + SCREEN.gap * P;
+    const top = above ? near - height - 2 * frame : near;
+    const g = el("g");
+
+    const ribbon = ["#e03131", "#2b2d31", "#f0b429"];
+    for (const [index, point] of points.entries()) {
+      const pin = part.pins[index];
+      const x = centre + (index - 1) * 0.42 * P;
+      g.append(el("path", {
+        class: "screen-ribbon",
+        stroke: ribbon[index],
+        d: `M ${point.x} ${point.y} C ${point.x} ${(point.y + near) / 2}, ${x} ${(point.y + near) / 2}, ${x} ${near}`,
+      }));
+      const leg = el("circle", { class: `chip-leg lv-${pin.level.toLowerCase()}`, cx: point.x, cy: point.y, r: 0.2 * P });
+      leg.append(el("title", {}, `${part.id}.${pin.n} ${pin.name} (${pin.hole}): ${pin.level}`));
+      g.append(leg);
+    }
+    const first = points[0];
+    g.append(el("rect", {
+      class: "body screen-header",
+      x: first.x - 0.42 * P, y: first.y - 0.42 * P, width: points[2].x - first.x + 0.84 * P, height: 0.84 * P, rx: 3,
+    }));
+    for (const [index, point] of points.entries()) {
+      g.append(el("circle", { class: "screen-header-pin", cx: point.x, cy: point.y, r: 0.13 * P }));
+      g.append(el("text", { class: "screen-pin-name", x: point.x, y: point.y + (above ? 0.78 : -0.78) * P }, part.pins[index].name));
+    }
+
+    const panel = el("g", { class: "screen-panel" });
+    const glass = { x: centre - width / 2, y: top + frame, width, height };
+    panel.append(
+      el("rect", { class: "body screen-frame", x: glass.x - frame, y: top, width: width + 2 * frame, height: height + 2 * frame, rx: 6 }),
+      el("rect", { class: "screen-glass", ...glass }),
+    );
+    const powered = Boolean(part.state?.powered);
+    const source = part.state?.source ?? null;
+    if (picture && source) {
+      panel.append(el("image", { class: "screen-picture", ...glass, href: picture.url, preserveAspectRatio: "none" }));
+    } else {
+      const words = !powered ? "no power" : source ? "" : "no signal";
+      panel.append(el("text", { class: "screen-words", x: centre, y: glass.y + height / 2 }, words));
+    }
+    panel.append(
+      el("circle", { class: `screen-lamp ${powered ? "on" : "off"}`, cx: glass.x + width - 0.1 * P, cy: above ? top + frame / 2 : top + height + 1.5 * frame, r: 0.09 * P }),
+      el("text", { class: "screen-name", x: glass.x + 0.2 * P, y: above ? top + frame / 2 : top + height + 1.5 * frame }, part.id),
+    );
+    g.append(panel);
+    const what = !powered ? "no power" : source ? `showing ${source}` : "no signal";
+    g.append(el("title", {}, `${part.id}: screen, ${what}. Double-click for the console`));
     return g;
   }
 
@@ -606,7 +762,17 @@ export class BoardView {
     const points = ghost.holes.map((hole) => this.pos(hole)).filter(Boolean);
     if (points.length === 0) return;
     const g = el("g", { class: `ghost ${ghost.valid ? "valid" : "invalid"}` });
-    if (ghost.kind === "chip" && points.length > 2) {
+    if (ghost.kind === "row") {
+      // A row of pins: the strip of plastic they stand in.
+      g.append(el("rect", {
+        class: "ghost-body",
+        x: points[0].x - 0.42 * P,
+        y: points[0].y - 0.42 * P,
+        width: points[points.length - 1].x - points[0].x + 0.84 * P,
+        height: 0.84 * P,
+        rx: 3,
+      }));
+    } else if (ghost.kind === "chip" && points.length > 2) {
       const xs = points.map((point) => point.x);
       const ys = points.map((point) => point.y);
       g.append(el("rect", {

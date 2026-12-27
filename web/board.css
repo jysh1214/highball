@@ -70,3 +70,28 @@
 .mark.driver.lv-1 rect, .mark.driver.lv-1 line { fill: var(--high); stroke: var(--high); }
 .mark.driver.lv-0 rect, .mark.driver.lv-0 line { fill: var(--low); stroke: var(--low); }
 .mark.probe rect, .mark.probe line { fill: #5f3dc4; stroke: #5f3dc4; }
+
+/* A computer module: a small green board with its processor on it. */
+.computer-body { fill: #1f6f4f; stroke: #124532; stroke-width: 1; }
+.computer-chip { fill: #1b1c1f; }
+.computer-pin { stroke: #7a6a2c; stroke-width: 0.8; fill: #d9c77c; }
+.computer-pin-name { font: 600 7px ui-monospace, "SF Mono", Menlo, monospace; fill: #dff3e8; }
+.computer-pin-name.other { fill: #ffe08a; }
+.computer-legend { font-size: 7px; fill: #a8d5bd; }
+.computer-mark { fill: #dff3e8; }
+.computer-lamp { fill: #0f3b2a; stroke: #0b2c1f; stroke-width: 1; }
+.computer-lamp.running { fill: #51cf66; stroke: #d3f9d8; }
+.computer-lamp.halted, .computer-lamp.failed { fill: var(--unknown); }
+.unpowered .computer-body { fill: #5f7d70; }
+
+/* A screen: a strip of three pins, a ribbon, and the panel off the board. */
+.screen-ribbon { fill: none; stroke-width: 2.2; stroke-linecap: round; opacity: 0.85; }
+.screen-header { fill: #2b2d31; }
+.screen-header-pin { fill: #d9c77c; }
+.screen-pin-name { font: 600 7px ui-monospace, "SF Mono", Menlo, monospace; fill: #6b6454; }
+.screen-frame { fill: #2b2d31; stroke: #17181a; stroke-width: 1; }
+.screen-glass { fill: #08090a; }
+.screen-words { font-size: 11px; fill: #5c636a; letter-spacing: 0.08em; }
+.screen-name { font-size: 7px; fill: #adb5bd; text-anchor: start; }
+.screen-lamp.on { fill: #51cf66; }
+.screen-lamp.off { fill: #495057; }

@@ -50,8 +50,9 @@ h3 small { font-weight: normal; color: var(--muted); }
 
 #toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 6px 12px;
   padding: 6px 12px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
@@ -60,10 +61,10 @@ h3 small { font-weight: normal; color: var(--muted); }
 .group { display: flex; align-items: center; gap: 4px; }
 .group.right { margin-left: auto; }
 
-.modes button, .views button { border-radius: 0; margin-left: -1px; }
-.modes button:first-child, .views button:first-child { border-radius: 5px 0 0 5px; margin-left: 0; }
-.modes button:last-child, .views button:last-child { border-radius: 0 5px 5px 0; }
-.modes button[aria-pressed="true"], .views button[aria-pressed="true"] {
+.modes button, .views button, .layouts button { border-radius: 0; margin-left: -1px; }
+.modes button:first-child, .views button:first-child, .layouts button:first-child { border-radius: 5px 0 0 5px; margin-left: 0; }
+.modes button:last-child, .views button:last-child, .layouts button:last-child { border-radius: 0 5px 5px 0; }
+.modes button[aria-pressed="true"], .views button[aria-pressed="true"], .layouts button[aria-pressed="true"] {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
@@ -103,6 +104,18 @@ main {
 #inspector section + section { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
 
 #stage { padding: 18px; overflow: auto; }
+
+/* Three layouts: the board (with its palette and inspector), the board and
+   the console side by side, or the console alone. */
+body[data-layout="split"] main { grid-template-columns: 190px minmax(0, 1fr) minmax(340px, 40%); }
+body[data-layout="split"] #inspector { display: none; }
+/* With half the room, the whole board in sight matters more than its size. */
+body[data-layout="split"] #board, body[data-layout="split"] #pcb { min-width: 0 !important; }
+body[data-layout="console"] main { grid-template-columns: minmax(0, 1fr); }
+body[data-layout="console"] #palette,
+body[data-layout="console"] #stage,
+body[data-layout="console"] #inspector { display: none; }
+body[data-layout="console"] .views, body[data-layout="console"] .modes { opacity: 0.45; pointer-events: none; }
 
 #statusbar {
   display: flex;
@@ -180,6 +193,75 @@ input.ohms { width: 80px; padding: 1px 4px; }
   letter-spacing: 0;
 }
 
+.firmware-form { margin-top: 10px; }
+.firmware-form h4 { margin: 0 0 4px; font-size: 12px; }
+.firmware-form .muted { margin: 4px 0 6px; font-size: 11px; }
+input.firmware { width: 100%; padding: 1px 4px; font: 12px ui-monospace, "SF Mono", Menlo, monospace; }
+.fields .detail { font-size: 12px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+button.open-console { margin-top: 10px; display: block; }
+
+/* ---------------------------------------------------------------- console */
+
+#console {
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 12px 14px;
+  overflow: hidden;
+  background: #17191c;
+  color: #dee2e6;
+}
+body[data-layout="split"] #console, body[data-layout="console"] #console { display: flex; }
+body[data-layout="split"] #console { border-left: 1px solid var(--line); }
+#console [hidden] { display: none; }
+#console h2 { margin: 0; color: #868e96; }
+#console header { display: flex; align-items: center; gap: 10px; }
+#console-computer { background: #212529; border: 1px solid #495057; border-radius: 4px; color: inherit; }
+#console-status { color: #adb5bd; }
+#console-status.status-running { color: #69db7c; }
+#console-status.status-failed, #console-status.status-halted { color: #ffa94d; }
+#console-screen {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: 0 1 auto;
+  min-height: 0;
+  margin: 0;
+}
+#console-canvas, #console-words {
+  width: min(100%, 86vh * 4 / 3 * 0.62);
+  aspect-ratio: 4 / 3;
+  border: 8px solid #2b2d31;
+  border-radius: 8px;
+  background: #050506;
+}
+#console-canvas { display: block; height: auto; }
+#console-words {
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding: 0 12%;
+  text-align: center;
+  color: #6b7682;
+  letter-spacing: 0.04em;
+}
+#console-screen-name { margin-top: 4px; font-size: 11px; color: #868e96; }
+#console-text {
+  flex: 1 1 90px;
+  min-height: 70px;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  border-radius: 5px;
+  background: #0b0c0e;
+  color: #c3fae8;
+  font: 12px/1.35 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#console-text.empty { color: #5c636a; font-family: inherit; }
+
 /* ---------------------------------------------------------------- toasts */
 
 #toasts { position: fixed; right: 16px; bottom: 40px; display: grid; gap: 6px; max-width: 420px; }
@@ -235,6 +317,12 @@ body[data-view="pcb"] #palette { opacity: 0.45; pointer-events: none; }
 #board[data-mode="wire"] .wire { cursor: pointer; }
 #board[data-mode="wire"] .wire:hover .wire-edge { opacity: 1; }
 
+/* A screen is always there to be looked at, and double-clicked. */
+#board[data-mode="wire"] .part.kind-screen { opacity: 1; }
+#board[data-mode="wire"] .part.kind-screen .screen-panel,
+#board[data-mode="interact"] .part.kind-screen .screen-panel { pointer-events: auto; cursor: pointer; }
+#board .screen-panel:hover .screen-frame { stroke: var(--accent); stroke-width: 2; }
+
 /* Interact mode: the circuit is live; nothing can be moved. */
 #board[data-mode="interact"] .part, #board[data-mode="interact"] .wire { pointer-events: none; }
 #board[data-mode="interact"] .part.kind-button,
@@ -251,7 +339,8 @@ body[data-view="pcb"] #palette { opacity: 0.45; pointer-events: none; }
    circuit on it is live. */
 #pcb .pcb-hit { stroke: transparent; stroke-width: 9; pointer-events: stroke; }
 #pcb .layer-parts { pointer-events: none; }
-#pcb .pcb-part.kind-button, #pcb .pcb-part.kind-switch { pointer-events: auto; cursor: pointer; }
+#pcb .pcb-part.kind-button, #pcb .pcb-part.kind-switch,
+#pcb .pcb-part.kind-screen, #pcb .pcb-part.kind-computer { pointer-events: auto; cursor: pointer; }
 #pcb .pcb-track.same-net { stroke: #ffd43b; }
 #pcb .pcb-pad.same-net { fill: #ffd43b; }
 /* A pad is found through its hole, too. */

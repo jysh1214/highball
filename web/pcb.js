@@ -177,6 +177,27 @@ export class PcbView {
         g.append(el("title", {}, `${placed.id}: ${part.chip} (${placed.footprint})`));
         break;
       }
+      case "computer": {
+        // The module's socket: an outline with the notch at pin 1.
+        g.append(el("rect", { class: "silk", ...body, rx: 2 }));
+        g.append(label("RV64", "silk-text chip-name", -0.26 * P), label(placed.id, "silk-text small", 0.3 * P));
+        if (!part.state?.on) g.classList.add("unpowered");
+        g.append(el("title", {}, `${placed.id}: computer, ${part.state?.status ?? "off"} (${placed.footprint}). Double-click for the console`));
+        break;
+      }
+      case "screen": {
+        // The header the screen's ribbon plugs into.
+        const upright = body.height > body.width;
+        const name = upright
+          ? { x: body.x - 0.5 * P, y: centre.y, transform: `rotate(-90 ${body.x - 0.5 * P} ${centre.y})` }
+          : { x: centre.x, y: body.y - 0.5 * P };
+        g.append(
+          el("rect", { class: "silk silk-body", ...body, rx: 2 }),
+          el("text", { class: "silk-text small", ...name }, placed.id),
+          el("title", {}, `${placed.id}: screen (${placed.footprint}). Double-click for the console`),
+        );
+        break;
+      }
       case "resistor": {
         // A lead from each pad to the nearer end of the body.
         for (const pad of placed.pads.map(at)) {

@@ -3,11 +3,12 @@
 | Path | What |
 |---|---|
 | `crates/highball-core` | The simulator: board, chip specs, netlist, engine, circuit board layout, command protocol. Pure library; no I/O, threads or wall clock |
+| `crates/highball-cosim` | The processors of computer modules: starts Spike, keeps it in step with the board. The one place that runs other programs |
 | `crates/highball` | The `highball` binary: `serve`, `check`, `chip` |
 | `crates/highball-py` | The Python extension: one function, JSON in and out |
 | `python/highball` | The Python API, a thin wrapper over the protocol |
 | `web` | The browser UI: plain ES modules and SVG, no build step |
-| `examples`, `tests` | The reference circuit; Python, server and browser tests |
+| `examples`, `tests` | Circuits, each as a script and a saved project, and the firmware some of them run; Python, server and browser tests |
 
 ## One session, one protocol
 
@@ -46,13 +47,44 @@ footprints and routes tracks as a pure function of that, which is why the
 board does not change when a wire is merely moved, and why the session can
 keep the last one it laid out.
 
+## Computers
+
+The core knows a [computer](computers.md) only as twenty pins that drive
+what they are told to, and as a part that is on or off. Running its
+processor is the job of `highball-cosim`, which the core knows nothing
+about. A `Host` there wraps a `Session` and speaks the same protocol, so
+the server and the Python extension hold a `Host` where they would hold a
+`Session`, and a board without a computer goes straight through.
+
+```
+Host ── Session (the board)
+  │
+  └── one Spike process per running computer
+        └── bridge.cc, a plugin of ours inside it: the pins and the
+            frame buffer, and a Unix socket back to the Host
+```
+
+Spike runs only when the Host tells it to, one time slice (5 µs) or more at
+a time, and stops to report what its pins did. The Host applies that to the
+board at the right instants, advances the board, and tells Spike what its
+inputs read. When the board is quiet the computer is given a longer run, up
+to the next thing that could change its inputs; it comes back early if it
+touches a pin. Nothing in this depends on real time, so a board with a
+computer on it is as repeatable as one without.
+
+What the machine prints goes to a file that is read back at each stop, and
+the frame buffer is a file that Spike maps as the machine's memory: the
+picture costs nothing until someone asks for it.
+
 ## Time
 
 Simulated time has no connection to real time inside the core. It advances
 only inside `step` and `settle`. "Playing" is something the server does:
 while its clock runs, a timer advances the simulation in step with the wall
 clock, and pushes the new state to every connected client when something
-changed.
+changed. A computer may be slower than real time; each tick then gives it a
+fixed share of real time, a short lapse is made up in later ticks, and a
+long one is simulated time lost, rather than the server falling silent.
 
 ## The UI
 

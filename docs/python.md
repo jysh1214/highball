@@ -36,6 +36,9 @@ project to open in the browser:
 | [`decoder_chaser`](../examples/decoder_chaser.py) | One of eight LEDs, selected or running | Clock drivers; active-low outputs |
 | [`shared_bus`](../examples/shared_bus.py) | Several outputs on one line | Open drain, tri-state, and contention |
 | [`hex_display`](../examples/hex_display.py) | 0 to F with a chip of your own | Importing a [chip spec](chip-specs.md) |
+| [`computer_blink`](../examples/computer_blink.py) | A program blinks an LED | A [computer](computers.md); flashing; its serial port |
+| [`pin_monitor`](../examples/pin_monitor.py) | A program draws its pins on a screen | The screen, and reading its picture |
+| [`linux_board`](../examples/linux_board.py) | Linux works LEDs and a switch | Booting a kernel; waiting for the console |
 
 ## Things worth knowing
 
@@ -64,6 +67,7 @@ project to open in the browser:
 | Time | `step` `settle` `reset`; properties `time`, `time_ps` |
 | Look | `read` `probe` `state` `part` `lit` `diagnostics` `netlist` `library` `layout` `pcb` |
 | Waveforms | `watch` `unwatch` `trace` `vcd` |
+| [Computers](computers.md#from-a-script) | `flash` `console` `expect` `screen` `set_dir` |
 | Anything else | `command(cmd, **args)` sends a raw [protocol command](protocol.md) |
 
 `watch()` records a net. `trace()` returns the changes as

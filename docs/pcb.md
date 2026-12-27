@@ -49,6 +49,8 @@ everything else becomes a through-hole footprint on a 0.1" lattice:
 | `led` | `LED-5mm` | Pad 1 is the anode; the flat of the outline is on the cathode side |
 | `button`, `switch` | `SW-6mm` | Two legs 0.2" apart |
 | `power` | `terminal-2x5.08mm` | A two-way screw terminal; pad 1 is + |
+| `computer` | `DIP-20W` | A socket for the module, rows 0.6" apart |
+| `screen` | `header-1x3` | Three pins for the screen's ribbon: the screen itself is not on the board |
 
 ## How it is laid out
 

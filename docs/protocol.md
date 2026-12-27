@@ -30,6 +30,7 @@ over HTTP, and what the browser sends over its WebSocket.
 | Stimulus | `drive` `clock` `press` `release` `set_switch` |
 | Time | `step` `settle` `reset` |
 | Waveforms | `watch` `unwatch` `trace` |
+| Computers | `flash` `console` `screen` `dir` |
 | Server only | `run` `pause` `save_file` |
 
 `help` describes each one with its arguments. An unknown argument is an
@@ -62,6 +63,27 @@ joins two nets with a wire and chooses free holes on their strips itself,
 which is usually what a script wants; `place` with kind `wire` puts a wire
 in two exact holes. Every edit is an undo step.
 
+## Computers
+
+```json
+{"cmd": "place", "kind": "computer", "at": "G3"}
+{"cmd": "flash", "id": "CPU1", "elf": "firmware/blink.elf"}
+{"cmd": "step", "duration": "2ms"}
+{"cmd": "console", "id": "CPU1"}
+{"cmd": "screen", "id": "CPU1", "data": false}
+```
+
+`flash` names what a [computer](computers.md) runs; `console` returns what
+it has printed, and `screen` the picture on a screen. A computer's entry in
+`state` says what it is doing (`status`, and `message` when there is
+something to add), and a screen's which computer it shows (`source`). `dir`
+says where the project lives, which is where firmware named by a relative
+path is looked for first; a server knows that from its project file.
+
+Computers run only where the session is held by a host that can start them:
+`highball serve` and the Python package both are. The core alone accepts the
+parts and `flash`, and leaves the processors stopped.
+
 ## Server
 
 `highball serve` exposes the protocol in two ways:
@@ -85,6 +107,10 @@ second:
 ```
 {"event": "time", "time_ps": 1288000000000, "time": "1.288s"}
 ```
+
+One thing is served outside the protocol, because a page wants it several
+times a second and without the base64: `GET /api/screen/ID` is the picture
+on a screen as plain bytes. See [Computers](computers.md#from-a-script).
 
 ### Server-only commands
 

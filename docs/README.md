@@ -4,6 +4,7 @@
 |---|---|
 | [The browser UI](ui.md) | Starting the server, the three modes, keys, panels |
 | [The circuit board](pcb.md) | The PCB view: a board laid out automatically from the circuit |
+| [Computers](computers.md) | A RISC-V computer on the board: firmware, Linux, the screen and the console |
 | [Python API](python.md) | Scripting a board, in-process or attached to a running server |
 | [How the simulation works](simulation.md) | Levels and strengths, time, diagnostics, what is not modelled |
 | [Command protocol](protocol.md) | The JSON commands that every client sends |
@@ -29,10 +30,15 @@
   per output, and its own test vectors, which are run on import.
 - **A circuit board on demand.** The same circuit can be seen as a PCB,
   placed and routed automatically, and just as live.
+- **Computers that boot.** A RISC-V module runs what is flashed into it, a
+  bare-metal program or Linux, in step with the board: its pins drive your
+  LEDs, its picture is on a screen, its console is a double click away.
 
 ## Not there yet
 
-- Analog behaviour of any kind, and microcontrollers.
+- Analog behaviour of any kind.
+- Typing into a computer's console, and buses (a serial port, SPI, I2C)
+  between a computer and other parts.
 - Memories (RAM, ROM): a chip spec can hold a few dozen bits, not an array.
 - LEDs and diodes that conduct: two LEDs in series, or diode logic.
 - More than one board; a schematic view.

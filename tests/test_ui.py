@@ -16,6 +16,7 @@ import pytest
 
 import firefox
 import highball as hb
+import machines
 
 pytestmark = pytest.mark.skipif(not firefox.available(), reason="needs firefox")
 
@@ -32,12 +33,12 @@ def browser():
 class Page:
     """The example board open in the browser, plus an API session on the same server."""
 
-    def __init__(self, browser: firefox.Firefox, url: str, project: pathlib.Path) -> None:
+    def __init__(self, browser: firefox.Firefox, url: str, project: pathlib.Path, parts: int = 8) -> None:
         self.browser = browser
         self.session = hb.attach(url)
         self.project = project
         browser.goto(url + "/")
-        self.wait("window.highball && highball.view && document.querySelectorAll('#board .part').length === 8")
+        self.wait(f"window.highball && highball.view && document.querySelectorAll('#board .part').length === {parts}")
 
     def wait(self, condition: str):
         return self.browser.wait_for(condition)
@@ -593,3 +594,233 @@ def test_exporting_a_picture_of_the_circuit_board(page):
     assert png.startswith(b"\x89PNG\r\n\x1a\n")
     assert struct.unpack(">II", png[16:24]) == (round(width * 2), round(height * 2))
     assert "Exported board-pcb.png." in page.toast()
+
+
+# ------------------------------------------------------------ computers
+
+
+@pytest.fixture
+def empty(browser, serve, tmp_path) -> Page:
+    """An empty board, with a supply on its top rails."""
+    project = tmp_path / "board.json"
+    page = Page(browser, serve(project, "--new"), project, parts=0)
+    page.session.place("power", vcc="T+1", gnd="T-1")
+    page.wait_part("PWR1")
+    return page
+
+
+def layout_of(page: Page) -> str:
+    return page.browser.js("return document.body.dataset.layout;")
+
+
+def shown(page: Page, selector: str) -> bool:
+    """Whether an element takes up room on the page."""
+    return page.browser.js("return document.querySelector(arguments[0]).getClientRects().length > 0;", selector)
+
+
+def test_placing_a_computer_and_a_screen(empty):
+    page, browser = empty, empty.browser
+    assert page.count(".palette-item[data-kind='computer']") == 1
+
+    # A computer drops across the centre channel like a wide chip.
+    page.click(".palette-item[data-kind='computer']")
+    browser.move(*page.hole("G14"))
+    page.wait("document.querySelector('.ghost.valid .ghost-body')")
+    page.click_hole("G14")
+    computer = page.wait_part("CPU1")
+    assert computer["at"] == "G10" and len(computer["pins"]) == 20
+    assert computer["state"]["status"] == "off"
+    page.wait("document.querySelector(\"[data-part='CPU1'] .computer-body\")")
+    assert page.count("[data-part='CPU1'] .computer-pin") == 20
+    assert page.browser.js("return [...document.querySelectorAll(\"[data-part='CPU1'] .computer-pin-name\")].map((n) => n.textContent).join(' ');") == (
+        "0 1 2 3 4 5 6 7 VID GND 8 9 10 11 12 13 14 15 RST VCC"
+    )
+
+    # A screen is three pins in a row, wherever it is dropped; its panel
+    # hangs off the nearer edge, and the drawing makes room for it.
+    assert browser.js("return document.querySelector('#board').getAttribute('viewBox');").startswith("0 0 ")
+    page.click(".palette-item[data-kind='screen']")
+    browser.move(*page.hole("B27"))
+    page.wait("document.querySelector('.ghost.valid .ghost-body')")
+    page.click_hole("B27")
+    screen = page.wait_part("SCR1")
+    assert [pin["hole"] for pin in screen["pins"]] == ["B26", "B27", "B28"]
+    page.wait("document.querySelector(\"[data-part='SCR1'] .screen-panel\")")
+    box = browser.js("return document.querySelector('#board').getAttribute('viewBox');")
+    assert box.startswith("0 -") and float(box.split()[1]) < -200
+    assert browser.js("return document.querySelector(\"[data-part='SCR1'] .screen-words\").textContent;") == "no power"
+    panel_y = page.centre("[data-part='SCR1'] .screen-frame")[1]
+    assert panel_y < page.hole("T+1")[1], "above the top rail"
+    # Too near the right edge, the pins are kept on the board.
+    page.session.remove("SCR1")
+    page.wait_gone("SCR1")
+    page.click(".palette-item[data-kind='screen']")
+    page.click_hole("J30")
+    assert [pin["hole"] for pin in page.wait_part("SCR1")["pins"]] == ["J28", "J29", "J30"]
+    page.wait("document.querySelector('#board').getAttribute('viewBox').startsWith('0 0 ')")
+    assert page.centre("[data-part='SCR1'] .screen-frame")[1] > page.hole("B-1")[1], "below the bottom rail"
+
+    # Dragging its pins moves it, to another row too.
+    browser.drag(page.hole("J29"), page.hole("B6"))
+    page.wait("highball.state.parts.find((part) => part.id === 'SCR1').at === 'B5'")
+    page.wait("document.querySelector('#board').getAttribute('viewBox').startsWith('0 -')")
+
+    # R turns the computer round; a screen has no way round to be turned.
+    page.click("[data-part='CPU1'] .computer-chip")
+    page.wait("highball.ui.selected === 'CPU1'")
+    browser.keys("r")
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').at === 'C19'")
+    browser.keys("r")
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').at === 'G10'")
+
+    # What it runs is typed into its panel and flashed.
+    assert page.count("#selection input.firmware") == 4
+    browser.js(
+        "const field = document.querySelector(\"#selection input[data-field='elf']\");"
+        "field.focus(); field.value = 'firmware/blink.elf';"
+    )
+    # The state is pushed while the field has the focus; the typing stays.
+    page.session.place("led", anode="A1", cathode="A2")
+    page.wait_part("LED1")
+    assert browser.js("return document.querySelector(\"#selection input[data-field='elf']\").value;") == "firmware/blink.elf"
+    page.click("#selection button.flash")
+    assert "Flashed CPU1" in page.toast()
+    assert page.part("CPU1")["firmware"] == {"elf": "firmware/blink.elf"}
+    page.wait("document.querySelector(\"#selection input[data-field='elf']\").value === 'firmware/blink.elf'")
+
+    # On the circuit board: a socket for the module, a header for the screen.
+    browser.keys("p")
+    page.wait("document.querySelector('#pcb .pcb-part.kind-computer') && document.querySelector('#pcb .pcb-part.kind-screen')")
+    assert {part["footprint"] for part in browser.js("return highball.pcb.parts;") if part["kind"] in ("computer", "screen")} == {
+        "DIP-20W",
+        "header-1x3",
+    }
+    browser.keys("b")
+
+
+def test_the_three_layouts(empty):
+    page, browser = empty, empty.browser
+    assert layout_of(page) == "board"
+    assert shown(page, "#stage") and shown(page, "#inspector") and not shown(page, "#console")
+
+    page.click(".layouts [data-layout='split']")
+    page.wait("document.body.dataset.layout === 'split'")
+    assert shown(page, "#stage") and shown(page, "#palette") and shown(page, "#console") and not shown(page, "#inspector")
+    assert browser.js("return document.querySelector('.layouts [aria-pressed=\"true\"]').dataset.layout;") == "split"
+    # The board is on the left, the console on the right, and the board is still the board.
+    assert page.centre("#stage")[0] < page.centre("#console")[0]
+    assert "no computer" in browser.js("return document.querySelector('#console-status').textContent;")
+    page.click("[data-kind='led']")
+    page.click_hole("A10")
+    page.click_hole("A12")
+    page.wait_part("LED1")
+
+    browser.keys("3")
+    page.wait("document.body.dataset.layout === 'console'")
+    assert shown(page, "#console") and not shown(page, "#stage") and not shown(page, "#palette")
+    assert "Put a computer and a screen on the board" in browser.js("return document.querySelector('#console-words').textContent;")
+    # The keys that edit the board are for when the board is there.
+    browser.keys("w")
+    assert browser.js("return highball.ui.mode;") == "component"
+    browser.keys(firefox.ESCAPE)
+    page.wait("document.body.dataset.layout === 'board'")
+    browser.keys("2")
+    page.wait("document.body.dataset.layout === 'split'")
+    browser.keys("1")
+    page.wait("document.body.dataset.layout === 'board'")
+
+
+@pytest.fixture
+def monitor(browser, serve, tmp_path) -> Page:
+    """The pin_monitor example: a computer that draws on a screen."""
+    shutil.copytree(ROOT / "examples" / "firmware", tmp_path / "firmware", ignore=shutil.ignore_patterns("linux"))
+    project = tmp_path / "monitor.json"
+    shutil.copy(ROOT / "examples" / "pin_monitor.json", project)
+    return Page(browser, serve(project), project, parts=7)
+
+
+def canvas_pixel(page: Page, x: int, y: int) -> list[int]:
+    return page.browser.js(
+        "const canvas = document.querySelector('#console-canvas');"
+        "return [...canvas.getContext('2d').getImageData(arguments[0], arguments[1], 1, 1).data];",
+        x,
+        y,
+    )
+
+
+@machines.needs_spike
+def test_a_double_click_on_the_screen_opens_the_console(monitor):
+    page, browser = monitor, monitor.browser
+    # The screen on the board shows what the program draws.
+    page.wait("document.querySelector(\"#board [data-part='SCR1'] .screen-picture\")?.getAttribute('href')?.startsWith('data:image/png')")
+    assert page.count("[data-part='CPU1'] .computer-lamp.running") == 1
+
+    browser.double_click(*page.centre("[data-part='SCR1'] .screen-glass"))
+    page.wait("document.body.dataset.layout === 'console'")
+    page.wait("!document.querySelector('#console-canvas').hidden")
+    assert canvas_pixel(page, 40, 100) == [255, 255, 255, 255]
+    assert canvas_pixel(page, 440, 100) == [255, 0, 0, 255]
+    assert browser.js("return document.querySelector('#console-status').textContent;") == "CPU1: running"
+    assert browser.js("return document.querySelector('#console-screen-name').textContent;") == "SCR1, showing CPU1"
+    page.wait("document.querySelector('#console-text').textContent.includes('paint: color bars')")
+    assert browser.js("return highball.console;") == {
+        "screen": "SCR1",
+        "computer": "CPU1",
+        "text": "paint: color bars, and a lamp for each pin\n",
+    }
+
+    # Side by side, the board is live and the console follows it: close the
+    # switch on GP2, and the lamp for pin 2 goes out on the big screen too.
+    lamp = (24 + 2 * 38 + 15, 315)
+    assert canvas_pixel(page, *lamp) == [60, 220, 90, 255]
+    browser.keys("2")
+    page.wait("document.body.dataset.layout === 'split'")
+    page.mode("interact")
+    page.click("[data-part='SW2'] .button-cap")
+    page.wait("highball.state.parts.find((part) => part.id === 'SW2').state.closed")
+    page.wait(
+        "(() => { const d = document.querySelector('#console-canvas').getContext('2d')"
+        f".getImageData({lamp[0]}, {lamp[1]}, 1, 1).data; return d[0] === 40 && d[1] === 44; }})()"
+    )
+    # In Interact mode too, the screen is there to be double-clicked.
+    browser.keys("1")
+    page.wait("document.body.dataset.layout === 'board'")
+    browser.double_click(*page.centre("[data-part='SCR1'] .screen-glass"))
+    page.wait("document.body.dataset.layout === 'console'")
+    assert page.session.state()["drivers"] == [], "and that is not a click on a hole"
+
+    # Without its video wire the screen says so, and the serial port stays.
+    wire = next(part["id"] for part in page.session.state()["parts"] if part.get("to") == "C24")
+    page.session.remove(wire)
+    page.wait("document.querySelector('#console-canvas').hidden")
+    assert browser.js("return document.querySelector('#console-words').textContent;") == "SCR1 has no signal."
+    assert "paint: color bars" in browser.js("return document.querySelector('#console-text').textContent;")
+    browser.keys(firefox.ESCAPE)
+    page.wait("document.body.dataset.layout === 'board'")
+    page.wait("document.querySelector(\"#board [data-part='SCR1'] .screen-words\")?.textContent === 'no signal'")
+
+    # The console of a computer opens from its panel as well.
+    page.session.undo()
+    page.mode("component")
+    page.click("[data-part='CPU1'] .computer-chip")
+    page.wait("highball.ui.selected === 'CPU1'")
+    assert "running" in browser.js("return document.querySelector('#selection .fields').textContent;")
+    page.click("#selection button.open-console")
+    page.wait("document.body.dataset.layout === 'console' && !document.querySelector('#console-canvas').hidden")
+
+
+@machines.needs_spike
+def test_an_exported_board_shows_what_is_on_its_screen(monitor):
+    page = monitor
+    page.wait("document.querySelector(\"#board [data-part='SCR1'] .screen-picture\")?.getAttribute('href')?.startsWith('data:image/png')")
+    # Named after the project file, monitor.json.
+    svg = export_as(page, "svg", "monitor").decode()
+    root = ET.fromstring(svg)
+    pictures = [node for node in root.iter("{http://www.w3.org/2000/svg}image")]
+    assert len(pictures) == 1 and pictures[0].get("href").startswith("data:image/png;base64,")
+    # The drawing reaches up to take the panel in.
+    assert float(root.get("viewBox").split()[1]) < -200
+    png = export_as(page, "png", "monitor")
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    width, height = struct.unpack(">II", png[16:24])
+    assert height > 1200, f"{width}x{height}: board and screen, at twice the size"

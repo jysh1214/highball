@@ -23,6 +23,15 @@ about modes is about that view. The PCB view shows the circuit as a
 [circuit board](pcb.md), laid out automatically: nothing can be moved
 there, but buttons and switches work and LEDs light.
 
+## Layouts
+
+**Board**, **Split** and **Console**, next to the views, say what the page
+shows: the board with its palette and panels, a
+[computer's console](computers.md#the-console) alone, or the two side by
+side with the board on the left. The console is a computer's screen at full
+size and what it prints on its serial port. Double-clicking a screen on the
+board opens it.
+
 ## Modes
 
 Three modes, so that a click never has two meanings:
@@ -35,7 +44,10 @@ Three modes, so that a click never has two meanings:
 
 **Component.** Pick a part in the palette, then click the board. A chip
 drops with its middle under the pointer and pin 1 in row F; a two-lead part
-takes one click per lead (for an LED the first click is the anode).
+takes one click per lead (for an LED the first click is the anode). A
+computer drops like a wide chip, and a screen's three pins go in any row:
+its panel hangs off the nearer edge of the board, and the drawing grows to
+take it in.
 Shift-click keeps the tool for another part of the same kind. Drag a part to
 move it; grab a two-lead part near one end to move just that lead. `R` turns
 the selected chip around, `Delete` removes the selected part. While you move
@@ -59,13 +71,14 @@ orange for unknown, paler when the level is only weakly held.
 | Key | Does |
 |---|---|
 | `B` `P` | Breadboard view, PCB view |
+| `1` `2` `3` | Board, Split, Console layout |
 | `C` `W` `I` | Component, Wire, Interact mode |
 | `Space` | Run or pause the clock |
 | `Ctrl+Z`, `Ctrl+Shift+Z` | Undo, redo |
 | `Ctrl+S` | Save |
 | `R` | Turn the selected chip around |
 | `Delete` | Remove the selected part or wire |
-| `Esc` | Cancel what you are doing and clear the selection |
+| `Esc` | Cancel what you are doing and clear the selection; in the Console layout, back to the board |
 
 ## Toolbar and panels
 
@@ -90,7 +103,10 @@ The right-hand panel shows:
 
 - **Selection**: the selected part and its parameters (a resistor's value,
   an LED's or wire's color). For a chip, every pin with its hole and live
-  level. In the PCB view its place is taken by **Circuit board**: the
+  level. For a computer, what it is doing, and its
+  [firmware](computers.md#firmware): the files it boots from, with a button
+  that flashes them and starts it afresh. In the PCB view its place is taken
+  by **Circuit board**: the
   board's size, how much track and how many vias it took, and whether
   everything could be routed.
 - **Diagnostics**: what is wrong with the circuit right now

@@ -199,6 +199,10 @@ class Firefox:
         }
         self.command("WebDriver:PerformActions", {"actions": [keyboard, pointer]})
 
+    def double_click(self, x: float, y: float) -> None:
+        down, up = {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}
+        self._pointer(self._to(x, y), down, up, down, up)
+
     def drag(self, start: tuple[float, float], end: tuple[float, float], steps: int = 6) -> None:
         (x0, y0), (x1, y1) = start, end
         path = [self._to(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps) for i in range(1, steps + 1)]

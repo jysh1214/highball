@@ -38,6 +38,11 @@ registers at a clock edge, from what its inputs were just before the edge.
 The registers are unknown at power-up and whenever the chip loses power; see
 [chip specs](chip-specs.md#registers).
 
+A [computer](computers.md) is the one part whose behaviour is not in the
+engine: its pins drive what its software says, strongly, or hold a weak 1
+where the software has switched a pull-up on. The engine decides whether it
+has power, and takes its pins away the moment it has not.
+
 ## Time
 
 Time is a count of picoseconds that moves only when a client asks:
@@ -59,6 +64,9 @@ from `settle`). Pass `max_events` to go further.
 A server adds a real-time clock on top: while it runs, simulated time
 follows the wall clock at a chosen speed. See [the protocol](protocol.md#server-only-commands).
 
+A computer keeps this time too, in slices of 5 µs: see
+[Computers](computers.md#time).
+
 ## Diagnostics
 
 `diagnostics` reports what is wrong with the circuit as it stands right now:
@@ -73,6 +81,8 @@ follows the wall clock at a chosen speed. See [the protocol](protocol.md#server-
 | `floating_input` | warning | an input that matters is not connected |
 | `led_overcurrent` | warning | an LED is lit with no resistor in its path |
 | `unused_input` | info | inputs of an unused gate are floating |
+
+Computers and screens have [a few of their own](computers.md#diagnostics).
 
 Each one also names the parts and nets involved.
 
