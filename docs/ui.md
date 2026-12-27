@@ -30,7 +30,8 @@ shows: the board with its palette and panels, a
 [computer's console](computers.md#the-console) alone, or the two side by
 side with the board on the left. The console is a computer's screen at full
 size and what it prints on its serial port. Double-clicking a screen on the
-board opens it.
+board opens it, and it can be typed at: while it has the keyboard, the keys
+below are the computer's, not the page's.
 
 ## Modes
 
@@ -79,6 +80,10 @@ orange for unknown, paler when the level is only weakly held.
 | `R` | Turn the selected chip around |
 | `Delete` | Remove the selected part or wire |
 | `Esc` | Cancel what you are doing and clear the selection; in the Console layout, back to the board |
+
+None of these apply while a [console is being typed at](computers.md#the-console):
+every key then goes to the computer. Click outside the console to have
+them back.
 
 ## Toolbar and panels
 

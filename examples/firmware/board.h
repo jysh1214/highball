@@ -4,7 +4,8 @@
  * instructions a second, with memory from 0x80000000 and four devices:
  *
  *   0x02000000  timer        counts tenths of a microsecond
- *   0x10000000  serial port  what is written here shows on the console
+ *   0x10000000  serial port  what is written here shows on the console,
+ *                            and what is typed there can be read here
  *   0x10012000  pins         GP0 to GP15, one bit each in every register
  *   0x50000000  screen       640 x 480 pixels of 32 bits, top row first
  *
@@ -33,8 +34,10 @@
 #define GPIO_FALL_IP REG32(0x10012024)
 #define GP(n) (1u << (n))
 
-/* The interrupt controller: a PLIC. Pin n is interrupt GPIO_IRQ(n). */
+/* The interrupt controller: a PLIC. Pin n is interrupt GPIO_IRQ(n), and the
+   serial port is interrupt UART_IRQ. */
 #define GPIO_IRQ(n) (8 + (n))
+#define UART_IRQ 1
 #define PLIC_PRIORITY(irq) REG32(0x0c000000 + 4 * (irq))
 #define PLIC_ENABLE REG32(0x0c002000)
 #define PLIC_THRESHOLD REG32(0x0c200000)
@@ -47,9 +50,12 @@
 #define TICKS_PER_MS 10000
 
 /* The serial port: a 16550. */
-#define UART_DATA (*(volatile uint8_t *)0x10000000)
+#define UART_DATA (*(volatile uint8_t *)0x10000000)       /* write to send, read what came */
+#define UART_INTERRUPTS (*(volatile uint8_t *)0x10000001) /* 1: interrupt when something came */
+#define UART_BUFFER (*(volatile uint8_t *)0x10000002)     /* 1: take in what is typed */
 #define UART_STATUS (*(volatile uint8_t *)0x10000005)
-#define UART_READY 0x20
+#define UART_READY 0x20    /* there is room to send */
+#define UART_RECEIVED 0x01 /* something came, and waits in UART_DATA */
 
 /* The screen: a pixel is 0x00BBGGRR. */
 #define SCREEN ((volatile uint32_t *)0x50000000)
@@ -57,12 +63,21 @@
 #define SCREEN_HEIGHT 480
 #define RGB(r, g, b) ((uint32_t)(r) | (uint32_t)(g) << 8 | (uint32_t)(b) << 16)
 
-static inline void print(const char *text) {
-    for (; *text; text++) {
-        while (!(UART_STATUS & UART_READY)) {}
-        UART_DATA = *text;
-    }
+static inline void put(char character) {
+    while (!(UART_STATUS & UART_READY)) {}
+    UART_DATA = character;
 }
+
+static inline void print(const char *text) {
+    for (; *text; text++) put(*text);
+}
+
+/* Start taking in what is typed at the console. Until this is called the
+   serial port only sends, and what is typed waits. */
+static inline void listen(void) { UART_BUFFER = 1; }
+
+/* The next character that was typed, or -1 if there is none. */
+static inline int typed(void) { return UART_STATUS & UART_RECEIVED ? UART_DATA : -1; }
 
 static inline void print_number(unsigned long number) {
     char digits[21];
@@ -74,9 +89,10 @@ static inline void print_number(unsigned long number) {
 
 static inline uint64_t now(void) { return MTIME; }
 
-/* Which interrupts may wake the processor: the timer's, a pin's. */
+/* Which interrupts may wake the processor: the timer's, or those of the
+   devices behind the interrupt controller (the pins, the serial port). */
 #define WAKE_ON_TIMER 0x80UL
-#define WAKE_ON_PINS 0x800UL
+#define WAKE_ON_DEVICES 0x800UL
 static inline void wake_on(unsigned long what) { __asm__ volatile("csrs mie, %0" : : "r"(what)); }
 static inline void no_wake_on(unsigned long what) { __asm__ volatile("csrc mie, %0" : : "r"(what)); }
 

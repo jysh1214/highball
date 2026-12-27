@@ -84,7 +84,11 @@
         <h2>Console</h2>
         <select id="console-computer" title="The computer whose console this is" hidden></select>
         <span id="console-status"></span>
+        <span id="console-hint"></span>
       </header>
+      <!-- Where the keys go while the console is typed at: out of sight, but
+           a real text field, so that pasting and every keyboard layout work. -->
+      <textarea id="console-keys" aria-label="Type at the computer" rows="1" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
       <figure id="console-screen">
         <canvas id="console-canvas" width="640" height="480" hidden></canvas>
         <p id="console-words"></p>

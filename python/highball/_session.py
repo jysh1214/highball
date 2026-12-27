@@ -365,6 +365,21 @@ class Session:
         text = self.command("console", id=id)["text"]
         return text if raw else _plain(text)
 
+    def type(self, id: str, text: str) -> None:
+        """Type at a running computer, as at its console: the text arrives on
+        its serial port.
+
+        End a line with ``"\\n"`` (or ``"\\r"``, which is what a terminal
+        sends for Enter). Nothing is typed in no time: the characters go in
+        one at a time as simulated time moves, so :meth:`step` or
+        :meth:`expect` afterwards. Raises ``HighballError("not_running")`` if
+        the computer is not running.
+
+            s.type("CPU1", "gp 8 1\\n")
+            s.expect("CPU1", "# ", within="1s")
+        """
+        self.command("type", id=id, text=text)
+
     def expect(self, id: str, text: str, within: str | float = "10s", *, every: str | float = "10ms") -> str:
         """Let time pass until ``text`` shows in the console of computer
         ``id``, and return the console so far.

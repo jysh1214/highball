@@ -75,7 +75,12 @@ def test_bcd_display_example_counts_from_0_to_9():
 
 
 # What an example with a computer on it needs before it can check itself.
-COMPUTERS = {"computer_blink": machines.missing, "pin_monitor": machines.missing, "linux_board": machines.linux_missing}
+COMPUTERS = {
+    "computer_blink": machines.missing,
+    "pin_monitor": machines.missing,
+    "computer_shell": machines.missing,
+    "linux_board": machines.linux_missing,
+}
 
 
 @pytest.mark.parametrize(
@@ -107,6 +112,7 @@ EXAMPLES = [
     "hex_display",
     "computer_blink",
     "pin_monitor",
+    "computer_shell",
     "linux_board",
 ]
 
@@ -603,6 +609,39 @@ def test_the_picture_on_a_screen_can_be_saved(tmp_path):
     rows = zlib.decompress(data[41 : 41 + length])
     assert len(rows) == 480 * (1 + 640 * 3)
     assert rows[1:4] == bytes([255, 255, 255]) and rows[1 + 120 * 3 : 4 + 120 * 3] == bytes([255, 255, 0])
+
+
+@machines.needs_spike
+def test_typing_at_a_computer():
+    s = computer("shell.elf")
+    # There has to be something running to type at.
+    with pytest.raises(hb.HighballError) as refused:
+        s.type("CPU1", "on 0\r")
+    assert refused.value.code == "not_running" and "CPU1 is not running (ready)" in refused.value.message
+    s.step("2ms")
+    assert s.console("CPU1").endswith("> ")
+
+    # What is typed goes in as time moves, and comes back as the program's echo.
+    s.type("CPU1", "on 0\r")
+    assert not s.lit("LED1") and s.console("CPU1").endswith("> ")
+    assert s.expect("CPU1", "GP0 drives 1", within="5ms", every="100us").endswith("> on 0\nGP0 drives 1\n> ")
+    assert s.lit("LED1")
+    # Enter is a carriage return or a line feed; the raw text shows which came back.
+    s.type("CPU1", "off 0\n")
+    s.step("1ms")
+    assert not s.lit("LED1")
+    assert s.console("CPU1", raw=True).endswith("> off 0\r\nGP0 drives 0\r\n> ")
+    assert s.command("type", id="cpu1", text="") == {"id": "CPU1", "bytes": 0}
+
+    # A computer that has stopped is not listening either.
+    s.flash("CPU1", machines.FIRMWARE / "hello.elf")
+    s.step("1ms")
+    with pytest.raises(hb.HighballError) as refused:
+        s.type("CPU1", "anyone?\r")
+    assert refused.value.code == "not_running" and "(halted)" in refused.value.message
+    with pytest.raises(hb.HighballError) as refused:
+        s.type("LED1", "on\r")
+    assert refused.value.code == "bad_target"
 
 
 @machines.needs_spike

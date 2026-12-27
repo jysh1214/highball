@@ -216,9 +216,34 @@ body[data-layout="split"] #console, body[data-layout="console"] #console { displ
 body[data-layout="split"] #console { border-left: 1px solid var(--line); }
 #console [hidden] { display: none; }
 #console h2 { margin: 0; color: #868e96; }
-#console header { display: flex; align-items: center; gap: 10px; }
+#console header { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
 #console-computer { background: #212529; border: 1px solid #495057; border-radius: 4px; color: inherit; }
 #console-status { color: #adb5bd; }
+/* On a line of its own under the title: who the keys are for. */
+#console-hint { flex-basis: 100%; min-height: 1.4em; font-size: 12px; color: #868e96; }
+#console-keys {
+  position: absolute;
+  left: -10000px;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+/* While it is typed at, the console says so: a frame, and a cursor at the
+   end of what the serial port has printed. */
+#console { outline: 2px solid transparent; outline-offset: -2px; cursor: text; }
+#console.typing { outline-color: var(--ok); }
+#console.typing #console-hint { color: #69db7c; }
+#console.typing #console-text:not(.empty)::after {
+  content: "";
+  display: inline-block;
+  width: 0.6em;
+  height: 1.05em;
+  margin-left: 1px;
+  vertical-align: text-bottom;
+  background: #c3fae8;
+  animation: console-cursor 1s steps(2, jump-none) infinite;
+}
+@keyframes console-cursor { from { opacity: 1; } to { opacity: 0.15; } }
 #console-status.status-running { color: #69db7c; }
 #console-status.status-failed, #console-status.status-halted { color: #ffa94d; }
 #console-screen {

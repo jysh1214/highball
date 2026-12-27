@@ -18,7 +18,7 @@ int main(void) {
     PLIC_PRIORITY(BUTTON_IRQ) = 1;
     PLIC_ENABLE = 1u << BUTTON_IRQ;
     PLIC_THRESHOLD = 0;
-    wake_on(WAKE_ON_PINS);
+    wake_on(WAKE_ON_DEVICES);
     print("button: press the button on GP1\n");
 
     unsigned long presses = 0;

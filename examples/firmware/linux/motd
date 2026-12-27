@@ -1,0 +1,6 @@
+
+  Linux on the breadboard
+  -----------------------
+  gp 3      read pin GP3
+  gp 3 1    drive it high   (gp 3 0: low,  gp 3 in: let it go)
+

@@ -131,6 +131,13 @@ struct ConsoleArgs {
     from: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TypeArgs {
+    id: String,
+    text: String,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -730,6 +737,25 @@ impl Host {
         }))
     }
 
+    /// Type at a computer: the text arrives on its serial port, a
+    /// character a time slice.
+    fn type_text(&mut self, id: &str, text: &str) -> Result<Json> {
+        let (id, firmware) = self.computer(id)?;
+        let (status, ..) = self.status(&id, &firmware);
+        let Some(Running::Up(emulator)) = self
+            .machines
+            .get_mut(&id)
+            .map(|machine| &mut machine.running)
+        else {
+            return Err(error(
+                "not_running",
+                format!("{id} is not running ({status}): there is nothing to type at"),
+            ));
+        };
+        emulator.type_bytes(text.as_bytes())?;
+        Ok(json!({ "id": id, "bytes": text.len() }))
+    }
+
     /// The picture on a screen, or straight out of a computer: `None` when
     /// there is none to be had (no power, no signal, nothing running).
     pub fn frame(&self, id: &str) -> Result<Option<Frame>> {
@@ -843,6 +869,10 @@ impl Host {
                 let ScreenArgs { id, data } = parse(cmd, request)?;
                 self.screen(&id, data)
             }
+            "type" => {
+                let TypeArgs { id, text } = parse(cmd, request)?;
+                self.type_text(&id, &text)
+            }
             _ => {
                 let mut result = self.session.execute(request)?;
                 match cmd {
@@ -868,6 +898,9 @@ impl Host {
                         );
                         commands["console"] = json!(
                             "What a computer has printed on its serial port. Args: id, from (a byte offset: the \"next\" of an earlier reply, to get only what is new)."
+                        );
+                        commands["type"] = json!(
+                            "Type at a running computer: the text arrives on its serial port. Args: id, text (\"\\r\" or \"\\n\" for Enter)."
                         );
                         commands["screen"] = json!(
                             "The picture on a screen (or straight out of a computer). Args: id, data (false for only the \"frame\" checksum, which changes when the picture does). The picture is \"data\": base64 of width x height pixels, four bytes each (red, green, blue, 255)."

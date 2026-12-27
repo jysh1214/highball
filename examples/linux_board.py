@@ -1,11 +1,15 @@
 """Linux on the breadboard.
 
 The same computer module, flashed with an operating system: OpenSBI starts a
-Linux kernel, which starts a small BusyBox system. The kernel works the pins
-with its ordinary GPIO driver, puts its console on the screen, and talks on
-the serial port. What runs on top is a shell script (firmware/linux/demo):
-the LED on GP0 beats once a second, the LED on GP8 follows the switch on
-GP1, and the screen says so.
+Linux kernel, which starts a small BusyBox system with a shell at the
+console. The kernel works the pins with its ordinary GPIO driver, and the
+screen shows the shell's session. A script runs in the background
+(firmware/linux/demo): the LED on GP0 beats once a second, and the LED on
+GP8 follows the switch on GP1.
+
+The console can be typed at: in the browser, double-click the screen and
+type; from a script, as below. `gp 8 1` drives pin GP8 high, `gp 1` reads
+GP1, and `killall demo` stops the script so that the pins are yours.
 
 The three files it boots from are not kept in the repository: build them
 once with examples/firmware/linux/build.sh (a few minutes, see
@@ -89,11 +93,39 @@ def check(s: hb.Session) -> None:
     s.step("1.5s")
     beats = [time for time, _ in s.trace()["beat"]]
     assert len(beats) >= 6, "the LED on GP0 keeps beating"
-    # The screen holds text: mostly black, with some of it lit.
+    s.set_switch("SW1", False)
+
+    # Now by hand, at the console: stop the script, and work a pin from the
+    # shell. (A sum that the shell works out marks where a command is done:
+    # "2" is not in what was typed.)
+    assert run(s, "killall demo; gp 8 0; echo $((1 + 1))") == "2"
+    assert not s.lit("LED_SW")
+    assert run(s, "gp 8 1; echo $((1 + 1))") == "2"
+    assert s.lit("LED_SW"), "typed at the console, done on the board"
+    assert run(s, "gp 1") == "0"
+    s.set_switch("SW1", True)
+    assert run(s, "gp 1") == "1", "and the board is read from the console"
+    s.set_switch("SW1", False)
+    assert run(s, "gp 8 0; uname -m") == "riscv64"
+
+    # The screen shows the session: mostly black, with text on it.
     picture = s.screen("SCR1")
     lit = sum(1 for at in range(0, len(picture.rgba), 4) if picture.rgba[at] > 96)
-    assert 500 < lit < 60_000, f"{lit} bright pixels"
-    s.set_switch("SW1", False)
+    assert 2_000 < lit < 60_000, f"{lit} bright pixels"
+
+
+def run(s: hb.Session, command: str) -> str:
+    """Type a command at the shell, wait for the next prompt, and return
+    what the command printed."""
+    before = len(s.console("CPU1"))
+    s.type("CPU1", command + "\n")
+    for _ in range(300):
+        s.step("10ms")
+        lines = s.console("CPU1")[before:].splitlines()
+        # What was typed comes back first, and the prompt last.
+        if len(lines) >= 2 and lines[-1].endswith("# "):
+            return "\n".join(lines[1:-1])
+    raise AssertionError(f"no prompt after {command!r}: {s.console('CPU1')[before:]!r}")
 
 
 def main() -> None:
@@ -120,9 +152,9 @@ def main() -> None:
         s.set_switch("SW1", True)
         s.expect("CPU1", "demo: the switch is closed", within="2s")
         print(f"switch closed: the LED on GP8 is {'on' if s.lit('LED_SW') else 'off'}")
-        print("the last lines on its serial port:")
-        for line in s.console("CPU1").splitlines()[-4:]:
-            print(f"    {line}")
+        for command in ("killall demo", "gp 8 0", "gp 1", "uname -sr"):
+            print(f"typed {command!r}: {run(s, command) or '(nothing printed)'}")
+        print(f"the LED on GP8 is now {'on' if s.lit('LED_SW') else 'off'}")
         if args.picture:
             s.screen("SCR1").save(args.picture)
             print(f"saved {args.picture}")

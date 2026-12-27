@@ -30,7 +30,7 @@ over HTTP, and what the browser sends over its WebSocket.
 | Stimulus | `drive` `clock` `press` `release` `set_switch` |
 | Time | `step` `settle` `reset` |
 | Waveforms | `watch` `unwatch` `trace` |
-| Computers | `flash` `console` `screen` `dir` |
+| Computers | `flash` `console` `type` `screen` `dir` |
 | Server only | `run` `pause` `save_file` |
 
 `help` describes each one with its arguments. An unknown argument is an
@@ -74,7 +74,9 @@ in two exact holes. Every edit is an undo step.
 ```
 
 `flash` names what a [computer](computers.md) runs; `console` returns what
-it has printed, and `screen` the picture on a screen. A computer's entry in
+it has printed, `type` types at it (`{"cmd": "type", "id": "CPU1", "text":
+"on 0\r"}`, for a computer that is running), and `screen` returns the
+picture on a screen. A computer's entry in
 `state` says what it is doing (`status`, and `message` when there is
 something to add), and a screen's which computer it shows (`source`). `dir`
 says where the project lives, which is where firmware named by a relative

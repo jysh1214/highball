@@ -73,8 +73,10 @@ touches a pin. Nothing in this depends on real time, so a board with a
 computer on it is as repeatable as one without.
 
 What the machine prints goes to a file that is read back at each stop, and
-the frame buffer is a file that Spike maps as the machine's memory: the
-picture costs nothing until someone asks for it.
+what is typed at it comes from one that Spike reads as its terminal: so
+both happen at a known point in the machine's time, not whenever a pipe
+delivers. The frame buffer is a file that Spike maps as the machine's
+memory: the picture costs nothing until someone asks for it.
 
 ## Time
 

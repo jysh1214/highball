@@ -20,6 +20,7 @@ from typing import Any
 
 # WebDriver key codes.
 SHIFT, CONTROL, ESCAPE, DELETE = "\ue008", "\ue009", "\ue00c", "\ue017"
+BACKSPACE, ENTER = "\ue003", "\ue007"
 
 PREFS = {
     "marionette.port": None,  # filled in per instance

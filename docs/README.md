@@ -32,13 +32,13 @@
   placed and routed automatically, and just as live.
 - **Computers that boot.** A RISC-V module runs what is flashed into it, a
   bare-metal program or Linux, in step with the board: its pins drive your
-  LEDs, its picture is on a screen, its console is a double click away.
+  LEDs, its picture is on a screen, and its console, a double click away,
+  can be typed at.
 
 ## Not there yet
 
 - Analog behaviour of any kind.
-- Typing into a computer's console, and buses (a serial port, SPI, I2C)
-  between a computer and other parts.
+- Buses (a serial port, SPI, I2C) between a computer and other parts.
 - Memories (RAM, ROM): a chip spec can hold a few dozen bits, not an array.
 - LEDs and diodes that conduct: two LEDs in series, or diode logic.
 - More than one board; a schematic view.

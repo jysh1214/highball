@@ -11,7 +11,7 @@ CFLAGS = -march=rv64imac_zicsr -mabi=lp64 -mcmodel=medany -O2 -ffreestanding \
 	-fno-builtin -fno-tree-loop-distribute-patterns -nostdlib -static -Wall -Wextra
 LDFLAGS = -T link.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments
 
-PROGRAMS = hello blink paint button
+PROGRAMS = hello blink paint button shell
 
 all: $(PROGRAMS:=.elf)
 

@@ -17,7 +17,8 @@
 //
 // And there are three layouts of the page: the board alone, the console of
 // a computer on the board alone (its screen, and what it prints on its
-// serial port), or the two side by side.
+// serial port), or the two side by side. The console can be typed at: while
+// it has the keyboard, keys are for the computer and not for the page.
 
 import { connect } from "./api.js";
 import { exportBoard } from "./export.js";
@@ -51,7 +52,7 @@ const HINTS = {
   wire: "Click a hole, then another, to run a wire between them. Click a wire to select it; Delete removes it.",
   interact: "Press buttons and flip switches. Click a hole to drive it to 1, again for 0, again to let go. Shift-click for a 1 Hz clock.",
   pcb: "A circuit board laid out from the circuit: press buttons, flip switches, point at copper to see its net. Edit on the Breadboard.",
-  console: "The console of a computer on the board: its screen, and what it prints on its serial port. 1 shows the board again, 2 both side by side.",
+  console: "The console of a computer on the board: its screen, and what it prints on its serial port. Click it to type. Board and Split, in the toolbar, bring the board back.",
 };
 
 /** What a computer is doing, in words. */
@@ -586,10 +587,14 @@ function setLayout(next) {
   // The text has been laid out afresh: go back to its end.
   const text = $("#console-text");
   text.scrollTop = text.scrollHeight;
+  // The console alone is there to be typed at; beside the board it waits
+  // to be clicked, and without it there is nothing to type at.
+  if (next === "console") takeKeys();
+  else giveKeysBack();
   pollMachines();
 }
 
-/** Open the console on a screen, or on a computer. */
+/** Open the console on a screen, or on a computer, ready to be typed at. */
 function openConsole(part) {
   ui.consoleScreen = part.kind === "screen" ? part.id : null;
   ui.consoleComputer = part.kind === "computer" ? part.id : null;
@@ -597,8 +602,97 @@ function openConsole(part) {
     setLayout("console");
   } else {
     render();
+    takeKeys();
     pollMachines();
   }
+}
+
+// ------------------------------------------------------------- typing
+
+/** The computer that would be typed at, if it is running. */
+function listener() {
+  const computer = partById(consoleTarget().computer);
+  return computer?.state.status === "running" ? computer : null;
+}
+
+const isTyping = () => document.activeElement === $("#console-keys");
+
+/** Give the keyboard to the console, if there is a computer to type at. */
+function takeKeys() {
+  if (ui.layout !== "board" && listener()) $("#console-keys").focus({ preventScroll: true });
+}
+
+/** Give the keyboard back to the page. */
+function giveKeysBack() {
+  $("#console-keys").blur();
+}
+
+/**
+ * What a key sends, as a terminal would send it. Null for the keys that
+ * write a character (those arrive as text, whatever the keyboard layout)
+ * and for those that are the browser's own.
+ */
+function keyBytes(event) {
+  if (event.metaKey || event.altKey) return null;
+  if (event.ctrlKey) {
+    // Ctrl+Shift+C and Ctrl+V copy and paste, as they do everywhere on a
+    // page; the other control keys are the terminal's: Ctrl+C interrupts.
+    const key = event.key.toLowerCase();
+    if (event.shiftKey || key === "v" || event.key.length !== 1) return null;
+    const code = event.key.toUpperCase().charCodeAt(0);
+    return code >= 64 && code <= 95 ? String.fromCharCode(code - 64) : null;
+  }
+  const named = {
+    Enter: "\r", Backspace: "\x7f", Tab: "\t", Escape: "\x1b",
+    ArrowUp: "\x1b[A", ArrowDown: "\x1b[B", ArrowRight: "\x1b[C", ArrowLeft: "\x1b[D",
+    Home: "\x1b[H", End: "\x1b[F", Insert: "\x1b[2~", Delete: "\x1b[3~", PageUp: "\x1b[5~", PageDown: "\x1b[6~",
+  };
+  return named[event.key] ?? null;
+}
+
+/** Type at the console's computer: the text goes to its serial port. */
+async function typeAt(text) {
+  const computer = listener();
+  if (!computer || !text) return;
+  try {
+    await api.send("type", { id: computer.id, text });
+  } catch (error) {
+    // It stopped between the key and its arrival: nothing to say.
+    if (error.code !== "not_running") toast(error.message, "error");
+    return;
+  }
+  // What comes back is the computer's own echo: look for it soon, not
+  // only when the timer next comes round.
+  for (const wait of [40, 110]) setTimeout(pollMachines, wait);
+}
+
+function onConsoleKeyDown(event) {
+  const bytes = keyBytes(event);
+  if (bytes === null) return; // a character: it arrives as text
+  event.preventDefault();
+  typeAt(bytes);
+}
+
+function onConsoleInput(event) {
+  if (event.isComposing) return; // a character still being put together
+  const field = $("#console-keys");
+  // A terminal's Enter is a carriage return, in pasted text as well.
+  const text = field.value.replace(/\r?\n/g, "\r");
+  field.value = "";
+  typeAt(text);
+}
+
+/** Say whether the console has the keyboard, and what would make it so. */
+function renderTyping() {
+  const typing = isTyping();
+  $("#console").classList.toggle("typing", typing);
+  const computer = partById(consoleTarget().computer);
+  const hint = $("#console-hint");
+  if (!computer) hint.textContent = "";
+  else if (computer.state.status !== "running") hint.textContent = `${computer.id} is not running: there is nothing to type at.`;
+  else if (!typing) hint.textContent = `Click the console to type at ${computer.id}.`;
+  else if (!state.running) hint.textContent = `The clock is paused: what you type at ${computer.id} waits.`;
+  else hint.textContent = `Keys go to ${computer.id}. Click outside the console to have them back.`;
 }
 
 /**
@@ -671,6 +765,9 @@ function renderConsole() {
         : !screen.state.source ? `${screen.id} has no signal.`
           : "Waiting for the picture…";
   $("#console-screen-name").textContent = screen ? `${screen.id}${screen.state.source ? `, showing ${screen.state.source}` : ""}` : "";
+  // A computer that has stopped is not listening any more.
+  if (isTyping() && !listener()) giveKeysBack();
+  renderTyping();
   renderSerial();
 }
 
@@ -999,6 +1096,9 @@ function opensConsole(part, event) {
 function onPointerDown(event) {
   if (!view || !state || event.button !== 0) return;
   event.preventDefault();
+  // A press on the board is for the board: the console lets go of the keys.
+  // (Said here, because preventDefault above keeps the browser from saying it.)
+  giveKeysBack();
   const node = event.target.closest?.("[data-part]");
   const part = node ? partById(node.dataset.part) : null;
   if (opensConsole(part, event)) return;
@@ -1082,6 +1182,7 @@ function onPointerMove(event) {
 function onPcbPointerDown(event) {
   if (!state || event.button !== 0) return;
   event.preventDefault();
+  giveKeysBack();
   const node = event.target.closest?.("[data-part]");
   const part = node ? partById(node.dataset.part) : null;
   if (opensConsole(part, event)) return;
@@ -1126,6 +1227,8 @@ function onKeyDown(event) {
   }
   if (event.altKey) return;
   if (key === "1" || key === "2" || key === "3") {
+    // The console may take the keyboard as it opens: this key is not for it.
+    event.preventDefault();
     setLayout(["board", "split", "console"][Number(key) - 1]);
     return;
   }
@@ -1333,6 +1436,18 @@ for (const button of document.querySelectorAll(".modes button")) {
 for (const button of document.querySelectorAll(".layouts button")) {
   button.addEventListener("click", () => setLayout(button.dataset.layout));
 }
+const consoleKeys = $("#console-keys");
+consoleKeys.addEventListener("keydown", onConsoleKeyDown);
+consoleKeys.addEventListener("input", onConsoleInput);
+consoleKeys.addEventListener("compositionend", onConsoleInput);
+consoleKeys.addEventListener("focus", renderTyping);
+consoleKeys.addEventListener("blur", renderTyping);
+// A click anywhere in the console gives it the keyboard, unless the click
+// was the end of selecting some of its text, or was on the computer picker.
+$("#console").addEventListener("click", (event) => {
+  if (event.target instanceof HTMLSelectElement || !getSelection()?.isCollapsed) return;
+  takeKeys();
+});
 $("#console-computer").addEventListener("change", (event) => {
   ui.consoleComputer = event.target.value;
   ui.consoleScreen = null;
@@ -1381,6 +1496,6 @@ Object.assign(window, {
     get state() { return state; },
     get view() { return view; },
     get pcb() { return pcb; },
-    get console() { return { ...consoleTarget(), text: plainText(serial.raw) }; },
+    get console() { return { ...consoleTarget(), text: plainText(serial.raw), typing: isTyping() }; },
   },
 });

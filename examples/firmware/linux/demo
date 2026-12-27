@@ -1,16 +1,11 @@
 #!/bin/sh
-# What the linux_board example runs (hb.run=/bin/demo): the LED on GP0
-# beats once a second, the LED on GP8 follows the switch on GP1, and the
-# screen says what is going on.
-show() { printf '%b' "$*" > /dev/tty0; }
+# What the linux_board example starts (hb.run=/bin/demo): the LED on GP0
+# beats once a second, and the LED on GP8 follows the switch on GP1.
+echo "demo: the LED on GP0 beats, the LED on GP8 follows the switch on GP1"
+echo "demo: (killall demo stops it, and leaves the pins to you)"
 gp 0 0
 gp 8 0
 gp 1 in
-show '\033[2J\033[H\n  Linux on the breadboard\n  -----------------------\n'
-show "  $(uname -sr) on $(uname -m)\n\n"
-show '  GP0  LED     beats once a second\n'
-show '  GP1  switch  \n'
-show '  GP8  LED     follows the switch\n'
 beat=0
 shown=
 while true; do
@@ -20,10 +15,8 @@ while true; do
     gp 8 $switch
     if [ "$switch" != "$shown" ]; then
         shown=$switch
-        [ $switch = 1 ] && word='closed' || word='open  '
-        show "\033[7;16H$word"
+        [ $switch = 1 ] && word=closed || word=open
         echo "demo: the switch is $word"
     fi
-    show "\033[10;3Hup $(cut -d. -f1 /proc/uptime) s  "
     sleep 0.5
 done

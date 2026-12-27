@@ -4,6 +4,7 @@
 #   fw_jump.elf   OpenSBI, the firmware the processor starts in
 #   Image         the Linux kernel, with only what the module has (kernel.config)
 #   rootfs.cpio   a root file system: BusyBox, and the scripts beside this one
+#                 (init, session, motd, gp, demo)
 #
 #   ./build.sh [WORK]
 #
@@ -127,6 +128,8 @@ echo "== root file system"
         fi
     done
     for script in gp demo; do echo "file /bin/$script $here/$script 755 0 0"; done
+    echo "file /etc/session $here/session 755 0 0"
+    echo "file /etc/motd $here/motd 644 0 0"
 } >rootfs.list
 kernel/usr/gen_init_cpio rootfs.list >"$here/rootfs.cpio"
 

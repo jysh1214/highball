@@ -763,18 +763,22 @@ def test_a_double_click_on_the_screen_opens_the_console(monitor):
     assert browser.js("return document.querySelector('#console-status').textContent;") == "CPU1: running"
     assert browser.js("return document.querySelector('#console-screen-name').textContent;") == "SCR1, showing CPU1"
     page.wait("document.querySelector('#console-text').textContent.includes('paint: color bars')")
+    # Opened like this, the console has the keyboard.
     assert browser.js("return highball.console;") == {
         "screen": "SCR1",
         "computer": "CPU1",
         "text": "paint: color bars, and a lamp for each pin\n",
+        "typing": True,
     }
 
     # Side by side, the board is live and the console follows it: close the
     # switch on GP2, and the lamp for pin 2 goes out on the big screen too.
     lamp = (24 + 2 * 38 + 15, 315)
     assert canvas_pixel(page, *lamp) == [60, 220, 90, 255]
-    browser.keys("2")
-    page.wait("document.body.dataset.layout === 'split'")
+    browser.keys("2")  # a key for the computer now, not for the page
+    assert layout_of(page) == "console"
+    page.click(".layouts [data-layout='split']")
+    page.wait("document.body.dataset.layout === 'split' && !highball.console.typing")
     page.mode("interact")
     page.click("[data-part='SW2'] .button-cap")
     page.wait("highball.state.parts.find((part) => part.id === 'SW2').state.closed")
@@ -795,7 +799,7 @@ def test_a_double_click_on_the_screen_opens_the_console(monitor):
     page.wait("document.querySelector('#console-canvas').hidden")
     assert browser.js("return document.querySelector('#console-words').textContent;") == "SCR1 has no signal."
     assert "paint: color bars" in browser.js("return document.querySelector('#console-text').textContent;")
-    browser.keys(firefox.ESCAPE)
+    page.click(".layouts [data-layout='board']")
     page.wait("document.body.dataset.layout === 'board'")
     page.wait("document.querySelector(\"#board [data-part='SCR1'] .screen-words\")?.textContent === 'no signal'")
 
@@ -824,3 +828,100 @@ def test_an_exported_board_shows_what_is_on_its_screen(monitor):
     assert png[:8] == b"\x89PNG\r\n\x1a\n"
     width, height = struct.unpack(">II", png[16:24])
     assert height > 1200, f"{width}x{height}: board and screen, at twice the size"
+
+
+@pytest.fixture
+def shell(browser, serve, tmp_path) -> Page:
+    """The computer_shell example: a computer that takes typed commands."""
+    shutil.copytree(ROOT / "examples" / "firmware", tmp_path / "firmware", ignore=shutil.ignore_patterns("linux"))
+    project = tmp_path / "shell.json"
+    shutil.copy(ROOT / "examples" / "computer_shell.json", project)
+    return Page(browser, serve(project), project, parts=7)
+
+
+def serial(page: Page) -> str:
+    return page.browser.js("return document.querySelector('#console-text').textContent;")
+
+
+def hint(page: Page) -> str:
+    return page.browser.js("return document.querySelector('#console-hint').textContent;")
+
+
+@machines.needs_spike
+def test_typing_at_the_console(shell):
+    page, browser = shell, shell.browser
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').state.status === 'running'")
+    page.click(".layouts [data-layout='split']")
+    page.wait("document.querySelector('#console-text').textContent.endsWith('> ')")
+    # Beside the board, the console waits to be clicked.
+    assert browser.js("return highball.console.typing;") is False
+    assert hint(page) == "Click the console to type at CPU1."
+    assert page.count("#console.typing") == 0
+
+    page.click("#console-text")
+    page.wait("highball.console.typing")
+    assert page.count("#console.typing") == 1
+    assert hint(page) == "Keys go to CPU1. Click outside the console to have them back."
+
+    # What is typed goes to the computer, which echoes it and does it.
+    browser.keys(*"on 0", firefox.ENTER)
+    page.wait("document.querySelector('#console-text').textContent.endsWith('> on 0\\nGP0 drives 1\\n> ')")
+    page.wait("highball.state.parts.find((part) => part.id === 'LED_0').state.lit")
+    # Letters and digits that are shortcuts of the page are not, meanwhile:
+    # no PCB view for the p, no Interact mode for the i, no layout for the 1.
+    browser.keys(*"in 1", firefox.ENTER, *"pins", firefox.ENTER)
+    page.wait("document.querySelector('#console-text').textContent.endsWith('GP0 to GP15: 1100000000000000\\n> ')")
+    assert browser.js("return [highball.ui.view, highball.ui.mode, highball.ui.layout];") == ["breadboard", "component", "split"]
+    assert page.session.state()["running"] is True, "and the space did not stop the clock"
+
+    # Backspace rubs out, on the computer's side and on the page.
+    browser.keys(*"ofx", firefox.BACKSPACE, *"f 0", firefox.ENTER)
+    page.wait("document.querySelector('#console-text').textContent.endsWith('> off 0\\nGP0 drives 0\\n> ')")
+    page.wait("!highball.state.parts.find((part) => part.id === 'LED_0').state.lit")
+    # Escape is the computer's too (it has no use for it), not a way out.
+    browser.keys(firefox.ESCAPE)
+    assert layout_of(page) == "split" and browser.js("return highball.console.typing;") is True
+
+    # Pasted text is typed, a line at a time.
+    browser.js(
+        "const field = document.querySelector('#console-keys');"
+        "field.value = 'on 8\\nread 1\\n'; field.dispatchEvent(new InputEvent('input'));"
+    )
+    page.wait("document.querySelector('#console-text').textContent.endsWith('> on 8\\nGP8 drives 1\\n> read 1\\nGP1 reads 1\\n> ')")
+    page.wait("highball.state.parts.find((part) => part.id === 'LED_8').state.lit")
+
+    # A click on the board gives the keys back to the page.
+    page.click_hole("A28")
+    page.wait("!highball.console.typing")
+    assert hint(page) == "Click the console to type at CPU1."
+    before = serial(page)
+    browser.keys("w")
+    page.wait("document.querySelector('#board').dataset.mode === 'wire'")
+    browser.keys("c")
+    assert serial(page) == before
+
+    # The console alone takes the keyboard at once, however it was reached.
+    browser.keys("3")
+    page.wait("document.body.dataset.layout === 'console' && highball.console.typing")
+    browser.keys(*"off 8", firefox.ENTER)
+    page.wait("!highball.state.parts.find((part) => part.id === 'LED_8').state.lit")
+    assert "No screen is wired to the VIDEO pin of CPU1." in browser.js("return document.querySelector('#console-words').textContent;")
+
+    # With the clock stopped, what is typed waits, and the hint says so.
+    page.session.pause()
+    page.wait("document.querySelector('#console-hint').textContent.startsWith('The clock is paused')")
+    browser.keys(*"on 0", firefox.ENTER)
+    assert not page.part("LED_0")["state"]["lit"]
+    page.session.run()
+    page.wait("highball.state.parts.find((part) => part.id === 'LED_0').state.lit")
+
+    # A computer that stops is no longer listening.
+    page.session.flash("CPU1", "firmware/hello.elf")
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').state.status === 'halted'")
+    page.wait("!highball.console.typing")
+    assert hint(page) == "CPU1 is not running: there is nothing to type at."
+    page.click("#console-text")
+    assert browser.js("return highball.console.typing;") is False
+    # Without a listener the keys are the page's, and Escape leads back.
+    browser.keys(firefox.ESCAPE)
+    page.wait("document.body.dataset.layout === 'board'")

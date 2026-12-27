@@ -327,6 +327,9 @@ pub struct Emulator {
     writer: UnixStream,
     dir: PathBuf,
     console: Tail,
+    /// What is typed at the machine: a file that Spike reads as its
+    /// terminal, and that is added to here.
+    keys: File,
     /// Timer ticks in one time slice.
     slice: u64,
     exited: Option<Option<i32>>,
@@ -347,7 +350,7 @@ impl Emulator {
     fn start_in(spike: &Spike, boot: &Boot, dir: &Path) -> Result<Emulator> {
         let io = |what: &Path, e: std::io::Error| failed(format!("{}: {e}", what.display()));
         let (socket, dtb) = (dir.join("pins"), dir.join("board.dtb"));
-        let (console, log) = (dir.join("console"), dir.join("log"));
+        let (console, log, keys) = (dir.join("console"), dir.join("log"), dir.join("keys"));
         fs::write(&dtb, &boot.dtb).map_err(|e| io(&dtb, e))?;
         let listener = UnixListener::bind(&socket).map_err(|e| io(&socket, e))?;
         listener.set_nonblocking(true).map_err(|e| io(&socket, e))?;
@@ -387,8 +390,19 @@ impl Emulator {
         // has got that far, not whenever a pipe happens to deliver it.
         let output = File::create(&console).map_err(|e| io(&console, e))?;
         let errors = File::create(&log).map_err(|e| io(&log, e))?;
+        // And what is typed at it comes from a file, for the same reason:
+        // Spike's serial port takes a character from its terminal at the
+        // end of a time slice, if there is one. A file never makes the
+        // writer wait, and what was typed while the machine stood still is
+        // there, in order, when it next looks.
+        let typed = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&keys)
+            .map_err(|e| io(&keys, e))?;
+        let terminal = File::open(&keys).map_err(|e| io(&keys, e))?;
         command
-            .stdin(Stdio::null())
+            .stdin(terminal)
             .stdout(output)
             .stderr(errors)
             // Out of the way of a Ctrl+C meant for us: Spike would take it
@@ -442,6 +456,7 @@ impl Emulator {
             writer,
             dir: dir.to_path_buf(),
             console: Tail::open(&console).map_err(|e| io(&console, e))?,
+            keys: typed,
             slice: 0,
             exited: None,
         };
@@ -530,6 +545,15 @@ impl Emulator {
         // The machine is stopped whenever this is asked, so nothing is
         // being written.
         self.console.read(text);
+    }
+
+    /// Type at the machine: these bytes arrive on its serial port, one at
+    /// the end of each time slice from the next one on, for as long as the
+    /// machine has room for them.
+    pub fn type_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.keys
+            .write_all(bytes)
+            .map_err(|e| failed(format!("could not type at the machine: {e}")))
     }
 
     /// The frame buffer as it is now: four bytes a pixel, red first.

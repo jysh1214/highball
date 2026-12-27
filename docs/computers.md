@@ -6,13 +6,15 @@ chips. What is different is inside it. A 64-bit RISC-V processor runs whatever h
 flashed into it, a program of your own or Linux, and what that software does
 to the pins is what the board sees. A **screen** wired to its `VIDEO` pin
 shows its picture, and the console shows the screen at full size next to
-what the computer prints on its serial port.
+what the computer prints on its serial port. What you type at the console
+goes to the computer.
 
 ![Linux on the breadboard, with its console](../assets/console.png)
 
 ```sh
 highball serve examples/computer_blink.json   # a program that blinks an LED
 highball serve examples/pin_monitor.json      # a program that draws on a screen
+highball serve examples/computer_shell.json   # a program that takes typed commands
 highball serve examples/linux_board.json      # Linux (build its files first, see below)
 ```
 
@@ -125,7 +127,7 @@ The machine a program finds:
 |---|---|---|
 | `0x0200_0000` | Timer (CLINT) | `mtime` at `+0xbff8` counts tenths of a microsecond |
 | `0x0c00_0000` | Interrupt controller (PLIC) | Pin *n* is interrupt 8 + *n* |
-| `0x1000_0000` | Serial port (16550) | What is written to it is the console |
+| `0x1000_0000` | Serial port (16550) | What is written to it shows on the console; what is typed there is read from it (interrupt 1) |
 | `0x1001_2000` | Pins | The register map of SiFive's GPIO block |
 | `0x5000_0000` | Screen | 640 × 480 pixels of 32 bits, `0x00BBGGRR`, top row first |
 | `0x8000_0000` | 256 MiB of memory | An ELF file is loaded where it says |
@@ -133,8 +135,8 @@ The machine a program finds:
 The processor is RV64GC and runs one instruction a nanosecond.
 
 [`examples/firmware`](../examples/firmware) has what a program needs:
-`board.h` (the registers, and `print`, `sleep_ms`, `fill`), `start.S`,
-`link.ld` and a `Makefile`, with four programs to start from:
+`board.h` (the registers, and `print`, `typed`, `sleep_ms`, `fill`),
+`start.S`, `link.ld` and a `Makefile`, with five programs to start from:
 
 | Program | Does |
 |---|---|
@@ -142,6 +144,7 @@ The processor is RV64GC and runs one instruction a nanosecond.
 | [`blink.c`](../examples/firmware/blink.c) | Blinks an LED, faster while a switch is closed |
 | [`paint.c`](../examples/firmware/paint.c) | Draws color bars and a lamp for each pin |
 | [`button.c`](../examples/firmware/button.c) | Sleeps until a pin's interrupt wakes it, and counts the presses |
+| [`shell.c`](../examples/firmware/shell.c) | Takes commands typed at the console: `on 3`, `off 3`, `in 3`, `read 3`, `pins` |
 
 ```sh
 cd examples/firmware && make     # needs riscv64-unknown-elf-gcc; CROSS=... for another
@@ -149,6 +152,11 @@ cd examples/firmware && make     # needs riscv64-unknown-elf-gcc; CROSS=... for 
 
 A program that returns from `main` ends, and the computer is `halted` with
 what it returned as its exit code.
+
+What is typed at the console waits until the program asks for it: the serial
+port takes characters in only once its receive buffer has been switched on
+(`listen()` in `board.h`), and then `typed()` returns them one by one.
+Nothing echoes them but the program itself.
 
 To look at what a program prints without a board or a browser:
 
@@ -177,13 +185,17 @@ screen as a `simple-framebuffer`, the serial port as `ns16550a`.
 
 On the running system:
 
-- The console on the screen is `tty0`; the shell is on the serial port.
+- There is a shell at the console: on the serial port, which is where
+  typing arrives. Everything its session prints is copied to the screen
+  (`tty0`, 80 columns by 30 rows) as well, so the screen is its terminal
+  too, and the one on which `vi` or `top` look right.
 - `gp 3` reads pin `GP3`, `gp 3 1` and `gp 3 0` drive it, `gp 3 in` lets it
   go. (A script over `/sys/class/gpio`, in
   [`examples/firmware/linux`](../examples/firmware/linux) like the rest.)
-- `hb.run=PROGRAM` on the kernel command line starts a program at boot. The
-  example runs `/bin/demo`, a shell script that beats an LED, follows a
-  switch and writes on the screen.
+- `hb.run=PROGRAM` on the kernel command line starts a program at boot, in
+  the background of the session. The example runs `/bin/demo`, a shell
+  script that beats an LED and follows a switch; `killall demo` stops it
+  and leaves the pins to you.
 - Linux's driver for these pins has no pull-ups to offer: an input needs a
   resistor on the board, as in the example.
 
@@ -201,10 +213,20 @@ keys `1`, `2` and `3`:
 The console is a computer's screen at full size and, under it, everything
 the computer has printed on its serial port. **Double-click a screen** to
 open the console on it; double-clicking a computer, or **Open the console**
-in its panel, does the same. `Esc` goes back to the board.
+in its panel, does the same.
 
-Nothing can be typed into the console yet: what runs has to be started by
-the firmware, as `hb.run=` does for Linux.
+**The console can be typed at.** Click it (opened by a double click, or
+alone on the page, it is ready at once) and the keys go to the computer's
+serial port, as from a terminal: letters, Enter, Backspace, the arrow keys,
+`Ctrl+C` and the other control keys; pasted text is typed too. A green
+frame and a line at the top say that the console has the keyboard. While it
+does, keys are not the page's shortcuts. A click on the board, or on
+anything outside the console, gives them back; so do **Board** and
+**Split** in the toolbar.
+
+What is typed shows only when the computer sends it back, as a shell does
+and as `shell.c` does. A computer that is not running takes nothing, and
+with the clock paused what is typed waits until it runs again.
 
 ## From a script
 
@@ -238,18 +260,41 @@ picture.save("screen.png")
 |---|---|
 | `flash(id, elf, kernel=, initrd=, bootargs=)` | Name the firmware. With no file at all, wipe the computer |
 | `console(id)` | What it has printed since it started, as plain text (`raw=True` keeps color codes) |
+| `type(id, text)` | Type at its console: the text arrives on its serial port as time moves. `"\n"` or `"\r"` is Enter |
 | `expect(id, text, within="10s")` | Let time pass until `text` is in the console; `HighballError("timeout")` if it never is |
 | `screen(id)` | The picture on a screen, or straight out of a computer: a `Picture` with `width`, `height`, `rgba`, `pixel(x, y)`, `png()` and `save(path)` |
 | `set_dir(path)` | Where relative firmware names are looked for first. `load` and `save` set it to where the file is |
 
-`expect` is the way to wait for a boot:
+`type` and `expect` together are a conversation:
+
+```python
+import highball as hb
+
+s = hb.Session()
+s.place("power", vcc="T+1", gnd="T-1")
+s.place("computer", at="G3")
+s.connect("CPU1.VCC", "T+")
+s.connect("CPU1.GND", "T-")
+s.place("resistor", a="J3", b="J16", ohms=330)
+s.place("led", anode="I16", cathode="T-16")
+
+s.flash("CPU1", "examples/firmware/shell.elf")
+s.expect("CPU1", "> ", within="10ms", every="1ms")    # its prompt
+s.type("CPU1", "on 0\r")                              # nothing yet: typing takes time
+s.expect("CPU1", "GP0 drives 1", within="10ms", every="1ms")
+assert s.lit("LED1")
+```
+
+`expect` is also the way to wait for a boot, as
+[`linux_board.py`](../examples/linux_board.py) does before it types at the
+shell:
 
 ```sh
 uv run python examples/linux_board.py --picture linux.png
 ```
 
 The [protocol](protocol.md) commands behind these are `flash`, `console`,
-`screen` and `dir`:
+`type`, `screen` and `dir`:
 
 ```json
 {"cmd": "place", "kind": "computer", "at": "G3", "firmware": {"elf": "firmware/blink.elf"}}
@@ -257,6 +302,9 @@ The [protocol](protocol.md) commands behind these are `flash`, `console`,
 {"cmd": "console", "id": "CPU1", "from": 0}
 {"cmd": "screen", "id": "CPU1", "data": false}
 ```
+
+`type` takes an `id` and the `text`, and is refused (`not_running`) unless
+the computer is running.
 
 `console` returns `text` and `next`; pass `next` back as `from` to get only
 what is new. `screen` returns the picture as base64 in `data` (640 × 480
@@ -277,6 +325,8 @@ Board and processor meet every 5000 instructions, a **time slice** of 5 µs:
 - The pins are read when a slice begins, and read the same for all of it.
 - What the software does to its pins during a slice appears on the board
   within that slice: in the order it was done, spread evenly over the 5 µs.
+- What is typed arrives a character a slice, from the slice after the one
+  in which it was typed.
 
 So software that changes a pin and then reads what the board made of it has
 to let 5 µs pass in between (as `blink.c` does after switching on a
@@ -309,7 +359,12 @@ Besides [the usual ones](simulation.md#diagnostics):
 
 ## What is not there
 
-- Typing into the console.
+- A keyboard of the computer's own: what is typed arrives on the serial
+  port. Under Linux the screen shows it all the same, because the session
+  is copied there; a program without an operating system has to do its own
+  drawing.
+- A terminal in the serial port's box on the page: it shows text, without
+  colors or cursor movement. The screen is the place for those.
 - Anything on the pins but levels: no serial port on a pin, no SPI or I2C
   devices to talk to.
 - More than one processor core, other processors than RV64, other

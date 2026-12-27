@@ -425,6 +425,143 @@ fn a_pin_can_wake_a_sleeping_program_with_an_interrupt() {
     assert_eq!(console(&mut host, "CPU1").lines().count(), 4);
 }
 
+fn type_at(host: &mut Host, text: &str) {
+    let typed = ok(host, json!({"cmd": "type", "id": "CPU1", "text": text}));
+    assert_eq!(typed, json!({"id": "CPU1", "bytes": text.len()}));
+}
+
+#[test]
+fn what_is_typed_reaches_the_program_on_its_serial_port() {
+    if !spike() {
+        return;
+    }
+    let mut host = board("firmware/shell.elf");
+    // Before anything runs there is nothing to type at.
+    let refused = host.execute(json!({"cmd": "type", "id": "CPU1", "text": "help\r"}));
+    assert_eq!(refused.unwrap_err().code, "not_running");
+    ok(&mut host, json!({"cmd": "step", "duration": "2ms"}));
+    let greeting = "shell: type a command and press Enter (help lists them)\r\n> ";
+    assert_eq!(console(&mut host, "CPU1"), greeting);
+
+    // Typing takes time like everything else: a character a time slice.
+    type_at(&mut host, "on 0\r");
+    assert_eq!(console(&mut host, "CPU1"), greeting);
+    ok(&mut host, json!({"cmd": "step", "duration": "1ms"}));
+    // It echoes what it is sent, and does as it is told.
+    assert_eq!(
+        console(&mut host, "CPU1"),
+        format!("{greeting}on 0\r\nGP0 drives 1\r\n> ")
+    );
+    assert_eq!(part(&mut host, "LED1")["state"]["lit"], true);
+
+    // Several lines at once are taken one after the other. The pull-up
+    // that the second switches on is there by the time the third reads.
+    type_at(&mut host, "off 0\rin 1\rread 1\r");
+    ok(&mut host, json!({"cmd": "step", "duration": "2ms"}));
+    let said = console(&mut host, "CPU1");
+    assert!(
+        said.ends_with(
+            "> off 0\r\nGP0 drives 0\r\n> in 1\r\nGP1 is an input\r\n> read 1\r\nGP1 reads 1\r\n> "
+        ),
+        "{said:?}"
+    );
+    assert_eq!(part(&mut host, "LED1")["state"]["lit"], false);
+
+    // The board answers back: close the switch to ground, and it reads 0.
+    ok(
+        &mut host,
+        json!({"cmd": "set_switch", "id": "SW1", "closed": true}),
+    );
+    type_at(&mut host, "read 1\rpins\r");
+    ok(&mut host, json!({"cmd": "step", "duration": "2ms"}));
+    let said = console(&mut host, "CPU1");
+    assert!(
+        said.ends_with("GP1 reads 0\r\n> pins\r\nGP0 to GP15: 0000000000000000\r\n> "),
+        "{said:?}"
+    );
+
+    // A character rubbed out is gone, and what makes no sense is said so.
+    type_at(&mut host, "ox\x7fn 0\rblink\ron 16\r");
+    ok(&mut host, json!({"cmd": "step", "duration": "2ms"}));
+    let said = console(&mut host, "CPU1");
+    assert!(
+        said.contains("> ox\x08 \x08n 0\r\nGP0 drives 1\r\n"),
+        "{said:?}"
+    );
+    assert!(
+        said.ends_with(
+            "> blink\r\nwhat? (help lists the commands)\r\n> on 16\r\nwhich pin? 0 to 15\r\n> "
+        ),
+        "{said:?}"
+    );
+    assert_eq!(part(&mut host, "LED1")["state"]["lit"], true);
+
+    assert_eq!(
+        host.execute(json!({"cmd": "type", "id": "LED1", "text": "x"}))
+            .unwrap_err()
+            .code,
+        "bad_target"
+    );
+    assert_eq!(
+        host.execute(json!({"cmd": "type", "id": "CPU1"}))
+            .unwrap_err()
+            .code,
+        "bad_request"
+    );
+    assert!(ok(&mut host, json!({"cmd": "help"}))["commands"]["type"].is_string());
+}
+
+#[test]
+fn typing_is_as_repeatable_as_everything_else() {
+    if !spike() {
+        return;
+    }
+    // The same things typed at the same moments, with the time between
+    // them cut up differently.
+    let run = |chunks: [&[&str]; 3]| {
+        let mut host = board("firmware/shell.elf");
+        for (lines, durations) in ["on 0\rin 1\r", "read 1\roff 0\r", "pins\r"]
+            .iter()
+            .zip(chunks)
+        {
+            for duration in durations {
+                ok(&mut host, json!({"cmd": "step", "duration": duration}));
+            }
+            type_at(&mut host, lines);
+        }
+        ok(&mut host, json!({"cmd": "step", "duration": "3ms"}));
+        let trace = ok(&mut host, json!({"cmd": "trace"}));
+        (
+            console(&mut host, "CPU1"),
+            trace["probes"][0]["changes"].clone(),
+        )
+    };
+    let first = run([&["3ms"], &["2ms"], &["2ms"]]);
+    assert_eq!(first, run([&["3ms"], &["2ms"], &["2ms"]]));
+    assert_eq!(
+        first,
+        run([
+            &["1ms", "1999993ns", "7ns"],
+            &["13us", "1987us"],
+            &["500us", "1500us"]
+        ])
+    );
+    assert!(
+        first.0.ends_with("GP0 to GP15: 0100000000000000\r\n> "),
+        "{:?}",
+        first.0
+    );
+    // The pin was let alone, then driven high, then low: two changes.
+    let levels: Vec<&str> = first
+        .1
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| change[1].as_str().unwrap())
+        .collect();
+    assert_eq!(levels, ["Z", "1", "0"]);
+}
+
 #[test]
 fn a_computer_that_cannot_start_says_why() {
     let mut host = board("");

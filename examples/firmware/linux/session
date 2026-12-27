@@ -1,0 +1,19 @@
+#!/bin/sh
+# What a session at the console begins with: a few words, and a shell.
+cat /etc/motd
+
+# hb.run=PROGRAM on the kernel command line names something to start at
+# boot, the way a board's own software would be. It runs in the background
+# of the first session, where what it prints can be seen.
+if [ ! -e /tmp/started ]; then
+    : > /tmp/started
+    for word in $(cat /proc/cmdline); do
+        case $word in
+        hb.run=*)
+            ${word#hb.run=} &
+            sleep 0.2 # let it say what it has to say before the prompt
+            ;;
+        esac
+    done
+fi
+exec /bin/sh
