@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <title>highball</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="board.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -41,6 +42,12 @@
       <button id="new" title="Start an empty board">New</button>
       <button id="open" title="Open a saved project">Open…</button>
       <button id="save" title="Save the project">Save</button>
+      <select id="export" title="Save a picture of the board">
+        <option value="">Export…</option>
+        <option value="svg">SVG</option>
+        <option value="png">PNG</option>
+        <option value="jpeg">JPEG</option>
+      </select>
       <span id="status" title="Connection to the server"></span>
     </div>
 
@@ -51,7 +58,7 @@
   <main>
     <aside id="palette" aria-label="Parts"></aside>
     <section id="stage">
-      <svg id="board" xmlns="http://www.w3.org/2000/svg"></svg>
+      <svg id="board" class="board" xmlns="http://www.w3.org/2000/svg"></svg>
     </section>
     <aside id="inspector">
       <section id="selection"></section>

@@ -6,11 +6,6 @@
   --line: #d0d5db;
   --text: #1f2933;
   --muted: #6b7682;
-  --accent: #1971c2;
-  --high: #e03131;
-  --low: #1c7ed6;
-  --unknown: #f08c00;
-  --ok: #2f9e44;
   font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
   color: var(--text);
 }
@@ -200,87 +195,19 @@ input.ohms { width: 80px; padding: 1px 4px; }
 
 /* ---------------------------------------------------------------- board */
 
+/* The drawing rules proper are in board.css. Here: how the board sits in the
+   page, and the marks that belong to this viewer rather than to the board. */
+
 #board { display: block; width: 100%; height: auto; margin: 0 auto; touch-action: none; user-select: none; }
-#board text { pointer-events: none; text-anchor: middle; dominant-baseline: central; }
 .layer-overlay, .layer-marks { pointer-events: none; }
-
-.board-body { fill: #f5f1e6; stroke: #cdc6b2; }
-.board-channel { fill: #e7e1d0; }
-.board-label { font-size: 9px; fill: #948c78; }
-.rail-line { stroke-width: 2; }
-.rail-line.plus, .rail-sign.plus { stroke: var(--high); fill: var(--high); }
-.rail-line.minus, .rail-sign.minus { stroke: var(--low); fill: var(--low); }
-.rail-sign { font-size: 14px; font-weight: 700; stroke: none; }
-
-.hole { fill: #3b3f45; }
 .hole.same-net { stroke: #f59f00; stroke-width: 2.5; }
 .hole.trouble { stroke: var(--high); stroke-width: 2; }
-
-/* Parts */
-.lead { stroke: #9aa0a6; stroke-width: 3; stroke-linecap: round; }
-.lead-end { fill: #7d848b; }
-.body { stroke: transparent; stroke-width: 2; }
-
-.chip-leg { fill: #c9cdd2; }
-.chip-body { fill: #2b2d31; }
-.chip-notch { fill: #17181a; }
-.chip-dot { fill: #8d939a; }
-.chip-name { font: 600 11px ui-monospace, "SF Mono", Menlo, monospace; fill: #e9ecef; }
-.chip-id { font-size: 9px; fill: #868e96; }
-.unpowered .chip-body { fill: #6b6f76; }
-.unpowered .chip-name { fill: #ced4da; }
-
-.resistor-body { fill: #dcc79c; stroke: #b39b6b; stroke-width: 1; }
-.led-dome { stroke: #495057; stroke-width: 1.5; }
-.led-dome.off { fill-opacity: 0.32; }
-.led-dome.lit { stroke: #fff; }
-.led-glow { opacity: 0.32; }
-.led-flat { stroke: #343a40; stroke-width: 2; stroke-linecap: round; }
 .overcurrent .led-dome { stroke: var(--high); stroke-width: 2.5; }
-.polarity { font-size: 11px; font-weight: 700; fill: #495057; }
-
-.display-body { fill: #1f2124; }
-.segment.off { fill: #3a3d42; }
 .overcurrent .display-body { stroke: var(--high); stroke-width: 2.5; }
-
-.button-body { fill: #3b3f45; }
-.button-cap.up { fill: #ced4da; }
-.button-cap.down { fill: #6b7682; }
-
-.power-link { stroke: #adb5bd; stroke-width: 1.5; stroke-dasharray: 3 3; }
-.power-terminal { fill: none; stroke-width: 3.5; }
-.power-terminal.plus { stroke: var(--high); }
-.power-terminal.minus { stroke: #2b2d31; }
-.power-label {
-  font-size: 10px;
-  font-weight: 700;
-  fill: var(--high);
-  /* A halo keeps the tag readable where it crosses a rail line. */
-  paint-order: stroke;
-  stroke: #f5f1e6;
-  stroke-width: 3px;
-}
-
-/* Wires */
-.wire-edge { stroke: #212529; stroke-width: 7; stroke-linecap: round; opacity: 0.6; }
-.wire-core { stroke-width: 4.5; stroke-linecap: round; }
-.wire-end { stroke: #212529; stroke-width: 0.8; }
-
-/* Selection and trouble */
 .part.selected .body { stroke: var(--accent); stroke-width: 2.5; }
 .wire.selected .wire-edge { stroke: var(--accent); stroke-width: 10; opacity: 1; }
 .part.diag-warning .body { stroke: var(--unknown); stroke-dasharray: 5 3; }
 .part.diag-error .body { stroke: var(--high); stroke-dasharray: 5 3; }
-
-/* Signal drivers and probes */
-.mark line { stroke: #495057; stroke-width: 1.5; }
-.mark rect { fill: #495057; }
-.mark text { font-size: 9px; font-weight: 700; fill: #fff; }
-.mark.driver.lv-1 rect, .mark.driver.lv-1 line { fill: var(--high); stroke: var(--high); }
-.mark.driver.lv-0 rect, .mark.driver.lv-0 line { fill: var(--low); stroke: var(--low); }
-.mark.probe rect, .mark.probe line { fill: #5f3dc4; stroke: #5f3dc4; }
-
-/* Previews */
 .ghost.valid { color: var(--ok); }
 .ghost.invalid { color: var(--high); }
 .ghost-body { fill: currentColor; fill-opacity: 0.18; stroke: currentColor; stroke-width: 2; stroke-dasharray: 6 3; }

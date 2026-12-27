@@ -12,6 +12,7 @@
 //   interact   the circuit reacts (buttons, switches, signal drivers)
 
 import { connect } from "./api.js";
+import { exportBoard } from "./export.js";
 import { BoardView, LED_COLORS, P, WIRE_COLORS, dipHoles, formatOhms } from "./view.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -712,9 +713,28 @@ async function save() {
   }
   const saved = await send("save");
   if (!saved) return;
-  const link = h("a", { href: URL.createObjectURL(new Blob([saved.text], { type: "application/json" })), download: "board.json" });
+  download(new Blob([saved.text], { type: "application/json" }), "board.json");
+}
+
+/** Hand a file to the browser to save. */
+function download(blob, name) {
+  const link = h("a", { href: URL.createObjectURL(blob), download: name });
   link.click();
-  URL.revokeObjectURL(link.href);
+  // Give the browser a moment to start reading before the URL goes away.
+  setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+}
+
+/** Save a picture of the board: "svg", "png" or "jpeg". */
+async function exportAs(format) {
+  if (!view || !state) return;
+  // Named after the project file when there is one: board.json -> board.png.
+  const stem = state.file ? state.file.split("/").pop().replace(/\.json$/i, "") : "board";
+  try {
+    download(await exportBoard(/** @type {SVGSVGElement} */ ($("#board")), format), `${stem}.${format}`);
+    toast(`Exported ${stem}.${format}.`);
+  } catch (error) {
+    toast(`Could not export the board: ${error.message}`, "error");
+  }
 }
 
 async function openProject(file) {
@@ -812,6 +832,11 @@ $("#redo").addEventListener("click", () => send("redo"));
 $("#run").addEventListener("click", toggleRun);
 $("#speed").addEventListener("change", (event) => send("run", { speed: Number(event.target.value) }));
 $("#save").addEventListener("click", save);
+$("#export").addEventListener("change", (event) => {
+  const format = event.target.value;
+  event.target.value = ""; // back to the "Export…" label
+  if (format) exportAs(format);
+});
 $("#open").addEventListener("click", () => $("#open-file").click());
 $("#new").addEventListener("click", () => {
   if (state?.parts.length && !confirm("Start an empty board? The current one is discarded unless you saved it.")) return;
@@ -836,6 +861,7 @@ Object.assign(window, {
     api,
     setMode,
     startTool,
+    exportBoard: (format) => exportBoard(/** @type {SVGSVGElement} */ ($("#board")), format),
     get state() { return state; },
     get view() { return view; },
   },

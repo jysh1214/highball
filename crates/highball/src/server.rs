@@ -61,6 +61,16 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../../../web/style.css"),
     ),
     (
+        "board.css",
+        "text/css; charset=utf-8",
+        include_str!("../../../web/board.css"),
+    ),
+    (
+        "export.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../web/export.js"),
+    ),
+    (
         "app.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../web/app.js"),

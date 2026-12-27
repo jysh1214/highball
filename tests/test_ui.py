@@ -8,6 +8,9 @@ itself. Skipped when Firefox is not installed.
 
 import pathlib
 import shutil
+import struct
+import time
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -349,6 +352,64 @@ def test_a_display_shows_what_its_segments_are_driven_with(page):
     page.browser.keys("r")
     page.wait("highball.state.parts.find((part) => part.id === 'DS1').at === 'D28'")
     assert page.count("[data-part='DS1'] g[transform^='rotate(180']") == 1
+
+
+def test_exporting_a_picture_of_the_board(page):
+    browser = page.browser
+    downloads = pathlib.Path(browser.downloads)
+
+    def export(fmt: str) -> bytes:
+        # Choose an entry of the Export menu, as a person would.
+        browser.js(
+            "const menu = document.querySelector('#export');"
+            "menu.value = arguments[0]; menu.dispatchEvent(new Event('change'));",
+            fmt,
+        )
+        target = downloads / f"board.{fmt}"  # named after the project file, board.json
+        deadline = time.monotonic() + 10
+        while not target.exists() or target.stat().st_size == 0 or list(downloads.glob("*.part")):
+            assert time.monotonic() < deadline, f"{target.name} was not downloaded"
+            time.sleep(0.05)
+        assert browser.js("return document.querySelector('#export').value;") == ""
+        return target.read_bytes()
+
+    # Select a part and stay in Component mode, where wires are dimmed on
+    # screen: none of that may end up in the picture.
+    page.click("[data-part='U1'] .chip-body")
+    page.wait("highball.ui.selected === 'U1'")
+
+    svg = export("svg")
+    assert svg.startswith(b'<?xml version="1.0" encoding="UTF-8"?>')
+    root = ET.fromstring(svg)
+    ns = {"svg": "http://www.w3.org/2000/svg"}
+    assert root.tag == "{http://www.w3.org/2000/svg}svg"
+    assert (root.get("width"), root.get("height"), root.get("viewBox")) == ("792", "513.6", "0 0 792 513.6")
+    # It stands on its own: the drawing rules travel inside it...
+    rules = root.find("svg:style", ns).text
+    assert ".chip-body" in rules and "--high" in rules
+    assert "data-mode" not in rules and "#board" not in rules
+    # ...the whole board is there, and what belongs to the editor is not.
+    classes = [node.get("class", "") for node in root.iter()]
+    assert sum("hole" in c.split() for c in classes) == 400
+    assert sum("part" in c.split() for c in classes) == 8
+    assert sum("wire" in c.split() for c in classes) == 5
+    assert not any("selected" in c.split() for c in classes)
+    assert root.get("data-mode") is None and root.get("id") is None
+    assert not [node for node in root.iter() if "layer-overlay" in node.get("class", "")]
+    # The circuit's state is in the picture: the LED is lit.
+    assert any("led-dome" in c and "lit" in c.split() for c in classes)
+
+    png = export("png")
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    width, height = struct.unpack(">II", png[16:24])
+    assert (width, height) == (1584, 1027)  # twice the drawing's size, to stay sharp
+
+    jpeg = export("jpeg")
+    assert jpeg.startswith(b"\xff\xd8\xff") and jpeg.endswith(b"\xff\xd9")
+    assert "Exported board.jpeg." in page.toast()
+    # Exporting changed nothing on the page.
+    assert page.selected() == "U1"
+    assert page.count("[data-part='U1'].selected") == 1
 
 
 def test_keyboard_and_toolbar(page):

@@ -113,8 +113,11 @@ export class BoardView {
     /** @type {Map<string, any>} hole id → net, from the last state */
     this.netOfHole = new Map();
 
-    const width = (layout.extent.x_max - layout.extent.x_min + 2 * MARGIN_X) * P;
-    const height = (layout.extent.y_max - layout.extent.y_min + 2 * MARGIN_Y) * P;
+    // Rounded, so that floating-point noise (513.5999999999999) does not
+    // end up in the viewBox and in exported files.
+    const tidy = (value) => Math.round(value * 100) / 100;
+    const width = tidy((layout.extent.x_max - layout.extent.x_min + 2 * MARGIN_X) * P);
+    const height = tidy((layout.extent.y_max - layout.extent.y_min + 2 * MARGIN_Y) * P);
     this.width = width;
     this.height = height;
     svg.replaceChildren();

@@ -1,0 +1,72 @@
+/* How the board itself is drawn: body, holes, parts, wires, signal marks.
+ *
+ * These rules are also embedded in every exported picture, so they must
+ * stand on their own: no reference to the page around the board, and nothing
+ * that depends on the current mode, the selection or the pointer (that is
+ * all in style.css).
+ */
+
+:root {
+  --accent: #1971c2;
+  --high: #e03131;
+  --low: #1c7ed6;
+  --unknown: #f08c00;
+  --ok: #2f9e44;
+}
+
+.board { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+.board text { pointer-events: none; text-anchor: middle; dominant-baseline: central; }
+
+.board-body { fill: #f5f1e6; stroke: #cdc6b2; }
+.board-channel { fill: #e7e1d0; }
+.board-label { font-size: 9px; fill: #948c78; }
+.rail-line { stroke-width: 2; }
+.rail-line.plus, .rail-sign.plus { stroke: var(--high); fill: var(--high); }
+.rail-line.minus, .rail-sign.minus { stroke: var(--low); fill: var(--low); }
+.rail-sign { font-size: 14px; font-weight: 700; stroke: none; }
+.hole { fill: #3b3f45; }
+.lead { stroke: #9aa0a6; stroke-width: 3; stroke-linecap: round; }
+.lead-end { fill: #7d848b; }
+.body { stroke: transparent; stroke-width: 2; }
+.chip-leg { fill: #c9cdd2; }
+.chip-body { fill: #2b2d31; }
+.chip-notch { fill: #17181a; }
+.chip-dot { fill: #8d939a; }
+.chip-name { font: 600 11px ui-monospace, "SF Mono", Menlo, monospace; fill: #e9ecef; }
+.chip-id { font-size: 9px; fill: #868e96; }
+.unpowered .chip-body { fill: #6b6f76; }
+.unpowered .chip-name { fill: #ced4da; }
+.resistor-body { fill: #dcc79c; stroke: #b39b6b; stroke-width: 1; }
+.led-dome { stroke: #495057; stroke-width: 1.5; }
+.led-dome.off { fill-opacity: 0.32; }
+.led-dome.lit { stroke: #fff; }
+.led-glow { opacity: 0.32; }
+.led-flat { stroke: #343a40; stroke-width: 2; stroke-linecap: round; }
+.polarity { font-size: 11px; font-weight: 700; fill: #495057; }
+.display-body { fill: #1f2124; }
+.segment.off { fill: #3a3d42; }
+.button-body { fill: #3b3f45; }
+.button-cap.up { fill: #ced4da; }
+.button-cap.down { fill: #6b7682; }
+.power-link { stroke: #adb5bd; stroke-width: 1.5; stroke-dasharray: 3 3; }
+.power-terminal { fill: none; stroke-width: 3.5; }
+.power-terminal.plus { stroke: var(--high); }
+.power-terminal.minus { stroke: #2b2d31; }
+.power-label {
+  font-size: 10px;
+  font-weight: 700;
+  fill: var(--high);
+  /* A halo keeps the tag readable where it crosses a rail line. */
+  paint-order: stroke;
+  stroke: #f5f1e6;
+  stroke-width: 3px;
+}
+.wire-edge { stroke: #212529; stroke-width: 7; stroke-linecap: round; opacity: 0.6; }
+.wire-core { stroke-width: 4.5; stroke-linecap: round; }
+.wire-end { stroke: #212529; stroke-width: 0.8; }
+.mark line { stroke: #495057; stroke-width: 1.5; }
+.mark rect { fill: #495057; }
+.mark text { font-size: 9px; font-weight: 700; fill: #fff; }
+.mark.driver.lv-1 rect, .mark.driver.lv-1 line { fill: var(--high); stroke: var(--high); }
+.mark.driver.lv-0 rect, .mark.driver.lv-0 line { fill: var(--low); stroke: var(--low); }
+.mark.probe rect, .mark.probe line { fill: #5f3dc4; stroke: #5f3dc4; }

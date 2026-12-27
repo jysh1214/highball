@@ -33,6 +33,13 @@ PREFS = {
     "toolkit.telemetry.reportingpolicy.firstRun": False,
     "app.update.enabled": False,
     "browser.aboutwelcome.enabled": False,
+    # Downloads go to a directory of this instance (filled in below), without asking.
+    "browser.download.folderList": 2,
+    "browser.download.dir": None,
+    "browser.download.useDownloadDir": True,
+    "browser.download.always_ask_before_handling_new_types": False,
+    "browser.download.alwaysOpenPanel": False,
+    "browser.helperApps.neverAsk.saveToDisk": "image/png,image/jpeg,image/svg+xml,application/json",
 }
 
 
@@ -49,9 +56,12 @@ def _free_port() -> int:
 class Firefox:
     def __init__(self, width: int = 1500, height: int = 900) -> None:
         self.profile = tempfile.mkdtemp(prefix="highball-firefox-")
+        self.downloads = os.path.join(self.profile, "downloads")
+        os.mkdir(self.downloads)
         port = _free_port()
+        settings = {**PREFS, "marionette.port": port, "browser.download.dir": self.downloads}
         with open(os.path.join(self.profile, "user.js"), "w", encoding="utf-8") as prefs:
-            for name, value in {**PREFS, "marionette.port": port}.items():
+            for name, value in settings.items():
                 prefs.write(f"user_pref({json.dumps(name)}, {json.dumps(value)});\n")
         environment = dict(
             os.environ,
@@ -119,6 +129,18 @@ class Firefox:
     def js(self, script: str, *args: Any) -> Any:
         """Run a function body in the page and return what it returns."""
         return self.command("WebDriver:ExecuteScript", {"script": script, "args": list(args)})["value"]
+
+    def js_async(self, script: str, *args: Any) -> Any:
+        """Run a function body that may `await`, and return what it returns."""
+        wrapped = (
+            "const done = arguments[arguments.length - 1];"
+            "(async () => {" + script + "})().then("
+            "(value) => done({ value }), (error) => done({ error: String(error) }));"
+        )
+        result = self.command("WebDriver:ExecuteAsyncScript", {"script": wrapped, "args": list(args)})["value"]
+        if "error" in result:
+            raise RuntimeError(result["error"])
+        return result.get("value")
 
     def wait_for(self, condition: str, timeout: float = 10.0) -> Any:
         """Poll a JavaScript expression until it is truthy; returns its value.

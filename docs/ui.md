@@ -66,6 +66,15 @@ watch a gate delay. **New** starts an empty board of the size chosen next to
 it. **Import chip spec…** at the bottom of the palette adds a chip from a
 [spec file](chip-specs.md).
 
+**Export…** saves a picture of the board as SVG, PNG or JPEG, named after
+the project file. The picture is the board as it is right now (a lit LED is
+lit) but without anything that belongs to the editor: no dimming for the
+current mode, no level tints, no selection. The SVG is self-contained, and
+its parts and holes keep their ids (`data-part`, `data-hole`). PNG and JPEG
+are drawn at twice the on-screen size; JPEG gets a white background.
+Exporting is done by the page, so it is the one thing here that a script
+cannot do through the [protocol](protocol.md).
+
 The right-hand panel shows:
 
 - **Selection**: the selected part and its parameters (a resistor's value,
