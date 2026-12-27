@@ -16,8 +16,9 @@ You need Rust 1.85 or newer. The Python API also needs
 cargo run -p highball -- serve examples/nand_led.json
 ```
 
-Open <http://127.0.0.1:7878>. That is one NAND gate with two push buttons
-and an LED; switch to **Interact** and hold a button.
+Open <http://127.0.0.1:7878>. That is one NAND gate with two toggle switches
+and an LED; switch to **Interact** and click the switches. The LED goes out
+while both are closed.
 
 ```sh
 uv sync                              # builds the Python package into .venv

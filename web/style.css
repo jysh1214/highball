@@ -239,11 +239,9 @@ input.ohms { width: 80px; padding: 1px 4px; }
 .overcurrent .led-dome { stroke: var(--high); stroke-width: 2.5; }
 .polarity { font-size: 11px; font-weight: 700; fill: #495057; }
 
-.button-body, .switch-body { fill: #3b3f45; }
+.button-body { fill: #3b3f45; }
 .button-cap.up { fill: #ced4da; }
 .button-cap.down { fill: #6b7682; }
-.switch-knob.open { fill: #adb5bd; }
-.switch-knob.closed { fill: #51cf66; }
 
 .power-link { stroke: #adb5bd; stroke-width: 1.5; stroke-dasharray: 3 3; }
 .power-terminal { fill: none; stroke-width: 3.5; }

@@ -57,9 +57,9 @@ fn codes(session: &mut Session) -> Vec<String> {
 
 /// The test circuit: one NAND gate of a 74HC00. Each input has a push button
 /// to VCC and a pull-down resistor; the output drives an LED through a series
-/// resistor. The LED is on unless both buttons are held. (Electrically the
-/// same as `examples/nand_led.py`, which spreads the parts out so that none
-/// of them hides another on screen.)
+/// resistor. The LED is on unless both buttons are held. (The circuit of
+/// `examples/nand_led.py`, except that the example uses toggle switches and
+/// spreads the parts out so that none of them hides another on screen.)
 fn demo_commands() -> Vec<Json> {
     vec![
         json!({"cmd": "place", "kind": "power", "vcc": "T+1", "gnd": "T-1"}),

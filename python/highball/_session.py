@@ -263,6 +263,10 @@ class Session:
         ``clock("U1.1A", freq="1MHz")``. It starts low."""
         self.command("clock", target=target, period=period, freq=freq, duty=duty)
 
+    def set_switch(self, id: str, closed: bool) -> None:
+        """Close or open a toggle switch (or hold / let go of a push button)."""
+        self.command("set_switch", id=id, closed=closed)
+
     def press(self, id: str) -> None:
         """Hold a button down (or close a switch)."""
         self.command("press", id=id)

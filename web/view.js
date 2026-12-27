@@ -330,8 +330,8 @@ export class BoardView {
       case "chip": return this.drawChip(part);
       case "resistor": return this.drawResistor(part);
       case "led": return this.drawLed(part);
-      case "button": return this.drawButton(part);
-      case "switch": return this.drawSwitch(part);
+      case "button":
+      case "switch": return this.drawButton(part);
       case "power": return this.drawPower(part);
       default: return null;
     }
@@ -407,8 +407,9 @@ export class BoardView {
   /**
    * The frame shared by two-lead parts: the two leads as one line, and a
    * group at the midpoint, turned to lie along the leads, to draw the body in.
+   * `turn` maps the angle of the leads to the angle the body is drawn at.
    */
-  twoLead(part, holeA, holeB) {
+  twoLead(part, holeA, holeB, turn = (angle) => angle) {
     const a = this.pos(holeA);
     const b = this.pos(holeB);
     if (!a || !b) return null;
@@ -419,7 +420,7 @@ export class BoardView {
       el("circle", { class: "lead-end", cx: a.x, cy: a.y, r: 0.14 * P }),
       el("circle", { class: "lead-end", cx: b.x, cy: b.y, r: 0.14 * P }),
     );
-    const body = el("g", { transform: `translate(${(a.x + b.x) / 2} ${(a.y + b.y) / 2}) rotate(${angle})` });
+    const body = el("g", { transform: `translate(${(a.x + b.x) / 2} ${(a.y + b.y) / 2}) rotate(${turn(angle)})` });
     g.append(body);
     return { g, body, length, a, b };
   }
@@ -455,34 +456,24 @@ export class BoardView {
     return frame.g;
   }
 
+  /**
+   * A push button, and a toggle switch too: both are drawn as a square body
+   * with a round cap that sits lower while the contact is closed. The
+   * difference is in how they behave: a button springs back when it is let
+   * go, a switch stays down until it is clicked again.
+   */
   drawButton(part) {
-    const frame = this.twoLead(part, part.a, part.b);
+    // A square body looks tidier upright than turned to follow its leads.
+    const frame = this.twoLead(part, part.a, part.b, () => 0);
     if (!frame) return null;
     const closed = Boolean(part.state?.closed);
     const size = 0.98 * P;
-    // A square body looks tidier upright than turned to follow its leads.
-    frame.body.setAttribute("transform", frame.body.getAttribute("transform").replace(/ rotate\(.*\)$/, ""));
     frame.body.append(el("rect", { class: "body button-body", x: -size / 2, y: -size / 2, width: size, height: size, rx: 3 }));
     frame.body.append(el("circle", { class: `button-cap ${closed ? "down" : "up"}`, r: closed ? 0.27 * P : 0.32 * P }));
-    frame.g.append(el("title", {}, `${part.id}: push button, ${closed ? "held" : "released"}`));
-    return frame.g;
-  }
-
-  drawSwitch(part) {
-    const frame = this.twoLead(part, part.a, part.b);
-    if (!frame) return null;
-    const closed = Boolean(part.state?.closed);
-    const [length, height] = [1.4 * P, 0.7 * P];
-    frame.body.append(el("rect", { class: "body switch-body", x: -length / 2, y: -height / 2, width: length, height, rx: 3 }));
-    frame.body.append(el("rect", {
-      class: `switch-knob ${closed ? "closed" : "open"}`,
-      x: closed ? 0.04 * P : -length / 2 + 0.08 * P,
-      y: -height / 2 + 0.1 * P,
-      width: length / 2 - 0.12 * P,
-      height: height - 0.2 * P,
-      rx: 2,
-    }));
-    frame.g.append(el("title", {}, `${part.id}: switch, ${closed ? "closed" : "open"}`));
+    const what = part.kind === "switch"
+      ? `toggle switch, ${closed ? "closed" : "open"}`
+      : `push button, ${closed ? "held" : "released"}`;
+    frame.g.append(el("title", {}, `${part.id}: ${what}`));
     return frame.g;
   }
 

@@ -94,7 +94,7 @@ def page(browser, serve, tmp_path) -> Page:
 
 def test_the_board_is_drawn(page):
     assert page.count("#board .hole") == 400
-    assert page.count("#board .part") == 8  # U1, PWR1, 2 buttons, 3 resistors, LED
+    assert page.count("#board .part") == 8  # U1, PWR1, 2 switches, 3 resistors, LED
     assert page.count("#board .wire") == 5
     assert page.count("#palette .palette-item.chip") == 9
     assert page.browser.js("return document.title;") == "board.json · highball"
@@ -266,24 +266,37 @@ def test_wiring(page):
 def test_interacting_with_the_live_circuit(page):
     page.mode("interact")
     lit = "highball.state.parts.find((part) => part.id === 'LED1').state.lit"
-    closed = "highball.state.parts.find((part) => part.id === 'SW1').state.closed"
+
+    def closed(part_id: str) -> str:
+        return f"highball.state.parts.find((part) => part.id === '{part_id}').state.closed"
+
     page.wait(lit)
 
-    # A push button is closed for as long as the pointer is down on it.
-    page.browser.press(*page.centre("[data-part='SW1'] .button-body"))
-    page.wait(closed)
-    page.browser.release()
-    page.wait(f"!{closed}")
+    # The two toggle switches work the LED with nothing but clicks: each
+    # click flips one and it stays; the LED is out while both are closed.
+    page.click("[data-part='SW1'] .button-body")
+    page.wait(closed("SW1"))
+    assert page.session.lit("LED1")
+    page.click("[data-part='SW2'] .button-body")
+    page.wait(f"!{lit}")
+    # A switch looks like a push button whose cap stays down while closed.
+    assert page.count("#board .kind-switch .button-cap.down") == 2
+    page.click("[data-part='SW1'] .button-body")
+    page.wait(lit)
+    assert page.part("SW1")["state"] == {"closed": False}
+    assert page.part("SW2")["state"] == {"closed": True}
+    page.click("[data-part='SW2'] .button-body")
+    page.wait(f"!{closed('SW2')}")
 
-    # Drive the gate's other input by clicking a hole on its strip; with the
-    # button held as well, both inputs are 1 and the LED goes out.
+    # Clicking a hole clips a signal onto its strip. With one input driven
+    # to 1 that way and the other input's switch closed, the LED goes out.
     page.click_hole("G11")
     page.wait("highball.state.drivers.length === 1")
     assert page.session.state()["drivers"] == [{"hole": "G11", "net": "N8", "kind": "level", "value": "1"}]
     assert page.count("#board .mark.driver.lv-1") == 1
-    page.browser.press(*page.centre("[data-part='SW1'] .button-body"))
+    page.click("[data-part='SW1'] .button-body")
     page.wait(f"!{lit}")
-    page.browser.release()
+    page.click("[data-part='SW1'] .button-body")
     page.wait(lit)
 
     # Click again for 0, and once more to let go.
@@ -299,14 +312,14 @@ def test_interacting_with_the_live_circuit(page):
     page.click("#signals button")
     page.wait("highball.state.drivers.length === 0")
 
-    # A toggle switch flips on each click and stays.
-    page.session.place("switch", a="A26", b="A29")
+    # A push button, unlike a switch, is closed only while the pointer is
+    # down on it.
+    page.session.place("button", a="A26", b="A29")
     page.wait("document.querySelector(\"[data-part='SW3']\")")
-    switch = "highball.state.parts.find((part) => part.id === 'SW3').state.closed"
-    page.click("[data-part='SW3'] .switch-body")
-    page.wait(switch)
-    page.click("[data-part='SW3'] .switch-body")
-    page.wait(f"!{switch}")
+    page.browser.press(*page.centre("[data-part='SW3'] .button-body"))
+    page.wait(closed("SW3"))
+    page.browser.release()
+    page.wait(f"!{closed('SW3')}")
 
     # Nothing can be moved in this mode.
     x, y = page.centre("[data-part='U1'] .chip-body")

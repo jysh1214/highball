@@ -49,7 +49,7 @@ is a complete circuit.
 |---|---|
 | Project | `new` `save` `load`; `hb.load(path)` opens a file in a new session |
 | Edit | `place` `wire` `connect` `update` `remove` `undo` `redo` `define_chip` |
-| Stimulus | `drive` `undrive` `clock` `press` `release` |
+| Stimulus | `drive` `undrive` `clock` `press` `release` `set_switch` |
 | Time | `step` `settle` `reset`; properties `time`, `time_ps` |
 | Look | `read` `probe` `state` `part` `lit` `diagnostics` `netlist` `library` `layout` |
 | Waveforms | `watch` `unwatch` `trace` `vcd` |

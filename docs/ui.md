@@ -38,7 +38,8 @@ exactly there. If one already holds a lead (a chip pin, say), the wire lands
 on the nearest free hole of the same strip. Click a wire to select it, then
 recolor it in the panel or press `Delete`.
 
-**Interact.** Hold a push button, click a toggle switch. Click a hole to
+**Interact.** Hold a push button, click a toggle switch (it looks like a
+push button, and its cap stays down while it is closed). Click a hole to
 clip a signal onto it: `1`, then `0`, then released. Shift-click clips on a
 1 Hz clock. Holes are tinted with their live level: red for 1, blue for 0,
 orange for unknown, paler when the level is only weakly held.
