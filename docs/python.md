@@ -23,10 +23,19 @@ for d in s.diagnostics():                 # floating inputs, shorts, contention,
 s.save("board.json")
 ```
 
-`help(hb.Session)` documents every method. Two complete circuits are in
-`examples/`: [`nand_led.py`](../examples/nand_led.py), a gate with two
-switches and an LED, and [`bcd_display.py`](../examples/bcd_display.py), four
-switches that set the digit on a seven-segment display.
+`help(hb.Session)` documents every method. Complete circuits are in
+`examples/`, each as a script that builds and checks it and as a saved
+project to open in the browser:
+
+| Example | What it is | What it shows |
+|---|---|---|
+| [`nand_led`](../examples/nand_led.py) | A gate, two switches, an LED | The basics |
+| [`bcd_display`](../examples/bcd_display.py) | Four switches set the digit on a seven-segment display | A decoder; the display part |
+| [`sr_latch`](../examples/sr_latch.py) | Two NAND gates that remember | Feedback; pull-ups; unknown until set |
+| [`full_adder`](../examples/full_adder.py) | A + B + carry, from three chips | A larger board; checking every input |
+| [`decoder_chaser`](../examples/decoder_chaser.py) | One of eight LEDs, selected or running | Clock drivers; active-low outputs |
+| [`shared_bus`](../examples/shared_bus.py) | Several outputs on one line | Open drain, tri-state, and contention |
+| [`hex_display`](../examples/hex_display.py) | 0 to F with a chip of your own | Importing a [chip spec](chip-specs.md) |
 
 ## Things worth knowing
 

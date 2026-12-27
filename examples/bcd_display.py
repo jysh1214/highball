@@ -24,20 +24,25 @@ SWITCHES = {
 }
 
 
-def build(s: hb.Session) -> None:
-    """Build the circuit on an empty half-size board."""
+def build(s: hb.Session, decoder: str = "74LS48", tie_controls: bool = True) -> None:
+    """Build the circuit on an empty half-size board.
+
+    `decoder` is the chip in the socket; anything with a 74LS48's pinout
+    fits. `tie_controls` wires its lamp-test and blanking inputs high.
+    """
     s.place("power", vcc="T+1", gnd="T-1")
     s.wire("T+24", "B+24")  # bridge the top rails to the bottom ones,
     s.wire("T-25", "B-25")  # at the far end, clear of the parts
 
     # U1: BCD inputs on its lower row of pins, segment outputs on the upper.
-    s.place("74LS48", at="F9")
+    s.place(decoder, at="F9")
     s.wire("A9", "T+8")  # VCC
     s.wire("J16", "B-14")  # GND
-    # Lamp test and the two blanking inputs are not used: tie them high.
-    s.wire("J11", "J12")
-    s.wire("G12", "G13")
-    s.wire("J13", "B+11")
+    if tie_controls:
+        # Lamp test and the two blanking inputs are not used: tie them high.
+        s.wire("J11", "J12")
+        s.wire("G12", "G13")
+        s.wire("J13", "B+11")
 
     # The switches, each with a jumper to its input and, at the input, a 10k
     # pull-down to the - rail.

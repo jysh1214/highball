@@ -71,6 +71,20 @@ def test_bcd_display_example_counts_from_0_to_9():
     assert saved == s.save(), "re-run: python examples/bcd_display.py --save examples/bcd_display.json"
 
 
+@pytest.mark.parametrize("name", ["sr_latch", "full_adder", "decoder_chaser", "shared_bus", "hex_display"])
+def test_example_builds_checks_itself_and_matches_its_saved_project(name):
+    module = runpy.run_path(str(ROOT / "examples" / f"{name}.py"))
+    s = hb.Session()
+    module["build"](s)
+    saved = json.loads((ROOT / "examples" / f"{name}.json").read_text())
+    assert saved == s.save(), f"re-run: python examples/{name}.py --save examples/{name}.json"
+    module["check"](s)  # each example walks through its own behaviour
+    # ...and leaves a board with nothing wrong on it.
+    assert [d for d in s.diagnostics() if d["severity"] != "info"] == []
+    # The saved file loads back as the same project.
+    assert hb.load(ROOT / "examples" / f"{name}.json").save() == saved
+
+
 def test_time_moves_only_when_asked(demo):
     demo.settle()
     assert demo.time == "9ns"

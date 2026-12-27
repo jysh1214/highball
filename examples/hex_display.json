@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "board": "half",
+  "parts": [
+    {"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1", "volts": 5},
+    {"id": "W1", "kind": "wire", "from": "T+24", "to": "B+24", "color": "red"},
+    {"id": "W2", "kind": "wire", "from": "T-25", "to": "B-25", "color": "black"},
+    {"id": "U1", "kind": "chip", "chip": "HEX7SEG", "at": "F9"},
+    {"id": "W3", "kind": "wire", "from": "A9", "to": "T+8", "color": "red"},
+    {"id": "W4", "kind": "wire", "from": "J16", "to": "B-14", "color": "black"},
+    {"id": "SW8", "kind": "switch", "a": "B+1", "b": "J1"},
+    {"id": "W5", "kind": "wire", "from": "I1", "to": "I14", "color": "white"},
+    {"id": "SW4", "kind": "switch", "a": "B+3", "b": "J3"},
+    {"id": "W6", "kind": "wire", "from": "G3", "to": "G10", "color": "purple"},
+    {"id": "SW2", "kind": "switch", "a": "B+5", "b": "J5"},
+    {"id": "W7", "kind": "wire", "from": "H5", "to": "H9", "color": "yellow"},
+    {"id": "SW1", "kind": "switch", "a": "B+6", "b": "J7"},
+    {"id": "W8", "kind": "wire", "from": "F7", "to": "I15", "color": "green"},
+    {"id": "R1", "kind": "resistor", "a": "J9", "b": "B-8", "ohms": 10000},
+    {"id": "R2", "kind": "resistor", "a": "J10", "b": "B-9", "ohms": 10000},
+    {"id": "R3", "kind": "resistor", "a": "J14", "b": "B-12", "ohms": 10000},
+    {"id": "R4", "kind": "resistor", "a": "J15", "b": "B-13", "ohms": 10000},
+    {"id": "DS1", "kind": "seven_segment", "at": "H22", "color": "red"},
+    {"id": "R5", "kind": "resistor", "a": "J24", "b": "B-20", "ohms": 220},
+    {"id": "W9", "kind": "wire", "from": "B12", "to": "B25", "color": "yellow"},
+    {"id": "W10", "kind": "wire", "from": "D13", "to": "A26", "color": "green"},
+    {"id": "W11", "kind": "wire", "from": "D14", "to": "I25", "color": "blue"},
+    {"id": "W12", "kind": "wire", "from": "D15", "to": "I23", "color": "orange"},
+    {"id": "W13", "kind": "wire", "from": "D16", "to": "I22", "color": "white"},
+    {"id": "W14", "kind": "wire", "from": "C10", "to": "C23", "color": "purple"},
+    {"id": "W15", "kind": "wire", "from": "A11", "to": "A22", "color": "brown"}
+  ],
+  "chips": {
+    "HEX7SEG": {
+      "spec_version": 1,
+      "name": "HEX7SEG",
+      "title": "Hex to 7-segment decoder",
+      "package": "DIP-16",
+      "pins": [
+        "B",
+        "C",
+        "NC",
+        "NC",
+        "NC",
+        "D",
+        "A",
+        "GND",
+        "e",
+        "d",
+        "c",
+        "b",
+        "a",
+        "g",
+        "f",
+        "VCC"
+      ],
+      "delay_ns": 20.0,
+      "power": {
+        "vcc": "VCC",
+        "gnd": "GND"
+      },
+      "output": [
+        {
+          "pin": "a",
+          "expr": "(!D & !C & !B & !A) | (!D & !C & B & !A) | (!D & !C & B & A) | (!D & C & !B & A) | (!D & C & B & !A) | (!D & C & B & A) | (D & !C & !B & !A) | (D & !C & !B & A) | (D & !C & B & !A) | (D & C & !B & !A) | (D & C & B & !A) | (D & C & B & A)"
+        },
+        {
+          "pin": "b",
+          "expr": "(!D & !C & !B & !A) | (!D & !C & !B & A) | (!D & !C & B & !A) | (!D & !C & B & A) | (!D & C & !B & !A) | (!D & C & B & A) | (D & !C & !B & !A) | (D & !C & !B & A) | (D & !C & B & !A) | (D & C & !B & A)"
+        },
+        {
+          "pin": "c",
+          "expr": "(!D & !C & !B & !A) | (!D & !C & !B & A) | (!D & !C & B & A) | (!D & C & !B & !A) | (!D & C & !B & A) | (!D & C & B & !A) | (!D & C & B & A) | (D & !C & !B & !A) | (D & !C & !B & A) | (D & !C & B & !A) | (D & !C & B & A) | (D & C & !B & A)"
+        },
+        {
+          "pin": "d",
+          "expr": "(!D & !C & !B & !A) | (!D & !C & B & !A) | (!D & !C & B & A) | (!D & C & !B & A) | (!D & C & B & !A) | (D & !C & !B & !A) | (D & !C & !B & A) | (D & !C & B & A) | (D & C & !B & !A) | (D & C & !B & A) | (D & C & B & !A)"
+        },
+        {
+          "pin": "e",
+          "expr": "(!D & !C & !B & !A) | (!D & !C & B & !A) | (!D & C & B & !A) | (D & !C & !B & !A) | (D & !C & B & !A) | (D & !C & B & A) | (D & C & !B & !A) | (D & C & !B & A) | (D & C & B & !A) | (D & C & B & A)"
+        },
+        {
+          "pin": "f",
+          "expr": "(!D & !C & !B & !A) | (!D & C & !B & !A) | (!D & C & !B & A) | (!D & C & B & !A) | (D & !C & !B & !A) | (D & !C & !B & A) | (D & !C & B & !A) | (D & !C & B & A) | (D & C & !B & !A) | (D & C & B & !A) | (D & C & B & A)"
+        },
+        {
+          "pin": "g",
+          "expr": "(!D & !C & B & !A) | (!D & !C & B & A) | (!D & C & !B & !A) | (!D & C & !B & A) | (!D & C & B & !A) | (D & !C & !B & !A) | (D & !C & !B & A) | (D & !C & B & !A) | (D & !C & B & A) | (D & C & !B & A) | (D & C & B & !A) | (D & C & B & A)"
+        }
+      ],
+      "test": [
+        {
+          "name": "every digit",
+          "inputs": [
+            "D",
+            "C",
+            "B",
+            "A"
+          ],
+          "outputs": [
+            "a",
+            "b",
+            "c",
+            "d",
+            "e",
+            "f",
+            "g"
+          ],
+          "vectors": [
+            "0000 1111110",
+            "0001 0110000",
+            "0010 1101101",
+            "0011 1111001",
+            "0100 0110011",
+            "0101 1011011",
+            "0110 1011111",
+            "0111 1110000",
+            "1000 1111111",
+            "1001 1111011",
+            "1010 1110111",
+            "1011 0011111",
+            "1100 1001110",
+            "1101 0111101",
+            "1110 1001111",
+            "1111 1000111"
+          ]
+        }
+      ]
+    }
+  }
+}
