@@ -1,0 +1,3 @@
+# Source that is not ours: kept out of the language statistics, and out of
+# diffs in reviews.
+third-party/spike/** linguist-vendored

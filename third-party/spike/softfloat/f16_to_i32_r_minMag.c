@@ -1,0 +1,1 @@
+../berkeley-softfloat-3/source/f16_to_i32_r_minMag.c
