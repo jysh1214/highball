@@ -2,7 +2,7 @@
 
 | Path | What |
 |---|---|
-| `crates/highball-core` | The simulator: board, chip specs, netlist, engine, command protocol. Pure library; no I/O, threads or wall clock |
+| `crates/highball-core` | The simulator: board, chip specs, netlist, engine, circuit board layout, command protocol. Pure library; no I/O, threads or wall clock |
 | `crates/highball` | The `highball` binary: `serve`, `check`, `chip` |
 | `crates/highball-py` | The Python extension: one function, JSON in and out |
 | `python/highball` | The Python API, a thin wrapper over the protocol |
@@ -40,6 +40,12 @@ Chips are data all the way down: the built-in ones are
 [spec files](chip-specs.md) compiled into the binary, loaded the same way an
 imported spec is.
 
+The [circuit board](pcb.md) hangs off the same netlist. `pcb` takes the
+parts and which of their pads are joined, and nothing else: it places
+footprints and routes tracks as a pure function of that, which is why the
+board does not change when a wire is merely moved, and why the session can
+keep the last one it laid out.
+
 ## Time
 
 Simulated time has no connection to real time inside the core. It advances
@@ -53,4 +59,6 @@ changed.
 The page keeps almost no state of its own. It turns clicks into protocol
 commands and redraws whatever state the server pushes back; while something
 is being dragged it asks the server, with a dry run, whether the spot is
-allowed. So the placement rules exist once, in the core.
+allowed. So the placement rules exist once, in the core. The PCB view works
+the same way: the page draws the board that `pcb` returns and the live
+state on top of it, and lays out nothing itself.

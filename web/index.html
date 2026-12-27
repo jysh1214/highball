@@ -5,11 +5,17 @@
   <title>highball</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="board.css">
+  <link rel="stylesheet" href="pcb.css">
   <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body data-view="breadboard">
   <header id="toolbar">
     <span class="brand">highball</span>
+
+    <div class="group views" role="radiogroup" aria-label="View">
+      <button data-view="breadboard" title="The breadboard, where the circuit is built (B)">Breadboard</button>
+      <button data-view="pcb" title="A circuit board laid out from the same circuit (P)">PCB</button>
+    </div>
 
     <div class="group modes" role="radiogroup" aria-label="Mode">
       <button data-mode="component" title="Place, move and remove parts (C)">Component</button>
@@ -59,9 +65,11 @@
     <aside id="palette" aria-label="Parts"></aside>
     <section id="stage">
       <svg id="board" class="board" xmlns="http://www.w3.org/2000/svg"></svg>
+      <svg id="pcb" class="board pcb" xmlns="http://www.w3.org/2000/svg"></svg>
     </section>
     <aside id="inspector">
       <section id="selection"></section>
+      <section id="pcb-info"></section>
       <section id="diagnostics"></section>
       <section id="signals"></section>
     </aside>

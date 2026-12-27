@@ -60,10 +60,10 @@ h3 small { font-weight: normal; color: var(--muted); }
 .group { display: flex; align-items: center; gap: 4px; }
 .group.right { margin-left: auto; }
 
-.modes button { border-radius: 0; margin-left: -1px; }
-.modes button:first-child { border-radius: 5px 0 0 5px; margin-left: 0; }
-.modes button:last-child { border-radius: 0 5px 5px 0; }
-.modes button[aria-pressed="true"] {
+.modes button, .views button { border-radius: 0; margin-left: -1px; }
+.modes button:first-child, .views button:first-child { border-radius: 5px 0 0 5px; margin-left: 0; }
+.modes button:last-child, .views button:last-child { border-radius: 0 5px 5px 0; }
+.modes button[aria-pressed="true"], .views button[aria-pressed="true"] {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
@@ -198,7 +198,11 @@ input.ohms { width: 80px; padding: 1px 4px; }
 /* The drawing rules proper are in board.css. Here: how the board sits in the
    page, and the marks that belong to this viewer rather than to the board. */
 
-#board { display: block; width: 100%; height: auto; margin: 0 auto; touch-action: none; user-select: none; }
+#board, #pcb { display: block; width: 100%; height: auto; margin: 0 auto; touch-action: none; user-select: none; }
+/* One view at a time: the breadboard, or the circuit board made from it. */
+body[data-view="pcb"] #board, body[data-view="breadboard"] #pcb { display: none; }
+body[data-view="breadboard"] #pcb-info, body[data-view="pcb"] #selection { display: none; }
+body[data-view="pcb"] #palette { opacity: 0.45; pointer-events: none; }
 .layer-overlay, .layer-marks { pointer-events: none; }
 .hole.same-net { stroke: #f59f00; stroke-width: 2.5; }
 .hole.trouble { stroke: var(--high); stroke-width: 2; }
@@ -240,3 +244,20 @@ input.ohms { width: 80px; padding: 1px 4px; }
 #board[data-mode="interact"] .hole.lv-0, #board[data-mode="interact"] .chip-leg.lv-0 { fill: var(--low); }
 #board[data-mode="interact"] .hole.lv-x, #board[data-mode="interact"] .chip-leg.lv-x { fill: var(--unknown); }
 #board[data-mode="interact"] .hole.weak { fill-opacity: 0.55; }
+
+/* ---------------------------------------------------------------- circuit board */
+
+/* The board is laid out by the server and cannot be edited here, but the
+   circuit on it is live. */
+#pcb .pcb-hit { stroke: transparent; stroke-width: 9; pointer-events: stroke; }
+#pcb .layer-parts { pointer-events: none; }
+#pcb .pcb-part.kind-button, #pcb .pcb-part.kind-switch { pointer-events: auto; cursor: pointer; }
+#pcb .pcb-track.same-net { stroke: #ffd43b; }
+#pcb .pcb-pad.same-net { fill: #ffd43b; }
+/* A pad is found through its hole, too. */
+#pcb .pcb-rat, #pcb .pcb-drill { pointer-events: none; }
+#pcb .pcb-drill.lv-1 { fill: var(--high); }
+#pcb .pcb-drill.lv-0 { fill: var(--low); }
+#pcb .pcb-drill.lv-x { fill: var(--unknown); }
+#pcb .overcurrent .led-dome, #pcb .overcurrent .display-body { stroke: var(--high); stroke-width: 2.5; }
+#pcb-info .warning { color: var(--high); }

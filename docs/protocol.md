@@ -24,7 +24,7 @@ over HTTP, and what the browser sends over its WebSocket.
 
 | | Commands |
 |---|---|
-| Look | `state` `read` `netlist` `diagnostics` `library` `layout` `help` |
+| Look | `state` `read` `netlist` `diagnostics` `library` `layout` `pcb` `help` |
 | Edit | `place` `update` `remove` `connect` `undo` `redo` `define_chip` |
 | Project | `new` `load` `save` |
 | Stimulus | `drive` `clock` `press` `release` `set_switch` |

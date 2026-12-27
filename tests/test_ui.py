@@ -354,24 +354,28 @@ def test_a_display_shows_what_its_segments_are_driven_with(page):
     assert page.count("[data-part='DS1'] g[transform^='rotate(180']") == 1
 
 
-def test_exporting_a_picture_of_the_board(page):
+def export_as(page: Page, fmt: str, stem: str = "board") -> bytes:
+    """Choose an entry of the Export menu, as a person would, and return the
+    file the browser saved: `stem` is the project file's name, board.json."""
     browser = page.browser
     downloads = pathlib.Path(browser.downloads)
+    browser.js(
+        "const menu = document.querySelector('#export');"
+        "menu.value = arguments[0]; menu.dispatchEvent(new Event('change'));",
+        fmt,
+    )
+    target = downloads / f"{stem}.{fmt}"
+    deadline = time.monotonic() + 10
+    while not target.exists() or target.stat().st_size == 0 or list(downloads.glob("*.part")):
+        assert time.monotonic() < deadline, f"{target.name} was not downloaded"
+        time.sleep(0.05)
+    assert browser.js("return document.querySelector('#export').value;") == ""
+    return target.read_bytes()
 
+
+def test_exporting_a_picture_of_the_board(page):
     def export(fmt: str) -> bytes:
-        # Choose an entry of the Export menu, as a person would.
-        browser.js(
-            "const menu = document.querySelector('#export');"
-            "menu.value = arguments[0]; menu.dispatchEvent(new Event('change'));",
-            fmt,
-        )
-        target = downloads / f"board.{fmt}"  # named after the project file, board.json
-        deadline = time.monotonic() + 10
-        while not target.exists() or target.stat().st_size == 0 or list(downloads.glob("*.part")):
-            assert time.monotonic() < deadline, f"{target.name} was not downloaded"
-            time.sleep(0.05)
-        assert browser.js("return document.querySelector('#export').value;") == ""
-        return target.read_bytes()
+        return export_as(page, fmt)
 
     # Select a part and stay in Component mode, where wires are dimmed on
     # screen: none of that may end up in the picture.
@@ -480,3 +484,112 @@ def test_what_an_agent_does_appears_on_screen(page):
     assert page.count("[data-part='PWR1'].diag-error") == 1
     agent.undo()
     page.wait("!document.querySelector('#diagnostics li.sev-error')")
+
+
+def test_the_circuit_board_view(page):
+    browser = page.browser
+    assert page.style("#pcb", "display") == "none"
+    page.click(".views [data-view='pcb']")
+    page.wait("highball.pcb && document.querySelectorAll('#pcb .pcb-part').length === 8")
+    assert (page.style("#board", "display"), page.style("#pcb", "display")) == ("none", "block")
+    assert browser.js("return document.querySelector(\".views [data-view='pcb']\").getAttribute('aria-pressed');") == "true"
+
+    # What is drawn is the board the server laid out: the one a script gets.
+    board = page.session.pcb()
+    assert browser.js("return highball.pcb;") == board
+    assert board["stats"]["unrouted"] == 0
+    assert page.count("#pcb .pcb-part") == 8  # wires are not parts of a circuit board
+    assert page.count("#pcb .pcb-pad:not(.pcb-via)") == sum(len(part["pads"]) for part in board["parts"]) == 28
+    assert page.count("#pcb .pcb-via") == len(board["vias"])
+    assert page.count("#pcb .pcb-track") == len({(track["net"], track["layer"]) for track in board["tracks"]})
+    assert page.count("#pcb .pcb-rat") == 0
+    info = browser.js("return document.querySelector('#pcb-info').textContent;")
+    assert f"{board['width']} × {board['height']} mm" in info and "Every net is routed." in info
+
+    # Building is done on the breadboard: its modes and the palette are out
+    # of reach here.
+    assert browser.js("return [...document.querySelectorAll('.modes button')].every((b) => b.disabled);") is True
+    assert page.style("#palette", "pointerEvents") == "none"
+    assert page.style("#selection", "display") == "none"
+    assert "laid out from the circuit" in browser.js("return document.querySelector('#hint').textContent;")
+    browser.keys("w")  # a mode key does nothing
+    assert browser.js("return document.querySelector('#board').dataset.mode;") == "component"
+
+    # The circuit is as live here as it is there: the LED is on, and the
+    # two switches turn it off.
+    page.wait("document.querySelector(\"#pcb [data-part='LED1'] .led-dome.lit\")")
+    page.click("#pcb [data-part='SW1'] .button-cap")
+    page.wait("document.querySelector(\"#pcb [data-part='SW1'] .button-cap.down\")")
+    assert page.session.lit("LED1")
+    page.click("#pcb [data-part='SW2'] .button-cap")
+    page.wait("document.querySelector(\"#pcb [data-part='LED1'] .led-dome.off\")")
+    assert not page.session.lit("LED1")
+    # The hole of each pad shows the level on it: the gate's output is 0.
+    assert browser.js("return document.querySelector(\"#pcb [data-pad='U1.3']\").nextElementSibling.getAttribute('class');") == "pcb-drill lv-0"
+    assert browser.js("return document.querySelector(\"#pcb [data-pad='U1.14']\").nextElementSibling.getAttribute('class');") == "pcb-drill lv-1"
+    # Flipping a switch is not a change to the circuit: same board.
+    assert browser.js("return highball.pcb;") == board
+
+    # Pointing at copper picks out its net.
+    supply = next(net for net in board["nets"] if net["name"] == "VCC")
+    browser.move(*page.centre("#pcb [data-pad='U1.14']"))
+    page.wait(f"document.querySelectorAll('#pcb .pcb-pad.same-net').length === {len(supply['pads'])}")
+    assert page.count("#pcb .pcb-track.same-net") >= 1
+    assert browser.js("return document.querySelector('#hover').textContent;") == (
+        f"U1.14 · net VCC · 1 (supply) · {len(supply['pads'])} pads · {supply['length']} mm of track"
+    )
+    browser.move(*page.centre("#status"))
+    page.wait("document.querySelectorAll('#pcb .same-net').length === 0")
+
+    # The board follows the circuit: when an agent adds a part it is laid
+    # out again, and undoing that brings the very same board back.
+    page.session.place("led", anode="A1", cathode="A2")
+    page.wait("highball.pcb.stats.parts === 9 && document.querySelectorAll('#pcb .pcb-part').length === 9")
+    browser.keys("z", held=firefox.CONTROL)
+    page.wait("highball.pcb.stats.parts === 8 && document.querySelectorAll('#pcb .pcb-part').length === 8")
+    assert browser.js("return highball.pcb;") == board
+
+    # Back on the breadboard everything is as it was left, switches included.
+    browser.keys("b")
+    page.wait("document.body.dataset.view === 'breadboard'")
+    assert (page.style("#board", "display"), page.style("#pcb", "display")) == ("block", "none")
+    assert browser.js("return [...document.querySelectorAll('.modes button')].some((b) => b.disabled);") is False
+    assert (page.count("#board .part"), page.count("#board .wire")) == (8, 5)
+    assert page.count("#board .kind-switch .button-cap.down") == 2
+    assert page.style("#selection", "display") == "block"
+    browser.keys("w")
+    page.wait("document.querySelector('#board').dataset.mode === 'wire'")
+    browser.keys("p")
+    page.wait("document.body.dataset.view === 'pcb'")
+    assert page.count("#pcb .pcb-part") == 8
+
+
+def test_exporting_a_picture_of_the_circuit_board(page):
+    browser = page.browser
+    browser.keys("p")
+    page.wait("highball.pcb && document.querySelectorAll('#pcb .pcb-part').length === 8")
+    board = page.session.pcb()
+    # Point at a net first: the mark it leaves must not be in the picture.
+    browser.move(*page.centre("#pcb [data-pad='U1.14']"))
+    page.wait("document.querySelector('#pcb .pcb-pad.same-net')")
+
+    svg = export_as(page, "svg", "board-pcb")
+    root = ET.fromstring(svg)
+    ns = {"svg": "http://www.w3.org/2000/svg"}
+    assert root.get("class") == "board pcb" and root.get("id") is None
+    width, height = float(root.get("width")), float(root.get("height"))
+    scale = 24 / 2.54  # the breadboard's scale: 24 pixels to a tenth of an inch
+    assert abs(width - (board["width"] * scale + 24)) < 0.02 and abs(height - (board["height"] * scale + 24)) < 0.02
+    rules = root.find("svg:style", ns).text
+    assert ".pcb-track" in rules and ".led-dome" in rules and "#pcb" not in rules
+    classes = [node.get("class", "") for node in root.iter()]
+    assert sum("pcb-part" in c.split() for c in classes) == 8
+    assert sum("pcb-track" in c.split() for c in classes) == len({(t["net"], t["layer"]) for t in board["tracks"]})
+    assert any("led-dome" in c and "lit" in c.split() for c in classes)
+    # Nothing of the viewer: no hover mark, no pointer targets.
+    assert not any("same-net" in c.split() or "pcb-hit" in c.split() for c in classes)
+
+    png = export_as(page, "png", "board-pcb")
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert struct.unpack(">II", png[16:24]) == (round(width * 2), round(height * 2))
+    assert "Exported board-pcb.png." in page.toast()

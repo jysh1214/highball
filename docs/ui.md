@@ -15,6 +15,14 @@ the binary, which is what you want while changing the UI.
 The server holds one board. Every browser tab and every script attached to
 it sees the same board, live.
 
+## Views
+
+**Breadboard** and **PCB**, at the left of the toolbar, are two views of the
+one circuit. The breadboard is where it is built, and everything below
+about modes is about that view. The PCB view shows the circuit as a
+[circuit board](pcb.md), laid out automatically: nothing can be moved
+there, but buttons and switches work and LEDs light.
+
 ## Modes
 
 Three modes, so that a click never has two meanings:
@@ -50,6 +58,7 @@ orange for unknown, paler when the level is only weakly held.
 
 | Key | Does |
 |---|---|
+| `B` `P` | Breadboard view, PCB view |
 | `C` `W` `I` | Component, Wire, Interact mode |
 | `Space` | Run or pause the clock |
 | `Ctrl+Z`, `Ctrl+Shift+Z` | Undo, redo |
@@ -66,12 +75,14 @@ watch a gate delay. **New** starts an empty board of the size chosen next to
 it. **Import chip spec…** at the bottom of the palette adds a chip from a
 [spec file](chip-specs.md).
 
-**Export…** saves a picture of the board as SVG, PNG or JPEG, named after
-the project file. The picture is the board as it is right now (a lit LED is
-lit) but without anything that belongs to the editor: no dimming for the
-current mode, no level tints, no selection. The SVG is self-contained, and
-its parts and holes keep their ids (`data-part`, `data-hole`). PNG and JPEG
-are drawn at twice the on-screen size; JPEG gets a white background.
+**Export…** saves a picture of the view that is showing, the breadboard or
+the circuit board, as SVG, PNG or JPEG, named after the project file
+(`board.png`, and `board-pcb.png` for the circuit board). The picture is the
+board as it is right now (a lit LED is lit) but without anything that
+belongs to the editor: no dimming for the current mode, no level tints, no
+selection. The SVG is self-contained, and its parts and holes keep their ids
+(`data-part`, `data-hole`). PNG and JPEG are drawn at twice the on-screen
+size; JPEG gets a white background.
 Exporting is done by the page, so it is the one thing here that a script
 cannot do through the [protocol](protocol.md).
 
@@ -79,7 +90,9 @@ The right-hand panel shows:
 
 - **Selection**: the selected part and its parameters (a resistor's value,
   an LED's or wire's color). For a chip, every pin with its hole and live
-  level.
+  level. In the PCB view its place is taken by **Circuit board**: the
+  board's size, how much track and how many vias it took, and whether
+  everything could be routed.
 - **Diagnostics**: what is wrong with the circuit right now
   ([the list](simulation.md#diagnostics)). Click one to select the part it
   is about.

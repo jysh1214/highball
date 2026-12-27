@@ -3,6 +3,7 @@
 | Page | What is in it |
 |---|---|
 | [The browser UI](ui.md) | Starting the server, the three modes, keys, panels |
+| [The circuit board](pcb.md) | The PCB view: a board laid out automatically from the circuit |
 | [Python API](python.md) | Scripting a board, in-process or attached to a running server |
 | [How the simulation works](simulation.md) | Levels and strengths, time, diagnostics, what is not modelled |
 | [Command protocol](protocol.md) | The JSON commands that every client sends |
@@ -26,6 +27,8 @@
   an agent can do, and each sees what the other did.
 - **Chips are data.** A chip is a small TOML spec: pins, a boolean expression
   per output, and its own test vectors, which are run on import.
+- **A circuit board on demand.** The same circuit can be seen as a PCB,
+  placed and routed automatically, and just as live.
 
 ## Not there yet
 
@@ -33,3 +36,4 @@
 - Memories (RAM, ROM): a chip spec can hold a few dozen bits, not an array.
 - LEDs and diodes that conduct: two LEDs in series, or diode logic.
 - More than one board; a schematic view.
+- Adjusting the circuit board by hand, and files a manufacturer could use.

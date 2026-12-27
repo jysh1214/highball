@@ -10,9 +10,14 @@
 //   component  parts react (place, move, remove); wires fade out of the way
 //   wire       holes react (start and end wires); parts fade
 //   interact   the circuit reacts (buttons, switches, signal drivers)
+//
+// There are two views of the one circuit. The breadboard is where it is
+// built, and all of the above happens there. The circuit board is laid out
+// from it by the server: it cannot be edited, but it is just as live.
 
 import { connect } from "./api.js";
 import { exportBoard } from "./export.js";
+import { PcbView } from "./pcb.js";
 import { BoardView, LED_COLORS, P, WIRE_COLORS, dipHoles, formatOhms } from "./view.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -39,9 +44,12 @@ const HINTS = {
   component: "Pick a part on the left and click the board to place it. Drag a part to move it. R turns the selected chip around; Delete removes the selected part.",
   wire: "Click a hole, then another, to run a wire between them. Click a wire to select it; Delete removes it.",
   interact: "Press buttons and flip switches. Click a hole to drive it to 1, again for 0, again to let go. Shift-click for a 1 Hz clock.",
+  pcb: "A circuit board laid out from the circuit: press buttons, flip switches, point at copper to see its net. Edit on the Breadboard.",
 };
 
 const ui = {
+  /** @type {"breadboard" | "pcb"} which view of the circuit is showing */
+  view: "breadboard",
   mode: "component",
   /** @type {string | null} id of the selected part */
   selected: null,
@@ -60,6 +68,12 @@ const ui = {
 /** @type {any} */ let state = null;
 /** @type {any} */ let layout = null;
 /** @type {BoardView | null} */ let view = null;
+/** @type {PcbView | null} */ let pcbView = null;
+/** @type {any} the circuit board, as the server's `pcb` command returned it */
+let pcb = null;
+/** @type {number | null} the `version` of the state that `pcb` was laid out for */
+let pcbFor = null;
+let pcbSeq = 0;
 
 // --------------------------------------------------------------- helpers
 
@@ -150,19 +164,26 @@ function render() {
   $("#board").dataset.mode = ui.mode;
   $("#board").classList.toggle("placing", Boolean(ui.tool));
   view.update(state, ui);
+  if (ui.view === "pcb") pcbView?.update(state);
   renderToolbar();
   renderPaletteState();
   renderSelection();
+  renderPcbInfo();
   renderDiagnostics();
   renderSignals();
-  $("#hint").textContent = ui.tool
+  $("#hint").textContent = ui.view === "pcb" ? HINTS.pcb : ui.tool
     ? `Placing ${ui.tool.chip ?? ui.tool.kind}: ${packageOf(ui.tool.kind, ui.tool.chip) ? "click to drop it across the centre channel" : ui.tool.first ? "click the hole for the second lead" : "click the hole for the first lead"}. Esc cancels; Shift-click places several.`
     : HINTS[ui.mode];
 }
 
 function renderToolbar() {
+  for (const button of document.querySelectorAll(".views button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.view === ui.view));
+  }
+  // The modes are ways of editing the breadboard.
   for (const button of document.querySelectorAll(".modes button")) {
-    button.setAttribute("aria-pressed", String(button.dataset.mode === ui.mode));
+    button.setAttribute("aria-pressed", String(ui.view === "breadboard" && button.dataset.mode === ui.mode));
+    button.disabled = ui.view !== "breadboard";
   }
   $("#undo").disabled = !state.can_undo;
   $("#redo").disabled = !state.can_redo;
@@ -293,6 +314,37 @@ function renderSelection() {
   box.append(h("button", { class: "danger", onclick: () => send("remove", { id: part.id }) }, "Remove (Delete)"));
 }
 
+/** What the circuit board came to: its size and how much copper it took. */
+function renderPcbInfo() {
+  const box = $("#pcb-info");
+  box.replaceChildren(h("h2", {}, "Circuit board"));
+  if (ui.view !== "pcb") return;
+  if (!pcb) {
+    box.append(h("p", { class: "muted" }, "Laying out the board…"));
+    return;
+  }
+  const stats = pcb.stats;
+  if (stats.parts === 0) {
+    box.append(h("p", { class: "muted" }, "Nothing to lay out yet: put some parts on the breadboard first."));
+    return;
+  }
+  const rows = [
+    ["Size", `${pcb.width} × ${pcb.height} mm`],
+    ["Parts", stats.parts],
+    ["Nets", stats.nets],
+    ["Tracks", `${stats.track_length} mm, on two layers`],
+    ["Vias", stats.vias],
+  ];
+  box.append(h("table", { class: "fields" }, ...rows.map(([name, value]) => h("tr", {}, h("th", {}, name), h("td", {}, String(value))))));
+  if (stats.unrouted) {
+    const nets = [...new Set(pcb.unrouted.map((gap) => gap.net))].join(", ");
+    box.append(h("p", { class: "warning" },
+      `${stats.unrouted} connection${stats.unrouted === 1 ? "" : "s"} could not be routed (${nets}). The dashed lines show what is missing.`));
+  } else {
+    box.append(h("p", { class: "muted" }, "Every net is routed."));
+  }
+}
+
 function renderDiagnostics() {
   const box = $("#diagnostics");
   const serious = state.diagnostics.filter((d) => d.severity !== "info").length;
@@ -357,6 +409,59 @@ function showHover(hole) {
   const lead = state.parts.flatMap((part) => (part.pins ?? []).filter((pin) => pin.hole === hole).map((pin) => `${part.id}.${pin.name}`))[0];
   const level = net ? `${net.level}${net.strength === "weak" ? " (weak)" : net.strength === "supply" ? " (supply)" : ""}` : "Z";
   hover.textContent = [hole, lead, net ? `net ${net.name}` : "empty strip", level].filter(Boolean).join(" · ");
+}
+
+/** What is under the pointer on the circuit board: a pad, and its net. */
+function showPcbHover(event) {
+  const hover = $("#hover");
+  hover.classList.remove("error");
+  const node = event?.target.closest?.("[data-net], [data-pad]");
+  if (!node || !pcb || !state) {
+    hover.textContent = "";
+    return;
+  }
+  const name = node.dataset.net;
+  const net = state.nets.find((candidate) => candidate.name === name);
+  const laid = pcb.nets.find((candidate) => candidate.name === name);
+  const level = net ? `${net.level}${net.strength === "weak" ? " (weak)" : net.strength === "supply" ? " (supply)" : ""}` : name ? "Z" : null;
+  const copper = laid ? `${laid.pads.length} pads · ${laid.length} mm of track` : null;
+  hover.textContent = [node.dataset.pad, name ? `net ${name}` : "not connected", level, copper].filter(Boolean).join(" · ");
+}
+
+// --------------------------------------------------------------- views
+
+/** Ask the server for the circuit board of the circuit as it now stands. */
+async function refreshPcb() {
+  if (!state) return;
+  const seq = ++pcbSeq;
+  const version = state.version;
+  let board;
+  try {
+    board = await api.send("pcb");
+  } catch (error) {
+    if (seq === pcbSeq) toast(`Could not lay out the circuit board: ${error.message}`, "error");
+    return;
+  }
+  if (seq !== pcbSeq) return; // the circuit has changed again since
+  pcb = board;
+  pcbFor = version;
+  pcbView ??= new PcbView(/** @type {SVGSVGElement} */ ($("#pcb")));
+  pcbView.draw(board);
+  render();
+}
+
+/** Show the breadboard or the circuit board. */
+function setView(next) {
+  if (next === ui.view || (next !== "breadboard" && next !== "pcb")) return;
+  cancelGesture();
+  ui.view = next;
+  ui.selected = null;
+  document.body.dataset.view = next;
+  view?.highlightNet(null);
+  pcbView?.highlightNet(null);
+  $("#hover").textContent = "";
+  if (next === "pcb" && state && pcbFor !== state.version) refreshPcb();
+  render();
 }
 
 // --------------------------------------------------------------- modes and tools
@@ -641,6 +746,26 @@ function onPointerMove(event) {
   }
 }
 
+// On the circuit board only the circuit reacts: there is nothing to move.
+function onPcbPointerDown(event) {
+  if (!state || event.button !== 0) return;
+  event.preventDefault();
+  const node = event.target.closest?.("[data-part]");
+  const part = node ? partById(node.dataset.part) : null;
+  if (part?.kind === "button") {
+    ui.pressed = part.id;
+    send("press", { id: part.id });
+  } else if (part?.kind === "switch") {
+    send("set_switch", { id: part.id, closed: !part.state.closed });
+  }
+}
+
+function onPcbPointerMove(event) {
+  if (!pcbView) return;
+  pcbView.highlightNet(pcbView.netAt(event));
+  showPcbHover(event);
+}
+
 function onPointerUp() {
   if (ui.pressed) {
     send("release", { id: ui.pressed });
@@ -667,14 +792,20 @@ function onKeyDown(event) {
     return;
   }
   if (event.altKey) return;
+  if (key === "b" || key === "p") {
+    setView(key === "p" ? "pcb" : "breadboard");
+    return;
+  }
+  if (key === " ") {
+    event.preventDefault();
+    toggleRun();
+    return;
+  }
+  if (ui.view !== "breadboard") return; // the rest are for editing the breadboard
   switch (key) {
     case "c": setMode("component"); break;
     case "w": setMode("wire"); break;
     case "i": setMode("interact"); break;
-    case " ":
-      event.preventDefault();
-      toggleRun();
-      break;
     case "escape":
       cancelGesture();
       ui.selected = null;
@@ -724,13 +855,18 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
 }
 
-/** Save a picture of the board: "svg", "png" or "jpeg". */
+/** The drawing that is showing: the breadboard's, or the circuit board's. */
+const showing = () => /** @type {SVGSVGElement} */ ($(ui.view === "pcb" ? "#pcb" : "#board"));
+
+/** Save a picture of the view that is showing: "svg", "png" or "jpeg". */
 async function exportAs(format) {
   if (!view || !state) return;
-  // Named after the project file when there is one: board.json -> board.png.
-  const stem = state.file ? state.file.split("/").pop().replace(/\.json$/i, "") : "board";
+  // Named after the project file when there is one: board.json -> board.png,
+  // or board-pcb.png for the circuit board.
+  const project = state.file ? state.file.split("/").pop().replace(/\.json$/i, "") : "board";
+  const stem = ui.view === "pcb" ? `${project}-pcb` : project;
   try {
-    download(await exportBoard(/** @type {SVGSVGElement} */ ($("#board")), format), `${stem}.${format}`);
+    download(await exportBoard(showing(), format), `${stem}.${format}`);
     toast(`Exported ${stem}.${format}.`);
   } catch (error) {
     toast(`Could not export the board: ${error.message}`, "error");
@@ -794,6 +930,8 @@ async function applyState(next) {
   }
   const unknownChip = next.parts.some((part) => part.kind === "chip" && !ui.library.has(part.chip));
   if (ui.library.size === 0 || unknownChip) await loadLibrary();
+  // The circuit board follows the circuit: lay it out again after an edit.
+  if (ui.view === "pcb" && next.version !== pcbFor) refreshPcb();
   render();
 }
 
@@ -806,6 +944,9 @@ const api = connect({
     $("#time").textContent = shortTime(tick.time_ps);
   },
   onStatus: (connected) => {
+    // The server may come back with another circuit under the same version
+    // number: whatever board was laid out is no longer to be trusted.
+    if (!connected) pcbFor = null;
     const status = $("#status");
     status.className = connected ? "connected" : "disconnected";
     status.textContent = connected ? "" : "reconnecting…";
@@ -820,10 +961,20 @@ board.addEventListener("pointerleave", () => {
   view?.highlightNet(null);
   showHover(null);
 });
+const circuitBoard = $("#pcb");
+circuitBoard.addEventListener("pointerdown", onPcbPointerDown);
+circuitBoard.addEventListener("pointermove", onPcbPointerMove);
+circuitBoard.addEventListener("pointerleave", () => {
+  pcbView?.highlightNet(null);
+  showPcbHover(null);
+});
 window.addEventListener("pointerup", onPointerUp);
 window.addEventListener("pointercancel", onPointerUp);
 window.addEventListener("keydown", onKeyDown);
 
+for (const button of document.querySelectorAll(".views button")) {
+  button.addEventListener("click", () => setView(button.dataset.view));
+}
 for (const button of document.querySelectorAll(".modes button")) {
   button.addEventListener("click", () => setMode(button.dataset.mode));
 }
@@ -860,9 +1011,11 @@ Object.assign(window, {
     ui,
     api,
     setMode,
+    setView,
     startTool,
-    exportBoard: (format) => exportBoard(/** @type {SVGSVGElement} */ ($("#board")), format),
+    exportBoard: (format) => exportBoard(showing(), format),
     get state() { return state; },
     get view() { return view; },
+    get pcb() { return pcb; },
   },
 });

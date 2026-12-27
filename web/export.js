@@ -1,10 +1,11 @@
 // Pictures of the board: SVG, PNG or JPEG.
 //
-// An export is the drawing that is on screen, copied and made to stand on its
-// own. The drawing rules (board.css) are embedded in it, and everything that
-// belongs to the editor rather than to the board is left out: the current
-// mode's dimming and level tints, the selection, hover marks and previews.
-// What the circuit is doing stays in: a lit LED is lit in the picture.
+// An export is the drawing that is on screen (the breadboard, or the circuit
+// board), copied and made to stand on its own. The drawing rules (board.css
+// and pcb.css) are embedded in it, and everything that belongs to the editor
+// rather than to the board is left out: the current mode's dimming and level
+// tints, the selection, hover marks and previews. What the circuit is doing
+// stays in: a lit LED is lit in the picture.
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -25,9 +26,13 @@ let drawingRules = null;
 
 async function rules() {
   if (drawingRules === null) {
-    const response = await fetch("board.css");
-    if (!response.ok) throw new Error(`cannot load board.css (HTTP ${response.status})`);
-    drawingRules = await response.text();
+    const sheets = [];
+    for (const name of ["board.css", "pcb.css"]) {
+      const response = await fetch(name);
+      if (!response.ok) throw new Error(`cannot load ${name} (HTTP ${response.status})`);
+      sheets.push(await response.text());
+    }
+    drawingRules = sheets.join("\n");
   }
   return drawingRules;
 }
@@ -49,9 +54,9 @@ export async function boardSvg(svg, { background = null } = {}) {
   copy.setAttribute("viewBox", viewBox);
   copy.setAttribute("width", String(width));
   copy.setAttribute("height", String(height));
-  copy.setAttribute("class", "board");
+  copy.setAttribute("class", svg.classList.contains("pcb") ? "board pcb" : "board");
 
-  copy.querySelector(".layer-overlay")?.remove();
+  for (const node of copy.querySelectorAll(".layer-overlay, .layer-hits")) node.remove();
   for (const node of copy.querySelectorAll("[class]")) node.classList.remove(...EDITOR_CLASSES);
 
   const style = document.createElementNS(SVG_NS, "style");

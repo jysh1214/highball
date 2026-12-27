@@ -62,13 +62,29 @@ project to open in the browser:
 | Edit | `place` `wire` `connect` `update` `remove` `undo` `redo` `define_chip` |
 | Stimulus | `drive` `undrive` `clock` `press` `release` `set_switch` |
 | Time | `step` `settle` `reset`; properties `time`, `time_ps` |
-| Look | `read` `probe` `state` `part` `lit` `diagnostics` `netlist` `library` `layout` |
+| Look | `read` `probe` `state` `part` `lit` `diagnostics` `netlist` `library` `layout` `pcb` |
 | Waveforms | `watch` `unwatch` `trace` `vcd` |
 | Anything else | `command(cmd, **args)` sends a raw [protocol command](protocol.md) |
 
 `watch()` records a net. `trace()` returns the changes as
 `{name: [(time_ps, level), ...]}`, and `vcd()` writes them for GTKWave or
 Surfer.
+
+`pcb()` returns the circuit as a [circuit board](pcb.md), placed and routed:
+
+```python
+import highball as hb
+
+s = hb.Session()
+s.place("power", vcc="T+1", gnd="T-1")
+s.place("resistor", a="T+5", b="A10", ohms=330)
+s.place("led", anode="E10", cathode="T-10")
+board = s.pcb()
+print(board["width"], "x", board["height"], "mm,", board["stats"]["track_length"], "mm of track")
+assert board["unrouted"] == []            # every connection found a way
+for track in board["tracks"]:
+    print(track["net"], track["layer"], track["points"])
+```
 
 ## Working on the board in the browser
 

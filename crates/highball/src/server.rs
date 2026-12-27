@@ -66,9 +66,19 @@ const ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../../../web/board.css"),
     ),
     (
+        "pcb.css",
+        "text/css; charset=utf-8",
+        include_str!("../../../web/pcb.css"),
+    ),
+    (
         "export.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../web/export.js"),
+    ),
+    (
+        "pcb.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../web/pcb.js"),
     ),
     (
         "app.js",

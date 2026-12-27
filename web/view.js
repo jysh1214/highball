@@ -73,6 +73,48 @@ export function resistorBands(ohms) {
 }
 
 /**
+ * The seven bars and the decimal point of a display digit, centred a little
+ * left of (cx, cy) to leave room for the point. Bar a is the top one, then
+ * clockwise b c d e f, and g lies across the middle.
+ * @param {number} cx
+ * @param {number} cy
+ * @param {string} segments the lit segments, as the state gives them ("a b g")
+ * @param {string} colorName
+ * @returns {SVGGElement}
+ */
+export function drawDigit(cx, cy, segments, colorName) {
+  cx -= 0.15 * P;
+  const [w, hgt, t, gap] = [1.7 * P, 1.75 * P, 0.36 * P, 0.1 * P];
+  const across = (y) => ({ x: cx - w / 2 + gap, y: y - t / 2, width: w - 2 * gap, height: t });
+  const upright = (x, y) => ({ x: x - t / 2, y: y + gap, width: t, height: hgt - 2 * gap });
+  const bars = {
+    a: across(cy - hgt),
+    b: upright(cx + w / 2, cy - hgt),
+    c: upright(cx + w / 2, cy),
+    d: across(cy + hgt),
+    e: upright(cx - w / 2, cy),
+    f: upright(cx - w / 2, cy - hgt),
+    g: across(cy),
+  };
+  const lit = new Set((segments ?? "").split(" "));
+  const color = LED_COLORS[colorName] ?? LED_COLORS.red;
+  const digit = el("g");
+  for (const [name, bar] of Object.entries(bars)) {
+    const on = lit.has(name);
+    digit.append(el("rect", { class: `segment ${on ? "on" : "off"}`, ...bar, rx: t / 2, fill: on ? color : null }));
+  }
+  const point = lit.has("dp");
+  digit.append(el("circle", {
+    class: `segment ${point ? "on" : "off"}`,
+    cx: cx + w / 2 + 0.6 * P,
+    cy: cy + hgt,
+    r: 0.2 * P,
+    fill: point ? color : null,
+  }));
+  return digit;
+}
+
+/**
  * Where a DIP's pins would land, for drawing a preview while the pointer
  * moves. This mirrors the server's rule but is never used to decide whether
  * a placement is allowed: the server's dry run does that.
@@ -434,38 +476,10 @@ export class BoardView {
     const body = { x: left - 0.48 * P, y: top + 0.3 * P, width: right - left + 0.96 * P, height: bottom - top - 0.6 * P };
     g.append(el("rect", { class: "body display-body", ...body, rx: 4 }));
 
-    // The digit: bars a (top), then clockwise b c d e f, and g across the
-    // middle. Pin 1 is bottom left when the part is the right way up.
-    const cx = body.x + body.width / 2 - 0.15 * P;
-    const cy = body.y + body.height / 2;
-    const [w, hgt, t, gap] = [1.7 * P, 1.75 * P, 0.36 * P, 0.1 * P];
-    const across = (y) => ({ x: cx - w / 2 + gap, y: y - t / 2, width: w - 2 * gap, height: t });
-    const upright = (x, y) => ({ x: x - t / 2, y: y + gap, width: t, height: hgt - 2 * gap });
-    const bars = {
-      a: across(cy - hgt),
-      b: upright(cx + w / 2, cy - hgt),
-      c: upright(cx + w / 2, cy),
-      d: across(cy + hgt),
-      e: upright(cx - w / 2, cy),
-      f: upright(cx - w / 2, cy - hgt),
-      g: across(cy),
-    };
-    const lit = new Set((part.state?.segments ?? "").split(" "));
-    const color = LED_COLORS[part.color] ?? LED_COLORS.red;
-    const turned = points[0].y === top;
-    const digit = el("g", turned ? { transform: `rotate(180 ${body.x + body.width / 2} ${cy})` } : {});
-    for (const [name, bar] of Object.entries(bars)) {
-      const on = lit.has(name);
-      digit.append(el("rect", { class: `segment ${on ? "on" : "off"}`, ...bar, rx: t / 2, fill: on ? color : null }));
-    }
-    const point = lit.has("dp");
-    digit.append(el("circle", {
-      class: `segment ${point ? "on" : "off"}`,
-      cx: cx + w / 2 + 0.6 * P,
-      cy: cy + hgt,
-      r: 0.2 * P,
-      fill: point ? color : null,
-    }));
+    // The digit. Pin 1 is bottom left when the part is the right way up.
+    const centre = { x: body.x + body.width / 2, y: body.y + body.height / 2 };
+    const digit = drawDigit(centre.x, centre.y, part.state?.segments, part.color);
+    if (points[0].y === top) digit.setAttribute("transform", `rotate(180 ${centre.x} ${centre.y})`);
     g.append(digit);
     if (part.state?.overcurrent) g.classList.add("overcurrent");
     const shows = part.state?.shows;
