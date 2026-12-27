@@ -23,8 +23,10 @@ for d in s.diagnostics():                 # floating inputs, shorts, contention,
 s.save("board.json")
 ```
 
-`help(hb.Session)` documents every method. [`examples/nand_led.py`](../examples/nand_led.py)
-is a complete circuit.
+`help(hb.Session)` documents every method. Two complete circuits are in
+`examples/`: [`nand_led.py`](../examples/nand_led.py), a gate with two
+switches and an LED, and [`bcd_display.py`](../examples/bcd_display.py), four
+switches that set the digit on a seven-segment display.
 
 ## Things worth knowing
 

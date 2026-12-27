@@ -154,11 +154,31 @@ pub enum PartSpec {
     },
     /// A DIP chip. `at` is the hole of pin 1.
     Chip { chip: String, at: Hole },
+    /// A one-digit seven-segment LED display, common cathode. `at` is the
+    /// hole of pin 1; the package sits like a wide DIP.
+    SevenSegment {
+        at: Hole,
+        #[serde(default = "default_led_color")]
+        color: String,
+    },
 }
 
+/// Pin names of the seven-segment display, pin 1 first: the usual pinout of
+/// a 0.56" single digit. Both `com` pins are the common cathode.
+pub const DISPLAY_PINS: [&str; 10] = ["e", "d", "com", "c", "dp", "b", "a", "com2", "f", "g"];
+/// Row spacing of the display package, in hole pitches (0.6").
+pub const DISPLAY_WIDTH: u8 = 6;
+
 /// The kinds accepted by `place`, in palette order.
-pub const KINDS: [&str; 7] = [
-    "power", "chip", "resistor", "led", "button", "switch", "wire",
+pub const KINDS: [&str; 8] = [
+    "power",
+    "chip",
+    "resistor",
+    "led",
+    "seven_segment",
+    "button",
+    "switch",
+    "wire",
 ];
 
 impl PartSpec {
@@ -171,6 +191,7 @@ impl PartSpec {
             PartSpec::Switch { .. } => "switch",
             PartSpec::Power { .. } => "power",
             PartSpec::Chip { .. } => "chip",
+            PartSpec::SevenSegment { .. } => "seven_segment",
         }
     }
 
@@ -183,6 +204,7 @@ impl PartSpec {
             PartSpec::Button { .. } | PartSpec::Switch { .. } => "SW",
             PartSpec::Power { .. } => "PWR",
             PartSpec::Chip { .. } => "U",
+            PartSpec::SevenSegment { .. } => "DS",
         }
     }
 
@@ -197,7 +219,7 @@ impl PartSpec {
                 Some([("anode", *anode), ("cathode", *cathode)])
             }
             PartSpec::Power { vcc, gnd, .. } => Some([("vcc", *vcc), ("gnd", *gnd)]),
-            PartSpec::Chip { .. } => None,
+            PartSpec::Chip { .. } | PartSpec::SevenSegment { .. } => None,
         }
     }
 
@@ -210,7 +232,9 @@ impl PartSpec {
                     WIRE_COLORS.join(", ")
                 )
             }
-            PartSpec::Led { color, .. } if !LED_COLORS.contains(&color.as_str()) => {
+            PartSpec::Led { color, .. } | PartSpec::SevenSegment { color, .. }
+                if !LED_COLORS.contains(&color.as_str()) =>
+            {
                 bail!(
                     "bad_part",
                     "LED color {color:?} is not one of {}",
@@ -270,6 +294,24 @@ impl Part {
                 .map(|(i, hole)| Pin {
                     number: i + 1,
                     name: def.pin_name(i).to_string(),
+                    hole,
+                })
+                .collect();
+            return Ok(Placed {
+                pins,
+                blocked: footprint.blocked,
+            });
+        }
+        if let PartSpec::SevenSegment { at, .. } = &self.spec {
+            let footprint = dip_footprint(board, *at, DISPLAY_PINS.len(), DISPLAY_WIDTH)?;
+            let pins = footprint
+                .pins
+                .into_iter()
+                .zip(DISPLAY_PINS)
+                .enumerate()
+                .map(|(i, (hole, name))| Pin {
+                    number: i + 1,
+                    name: name.to_string(),
                     hole,
                 })
                 .collect();

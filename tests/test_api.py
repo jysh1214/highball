@@ -53,6 +53,24 @@ def test_truth_table(demo):
     assert [d["code"] for d in demo.diagnostics()] == ["unused_input"]
 
 
+def test_bcd_display_example_counts_from_0_to_9():
+    display = runpy.run_path(str(ROOT / "examples" / "bcd_display.py"))
+    s = hb.Session()
+    display["build"](s)
+    assert [display["show"](s, number) for number in range(10)] == list("0123456789")
+    # 6 is drawn the 74LS48 way, without its top bar.
+    display["show"](s, 6)
+    assert s.part("DS1")["state"] == {"segments": "c d e f g", "shows": "6", "overcurrent": False}
+    # Past 9 the decoder shows its own symbols, which are not digits; 15 is blank.
+    assert display["show"](s, 12) is None
+    assert display["show"](s, 15) == ""
+    # Nothing is wrong with the board: every input is tied or switched.
+    assert s.diagnostics() == []
+    display["show"](s, 0)
+    saved = json.loads((ROOT / "examples" / "bcd_display.json").read_text())
+    assert saved == s.save(), "re-run: python examples/bcd_display.py --save examples/bcd_display.json"
+
+
 def test_time_moves_only_when_asked(demo):
     demo.settle()
     assert demo.time == "9ns"

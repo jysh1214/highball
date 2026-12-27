@@ -22,7 +22,7 @@ use crate::board::{self, BoardKind, Hole, Rail, Strip};
 use crate::chip::{ChipDef, ChipSpec, Library, parse_spec_toml};
 use crate::error::{Result, bail, err};
 use crate::logic::{Signal, Value};
-use crate::netlist::{NetId, Netlist};
+use crate::netlist::{NetId, Netlist, SEGMENTS};
 use crate::project::{KINDS, LED_COLORS, Occupancy, Part, PartSpec, Project, WIRE_COLORS};
 use crate::sim::{DriverKind, Sim};
 use crate::time::{Dur, MS, Time, format_time, parse_frequency, period_of_hz};
@@ -75,7 +75,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "place",
-        "Add a part. Args: kind plus its fields, optional id, dry_run. Kinds: power {vcc, gnd}, chip {chip, at}, resistor {a, b, ohms}, led {anode, cathode, color}, button {a, b}, switch {a, b}, wire {from, to, color}. A chip name works as kind: {kind: \"74HC00\", at: \"F10\"}. With dry_run: true the placement is only checked.",
+        "Add a part. Args: kind plus its fields, optional id, dry_run. Kinds: power {vcc, gnd}, chip {chip, at}, resistor {a, b, ohms}, led {anode, cathode, color}, seven_segment {at, color}, button {a, b}, switch {a, b}, wire {from, to, color}. A chip name works as kind: {kind: \"74HC00\", at: \"F10\"}. With dry_run: true the placement is only checked.",
     ),
     (
         "update",
@@ -612,13 +612,26 @@ impl Session {
         let placed = part.placed(self.project.board, &self.library)?;
         let pin = pin.trim();
         let by_number = !pin.is_empty() && pin.bytes().all(|b| b.is_ascii_digit());
-        let found = placed.pins.iter().find(|candidate| {
-            if by_number {
-                pin.parse() == Ok(candidate.number)
-            } else {
-                candidate.name != "NC" && candidate.name.eq_ignore_ascii_case(pin)
-            }
-        });
+        // By name, an exact match wins over one that differs in case: a chip
+        // may well have both an input `A` and a segment output `a`.
+        let named = |exact: bool| {
+            placed.pins.iter().find(|candidate| {
+                candidate.name != "NC"
+                    && if exact {
+                        candidate.name == pin
+                    } else {
+                        candidate.name.eq_ignore_ascii_case(pin)
+                    }
+            })
+        };
+        let found = if by_number {
+            placed
+                .pins
+                .iter()
+                .find(|candidate| pin.parse() == Ok(candidate.number))
+        } else {
+            named(true).or_else(|| named(false))
+        };
         found.map(|pin| pin.hole).ok_or_else(|| {
             let names: Vec<&str> = placed.pins.iter().map(|p| p.name.as_str()).collect();
             err!(
@@ -908,6 +921,22 @@ impl Session {
                 .sim
                 .chip_powered(&part.id)
                 .map(|powered| json!({ "powered": powered })),
+            PartSpec::SevenSegment { .. } => {
+                self.sim.display(&part.id).map(|(lit, overcurrent)| {
+                    let segments: String = SEGMENTS
+                        .iter()
+                        .zip(lit)
+                        .filter(|(_, on)| *on)
+                        .map(|(name, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    json!({
+                        "segments": segments,
+                        "shows": shown(&lit),
+                        "overcurrent": overcurrent,
+                    })
+                })
+            }
             _ => None,
         };
         if let Some(state) = state {
@@ -1328,6 +1357,32 @@ impl Session {
         };
         envelope(reply).to_string()
     }
+}
+
+/// The character a seven-segment display is showing, if its lit segments
+/// (a to g; the decimal point is ignored) form one: a digit, or `""` when it
+/// is blank. Both ways of drawing 6 and 9, with and without the tail, count.
+fn shown(lit: &[bool; 8]) -> Option<&'static str> {
+    let pattern: String = SEGMENTS[..7]
+        .iter()
+        .zip(lit)
+        .filter(|(_, on)| **on)
+        .map(|(name, _)| *name)
+        .collect();
+    Some(match pattern.as_str() {
+        "" => "",
+        "abcdef" => "0",
+        "bc" => "1",
+        "abdeg" => "2",
+        "abcdg" => "3",
+        "bcfg" => "4",
+        "acdfg" => "5",
+        "acdefg" | "cdefg" => "6",
+        "abc" => "7",
+        "abcdefg" => "8",
+        "abcdfg" | "abcfg" => "9",
+        _ => return None,
+    })
 }
 
 /// Store chips under their real part number, whatever alias was typed.

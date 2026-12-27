@@ -43,8 +43,8 @@ An imported chip is embedded in the [project file](project-files.md), so the
 file stays self-contained. The built-in chips in
 [`crates/highball-core/chips`](../crates/highball-core/chips) are written in
 this same format and make good examples: gates (74HC00, 02, 04, 08, 32, 86),
-open-drain outputs (74HC03), tri-state outputs (74HC125) and a decoder
-(74HC138).
+open-drain outputs (74HC03), tri-state outputs (74HC125), a 3-to-8 decoder
+(74HC138) and a BCD to seven-segment decoder (74LS48).
 
 ## Fields
 

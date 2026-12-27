@@ -96,7 +96,7 @@ def test_the_board_is_drawn(page):
     assert page.count("#board .hole") == 400
     assert page.count("#board .part") == 8  # U1, PWR1, 2 switches, 3 resistors, LED
     assert page.count("#board .wire") == 5
-    assert page.count("#palette .palette-item.chip") == 9
+    assert page.count("#palette .palette-item.chip") == 10
     assert page.browser.js("return document.title;") == "board.json · highball"
     # The clock is running, so the circuit has settled on its own: LED on.
     page.wait("document.querySelector('[data-part=LED1] .led-dome.lit')")
@@ -325,6 +325,30 @@ def test_interacting_with_the_live_circuit(page):
     x, y = page.centre("[data-part='U1'] .chip-body")
     page.browser.drag((x, y), (x + 60, y))
     assert page.part("U1")["at"] == "F10"
+
+
+def test_a_display_shows_what_its_segments_are_driven_with(page):
+    # From the palette it drops like a wide chip, centred under the pointer.
+    page.click("[data-kind='seven_segment']")
+    page.browser.move(*page.hole("H26"))
+    page.wait("document.querySelector('.ghost.valid .ghost-body')")
+    page.click_hole("H26")
+    assert page.wait_part("DS1")["at"] == "H24"
+    assert page.count("[data-part='DS1'] .segment.on") == 0
+
+    # Ground the common cathode through a resistor and light segments b and c.
+    page.session.place("resistor", a="J26", b="B-22", ohms=220)
+    page.session.drive("DS1.b", 1)
+    page.session.drive("DS1.c", 1)
+    page.wait("document.querySelectorAll(\"[data-part='DS1'] .segment.on\").length === 2")
+    assert page.part("DS1")["state"]["shows"] == "1"
+    panel = page.browser.js("return document.querySelector('#selection').textContent;")
+    assert "DS1" in panel and "Shows1" in panel and "Litb c" in panel
+
+    # R turns it around, like a chip; the digit turns with it.
+    page.browser.keys("r")
+    page.wait("highball.state.parts.find((part) => part.id === 'DS1').at === 'D28'")
+    assert page.count("[data-part='DS1'] g[transform^='rotate(180']") == 1
 
 
 def test_keyboard_and_toolbar(page):

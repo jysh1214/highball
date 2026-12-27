@@ -117,6 +117,11 @@ enum Runtime {
         lit: bool,
         overcurrent: bool,
     },
+    Display {
+        /// Which segments are lit, in the order of `netlist::SEGMENTS`.
+        lit: [bool; 8],
+        overcurrent: bool,
+    },
     Passive,
 }
 
@@ -370,6 +375,10 @@ impl Sim {
                     lit: false,
                     overcurrent: false,
                 },
+                (Element::Display { .. }, _) => Runtime::Display {
+                    lit: [false; 8],
+                    overcurrent: false,
+                },
                 _ => Runtime::Passive,
             })
             .collect();
@@ -429,6 +438,15 @@ impl Sim {
     pub fn switch_closed(&self, id: &str) -> Option<bool> {
         match self.runtime.get(*self.index.get(id)?)? {
             Runtime::Switch { closed } => Some(*closed),
+            _ => None,
+        }
+    }
+
+    /// Which segments of a display are lit (in the order of
+    /// `netlist::SEGMENTS`), and whether any is lit without a resistor.
+    pub fn display(&self, id: &str) -> Option<([bool; 8], bool)> {
+        match self.runtime.get(*self.index.get(id)?)? {
+            Runtime::Display { lit, overcurrent } => Some((*lit, *overcurrent)),
             _ => None,
         }
     }
@@ -827,18 +845,46 @@ impl Sim {
     fn refresh_leds(&mut self) -> bool {
         let mut changed = false;
         for (element, runtime) in self.netlist.elements.iter().zip(&mut self.runtime) {
-            if let (Element::Led { anode, cathode, .. }, Runtime::Led { lit, overcurrent }) =
-                (element, runtime)
-            {
-                let (anode, cathode) = (self.signals[*anode], self.signals[*cathode]);
-                let now_lit = anode.is_high() && cathode.is_low();
-                // Lit with nothing but hard sources on both sides: there is
-                // no resistor anywhere in the path to limit the current.
-                let now_over = now_lit && is_hard(anode) && is_hard(cathode);
-                if (*lit, *overcurrent) != (now_lit, now_over) {
-                    (*lit, *overcurrent) = (now_lit, now_over);
-                    changed = true;
+            match (element, runtime) {
+                (Element::Led { anode, cathode, .. }, Runtime::Led { lit, overcurrent }) => {
+                    let (anode, cathode) = (self.signals[*anode], self.signals[*cathode]);
+                    let now_lit = anode.is_high() && cathode.is_low();
+                    // Lit with nothing but hard sources on both sides: there
+                    // is no resistor anywhere in the path to limit the current.
+                    let now_over = now_lit && is_hard(anode) && is_hard(cathode);
+                    if (*lit, *overcurrent) != (now_lit, now_over) {
+                        (*lit, *overcurrent) = (now_lit, now_over);
+                        changed = true;
+                    }
                 }
+                (
+                    Element::Display {
+                        segments, commons, ..
+                    },
+                    Runtime::Display { lit, overcurrent },
+                ) => {
+                    // The two common pins are one cathode inside the part:
+                    // grounding either is enough. Take the harder of the two.
+                    let cathode = commons
+                        .iter()
+                        .map(|&net| self.signals[net])
+                        .filter(|signal| signal.is_low())
+                        .max_by_key(|signal| signal.strength);
+                    let mut now_lit = [false; 8];
+                    let mut now_over = false;
+                    if let Some(cathode) = cathode {
+                        for (segment, &net) in segments.iter().enumerate() {
+                            let anode = self.signals[net];
+                            now_lit[segment] = anode.is_high();
+                            now_over |= now_lit[segment] && is_hard(anode) && is_hard(cathode);
+                        }
+                    }
+                    if (*lit, *overcurrent) != (now_lit, now_over) {
+                        (*lit, *overcurrent) = (now_lit, now_over);
+                        changed = true;
+                    }
+                }
+                _ => {}
             }
         }
         changed
@@ -1191,6 +1237,22 @@ impl Sim {
                         message: format!(
                             "{id} is lit with no resistor anywhere in its path; a real LED would \
                              burn out"
+                        ),
+                        parts: vec![id.clone()],
+                        nets: Vec::new(),
+                    });
+                }
+                (
+                    Element::Display { id, .. },
+                    Runtime::Display {
+                        overcurrent: true, ..
+                    },
+                ) => {
+                    found.push(Diagnostic {
+                        severity: Severity::Warning,
+                        code: "led_overcurrent",
+                        message: format!(
+                            "{id} has segments lit with no resistor anywhere in their path; a                              real display would burn out"
                         ),
                         parts: vec![id.clone()],
                         nets: Vec::new(),

@@ -53,6 +53,7 @@ a chip body.
 | `chip` | `chip` (part number), `at` (the hole of pin 1) |
 | `resistor` | `a`, `b`, `ohms` (default 1000) |
 | `led` | `anode`, `cathode`, `color`: red, green, yellow, blue, white, orange |
+| `seven_segment` | `at` (the hole of pin 1), `color` as for an LED. One digit, common cathode; sits like a 0.6" wide chip, e.g. with pin 1 in row H |
 | `button` | `a`, `b`. Momentary: closed only while held |
 | `switch` | `a`, `b`, `closed`. A toggle; its position is saved |
 | `wire` | `from`, `to`, `color`: red, black, yellow, green, blue, orange, white, purple, brown, gray |
@@ -61,7 +62,12 @@ A chip straddles the centre channel. With pin 1 in row F the notch points
 left and the pins count rightwards along row F, then back along row E. With
 pin 1 in row E the chip is turned around.
 
+The display's pins are named `a` to `g` and `dp` for the segments, and `com`
+and `com2` for the cathode; grounding either one is enough. Its live state
+says which segments are lit and which digit that makes.
+
 Ids are a letter followed by letters, digits or `_`. When a part is placed
-without one it gets the next free `U1`, `R1`, `LED1`, `SW1`, `PWR1` or `W1`.
+without one it gets the next free `U1`, `R1`, `LED1`, `DS1`, `SW1`, `PWR1`
+or `W1`.
 
 An unknown key anywhere in the file is an error.

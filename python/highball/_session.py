@@ -174,6 +174,8 @@ class Session:
           in row F so the chip straddles the centre channel)
         * ``"resistor"``: ``a``, ``b``, ``ohms``
         * ``"led"``: ``anode``, ``cathode``, ``color``
+        * ``"seven_segment"``: ``at`` (pin 1; a 0.6" wide package, so e.g.
+          row H), ``color``. Pins ``a``-``g``, ``dp``, ``com``, ``com2``
         * ``"button"`` (momentary) and ``"switch"`` (toggle): ``a``, ``b``
         * ``"wire"``: ``from_``, ``to``, ``color`` (or use :meth:`wire`)
 

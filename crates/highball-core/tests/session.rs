@@ -987,3 +987,114 @@ fn dry_runs_check_without_changing_anything() {
     assert_eq!(ok(&mut s, json!({"cmd": "state"})), before);
     assert_eq!(fails(&mut s, json!({"cmd": "redo"})), "nothing_to_redo");
 }
+
+#[test]
+fn seven_segment_display_lights_the_segments_that_are_driven() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        &[
+            json!({"cmd": "place", "kind": "power", "vcc": "T+1", "gnd": "T-1"}),
+            // Pin 1 in row H: a 0.6" package, so the other row of pins is D.
+            json!({"cmd": "place", "kind": "seven_segment", "at": "H10"}),
+            // One resistor on the common cathode limits every segment.
+            json!({"cmd": "place", "kind": "resistor", "a": "J12", "b": "B-12", "ohms": 220}),
+            json!({"cmd": "connect", "a": "T-", "b": "B-"}),
+        ],
+    );
+    let display = part(&mut s, "DS1");
+    let holes: Vec<&str> = display["pins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["hole"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        holes,
+        [
+            "H10", "H11", "H12", "H13", "H14", "D14", "D13", "D12", "D11", "D10"
+        ]
+    );
+    assert_eq!(display["pins"][6]["name"], "a");
+    assert_eq!(
+        display["state"],
+        json!({"segments": "", "shows": "", "overcurrent": false})
+    );
+    // Holes under the body cannot be used.
+    assert_eq!(
+        fails(
+            &mut s,
+            json!({"cmd": "place", "kind": "led", "anode": "F12", "cathode": "A1"})
+        ),
+        "hole_blocked"
+    );
+
+    // Drive segments b and c: a "1".
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "DS1.b", "value": 1}),
+    );
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "DS1.c", "value": 1}),
+    );
+    assert_eq!(
+        part(&mut s, "DS1")["state"],
+        json!({"segments": "b c", "shows": "1", "overcurrent": false})
+    );
+    // Add a, d, e and g: an "8" without its f bar is no digit at all.
+    for segment in ["a", "d", "e", "g"] {
+        ok(
+            &mut s,
+            json!({"cmd": "drive", "target": format!("DS1.{segment}"), "value": 1}),
+        );
+    }
+    assert_eq!(part(&mut s, "DS1")["state"]["shows"], Json::Null);
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "DS1.f", "value": 1}),
+    );
+    assert_eq!(part(&mut s, "DS1")["state"]["shows"], "8");
+    assert_eq!(part(&mut s, "DS1")["state"]["segments"], "a b c d e f g");
+    assert_eq!(codes(&mut s), Vec::<String>::new());
+
+    // Ground the second common pin directly: now nothing limits the current.
+    ok(
+        &mut s,
+        json!({"cmd": "place", "kind": "wire", "from": "A12", "to": "T-12"}),
+    );
+    assert_eq!(part(&mut s, "DS1")["state"]["overcurrent"], true);
+    assert_eq!(codes(&mut s), ["led_overcurrent"]);
+
+    // It saves and loads like any other part. Like a wide chip it has to
+    // straddle the channel: pin 1 in row J would leave no row for the far side.
+    let saved = ok(&mut s, json!({"cmd": "save"}));
+    assert_eq!(
+        saved["project"]["parts"][1],
+        json!({"id": "DS1", "kind": "seven_segment", "at": "H10", "color": "red"})
+    );
+    assert_eq!(
+        fails(
+            &mut s,
+            json!({"cmd": "place", "kind": "seven_segment", "at": "J20"})
+        ),
+        "bad_placement"
+    );
+}
+
+#[test]
+fn pins_named_alike_in_different_case_are_told_apart() {
+    let mut s = Session::default();
+    ok(&mut s, json!({"cmd": "place", "kind": "7448", "at": "F5"}));
+    let read = |s: &mut Session, target: &str| {
+        ok(s, json!({"cmd": "read", "target": target}))["hole"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(part(&mut s, "U1")["chip"], "74LS48");
+    assert_eq!(read(&mut s, "U1.A"), "F11"); // pin 7, the least significant input
+    assert_eq!(read(&mut s, "U1.a"), "E8"); // pin 13, the top segment
+    assert_eq!(read(&mut s, "U1.RBI_n"), "F9");
+    assert_eq!(read(&mut s, "u1.rbi_n"), "F9"); // no exact match: case is ignored
+}

@@ -485,10 +485,14 @@ impl ChipDef {
             let number: usize = text.parse().ok()?;
             return (1..=self.pin_count).contains(&number).then(|| number - 1);
         }
-        self.spec
-            .pins
-            .iter()
-            .position(|pin| pin != "NC" && pin.eq_ignore_ascii_case(text))
+        let named = |matches: &dyn Fn(&str) -> bool| {
+            self.spec
+                .pins
+                .iter()
+                .position(|pin| pin != "NC" && matches(pin))
+        };
+        // An exact match wins over one that differs only in case.
+        named(&|pin| pin == text).or_else(|| named(&|pin| pin.eq_ignore_ascii_case(text)))
     }
 
     pub fn test_count(&self) -> usize {
@@ -577,6 +581,7 @@ const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("74HC86", include_str!("../chips/74HC86.toml")),
     ("74HC125", include_str!("../chips/74HC125.toml")),
     ("74HC138", include_str!("../chips/74HC138.toml")),
+    ("74LS48", include_str!("../chips/74LS48.toml")),
 ];
 
 fn builtin() -> &'static BTreeMap<String, Arc<ChipDef>> {
@@ -805,6 +810,16 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, BUILTIN_SPECS.len());
+    }
+
+    #[test]
+    fn pin_names_that_differ_only_in_case_stay_distinct() {
+        // The 74LS48 has BCD inputs A-D and segment outputs a-g.
+        let library = Library::default();
+        let decoder = library.get("7448").unwrap();
+        assert_eq!(decoder.find_pin("A"), Some(6));
+        assert_eq!(decoder.find_pin("a"), Some(12));
+        assert_eq!(decoder.find_pin("lt_n"), Some(2));
     }
 
     #[test]

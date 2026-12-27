@@ -29,6 +29,7 @@ const BASIC_PARTS = [
   ["power", "Power supply", "5 V and ground, one lead each"],
   ["resistor", "Resistor", "1 kΩ; change the value after placing"],
   ["led", "LED", "First click is the anode (+)"],
+  ["seven_segment", "7-segment display", "One digit, common cathode"],
   ["button", "Push button", "Closed only while held"],
   ["switch", "Toggle switch", "Stays where you put it"],
 ];
@@ -154,7 +155,7 @@ function render() {
   renderDiagnostics();
   renderSignals();
   $("#hint").textContent = ui.tool
-    ? `Placing ${ui.tool.chip ?? ui.tool.kind}: ${ui.tool.kind === "chip" ? "click to drop it across the centre channel" : ui.tool.first ? "click the hole for the second lead" : "click the hole for the first lead"}. Esc cancels; Shift-click places several.`
+    ? `Placing ${ui.tool.chip ?? ui.tool.kind}: ${packageOf(ui.tool.kind, ui.tool.chip) ? "click to drop it across the centre channel" : ui.tool.first ? "click the hole for the second lead" : "click the hole for the first lead"}. Esc cancels; Shift-click places several.`
     : HINTS[ui.mode];
 }
 
@@ -267,10 +268,18 @@ function renderSelection() {
       row("Power", part.state.powered ? "on" : "not powered");
       break;
     }
+    case "seven_segment": {
+      const shows = part.state.shows;
+      row("Pin 1", part.at);
+      row("Color", swatches(LED_COLORS, part.color, (color) => update({ color })));
+      row("Shows", shows === null ? "not a digit" : shows === "" ? "nothing" : shows);
+      row("Lit", part.state.segments || "none");
+      break;
+    }
   }
   box.append(h("h3", {}, `${part.id} `, h("small", {}, part.kind)), h("table", { class: "fields" }, ...rows));
 
-  if (part.kind === "chip") {
+  if (packageOf(part.kind, part.chip)) {
     box.append(
       h("table", { class: "pins" },
         h("tr", {}, h("th", {}, "Pin"), h("th", {}, "Name"), h("th", {}, "Hole"), h("th", {}, "Level")),
@@ -379,25 +388,44 @@ function startTool(tool) {
   render();
 }
 
-/** Pin-1 hole for a chip dropped with its middle under the pointer. */
-function chipAnchor(event, chip) {
+/** A seven-segment display sits like a 10-pin, 0.6" wide DIP. */
+const DISPLAY_PACKAGE = { pins: 10, width: 6 };
+
+/**
+ * The DIP-shaped package of a chip or a display: its pin count and its row
+ * spacing in hole pitches. Null for two-lead parts.
+ */
+function packageOf(kind, chipName) {
+  if (kind === "seven_segment") return DISPLAY_PACKAGE;
+  if (kind !== "chip") return null;
+  const chip = ui.library.get(chipName);
+  return chip ? { pins: chip.pins.length, width: chip.width } : null;
+}
+
+/** The `place` arguments for dropping a DIP-shaped part with pin 1 in `at`. */
+function dipPlacement(tool, at) {
+  return tool.kind === "chip" ? { kind: "chip", chip: tool.chip, at } : { kind: tool.kind, at };
+}
+
+/** Pin-1 hole for a DIP dropped with its middle under the pointer. */
+function chipAnchor(event, pack) {
   // Pin 1 goes in the lower block; a 0.3" package has only row F to offer.
-  const rows = chip.width === 3 ? ["F"] : ["F", "G", "H", "I"];
+  const rows = pack.width === 3 ? ["F"] : ["F", "G", "H", "I"];
   const under = view.holeAt(event, Infinity, (id) => rows.includes(id[0]) && /^[A-J]\d+$/.test(id));
   if (!under) return null;
-  const half = chip.pins.length / 2;
+  const half = pack.pins / 2;
   const column = clamp(Number(under.slice(1)) - Math.floor((half - 1) / 2), 1, layout.cols - half + 1);
   return `${under[0]}${column}`;
 }
 
 function moveTool(event) {
   const tool = ui.tool;
-  if (tool.kind === "chip") {
-    const chip = ui.library.get(tool.chip);
-    const at = chipAnchor(event, chip);
+  const pack = packageOf(tool.kind, tool.chip);
+  if (pack) {
+    const at = chipAnchor(event, pack);
     if (!at) return;
-    const holes = dipHoles(layout, at, chip.pins.length, chip.width) ?? [at];
-    preview("place", { kind: "chip", chip: tool.chip, at }, { kind: "chip", holes });
+    const holes = dipHoles(layout, at, pack.pins, pack.width) ?? [at];
+    preview("place", dipPlacement(tool, at), { kind: "chip", holes });
     return;
   }
   const hole = view.holeAt(event);
@@ -416,10 +444,11 @@ function moveTool(event) {
 async function clickTool(event) {
   const tool = ui.tool;
   let args;
-  if (tool.kind === "chip") {
-    const at = chipAnchor(event, ui.library.get(tool.chip));
+  const pack = packageOf(tool.kind, tool.chip);
+  if (pack) {
+    const at = chipAnchor(event, pack);
     if (!at) return;
-    args = { kind: "chip", chip: tool.chip, at };
+    args = dipPlacement(tool, at);
   } else {
     const hole = view.holeAt(event);
     const [first, second] = LEADS[tool.kind];
@@ -474,15 +503,15 @@ function moveDrag(event) {
   let args;
   let holes;
 
-  if (part.kind === "chip") {
-    const chip = ui.library.get(part.chip);
-    const half = chip.pins.length / 2;
+  const pack = packageOf(part.kind, part.chip);
+  if (pack) {
+    const half = pack.pins / 2;
     const row = part.at[0];
     // Pins count rightwards from pin 1 in the lower block, leftwards in the upper.
     const [low, high] = "FGHIJ".includes(row) ? [1, layout.cols - half + 1] : [half, layout.cols];
     const column = clamp(Number(part.at.slice(1)) + Math.round(dx / P), low, high);
     args = { at: `${row}${column}` };
-    holes = dipHoles(layout, args.at, chip.pins.length, chip.width) ?? [];
+    holes = dipHoles(layout, args.at, pack.pins, pack.width) ?? [];
     if (args.at === part.at) args = null;
   } else {
     const leads = LEADS[part.kind];
@@ -502,7 +531,7 @@ function moveDrag(event) {
     clearGhost();
     return;
   }
-  preview("update", { id: part.id, ...args }, { kind: part.kind, holes });
+  preview("update", { id: part.id, ...args }, { kind: pack ? "chip" : part.kind, holes });
 }
 
 async function endDrag() {
@@ -653,7 +682,7 @@ function onKeyDown(event) {
     case "r": {
       // Half a turn: pin 1 goes where the first pin of the other row was.
       const part = partById(ui.selected);
-      if (ui.mode === "component" && part?.kind === "chip") {
+      if (ui.mode === "component" && part && packageOf(part.kind, part.chip)) {
         send("update", { id: part.id, at: part.pins[part.pins.length / 2].hole });
       }
       break;

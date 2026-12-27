@@ -300,7 +300,8 @@ export class BoardView {
     const parts = [];
     const wires = [];
     // Chips first, so that the smaller parts are drawn over them.
-    const ordered = [...state.parts].sort((a, b) => (b.kind === "chip") - (a.kind === "chip"));
+    const big = (part) => part.kind === "chip" || part.kind === "seven_segment";
+    const ordered = [...state.parts].sort((a, b) => big(b) - big(a));
     for (const part of ordered) {
       const node = this.drawPart(part, ui.library);
       if (!node) continue;
@@ -328,6 +329,7 @@ export class BoardView {
     switch (part.kind) {
       case "wire": return this.drawWire(part);
       case "chip": return this.drawChip(part);
+      case "seven_segment": return this.drawDisplay(part);
       case "resistor": return this.drawResistor(part);
       case "led": return this.drawLed(part);
       case "button":
@@ -401,6 +403,70 @@ export class BoardView {
     g.append(el("text", { class: "chip-name", x: centre, y: middle - 0.08 * P }, part.chip));
     g.append(el("text", { class: "chip-id", x: centre, y: middle + 0.62 * P }, part.id));
     if (part.state && !part.state.powered) g.classList.add("unpowered");
+    return g;
+  }
+
+  /** A seven-segment display: a body like a wide chip, with the digit on it. */
+  drawDisplay(part) {
+    const points = part.pins.map((pin) => this.pos(pin.hole));
+    if (points.some((point) => !point)) return null;
+    const xs = points.map((point) => point.x);
+    const ys = points.map((point) => point.y);
+    const [left, right] = [Math.min(...xs), Math.max(...xs)];
+    const [top, bottom] = [Math.min(...ys), Math.max(...ys)];
+    const g = el("g");
+    for (const [index, point] of points.entries()) {
+      const pin = part.pins[index];
+      const leg = el("rect", {
+        class: "chip-leg",
+        x: point.x - 0.16 * P,
+        y: point.y === top ? point.y - 0.2 * P : point.y - 0.34 * P,
+        width: 0.32 * P,
+        height: 0.54 * P,
+        rx: 2,
+      });
+      leg.append(el("title", {}, `${part.id}.${pin.n} ${pin.name} (${pin.hole})`));
+      g.append(leg);
+    }
+    const body = { x: left - 0.48 * P, y: top + 0.3 * P, width: right - left + 0.96 * P, height: bottom - top - 0.6 * P };
+    g.append(el("rect", { class: "body display-body", ...body, rx: 4 }));
+
+    // The digit: bars a (top), then clockwise b c d e f, and g across the
+    // middle. Pin 1 is bottom left when the part is the right way up.
+    const cx = body.x + body.width / 2 - 0.15 * P;
+    const cy = body.y + body.height / 2;
+    const [w, hgt, t, gap] = [1.7 * P, 1.75 * P, 0.36 * P, 0.1 * P];
+    const across = (y) => ({ x: cx - w / 2 + gap, y: y - t / 2, width: w - 2 * gap, height: t });
+    const upright = (x, y) => ({ x: x - t / 2, y: y + gap, width: t, height: hgt - 2 * gap });
+    const bars = {
+      a: across(cy - hgt),
+      b: upright(cx + w / 2, cy - hgt),
+      c: upright(cx + w / 2, cy),
+      d: across(cy + hgt),
+      e: upright(cx - w / 2, cy),
+      f: upright(cx - w / 2, cy - hgt),
+      g: across(cy),
+    };
+    const lit = new Set((part.state?.segments ?? "").split(" "));
+    const color = LED_COLORS[part.color] ?? LED_COLORS.red;
+    const turned = points[0].y === top;
+    const digit = el("g", turned ? { transform: `rotate(180 ${body.x + body.width / 2} ${cy})` } : {});
+    for (const [name, bar] of Object.entries(bars)) {
+      const on = lit.has(name);
+      digit.append(el("rect", { class: `segment ${on ? "on" : "off"}`, ...bar, rx: t / 2, fill: on ? color : null }));
+    }
+    const point = lit.has("dp");
+    digit.append(el("circle", {
+      class: `segment ${point ? "on" : "off"}`,
+      cx: cx + w / 2 + 0.6 * P,
+      cy: cy + hgt,
+      r: 0.2 * P,
+      fill: point ? color : null,
+    }));
+    g.append(digit);
+    if (part.state?.overcurrent) g.classList.add("overcurrent");
+    const shows = part.state?.shows;
+    g.append(el("title", {}, `${part.id}: ${shows ? `shows ${shows}` : shows === "" ? "blank" : "not a digit"}`));
     return g;
   }
 

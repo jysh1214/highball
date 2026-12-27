@@ -16,6 +16,11 @@ use crate::util::UnionFind;
 
 pub type NetId = usize;
 
+/// The segments of a seven-segment display, in the order used everywhere:
+/// `a` is the top bar, then clockwise to `f`, `g` is the middle bar and `dp`
+/// the decimal point.
+pub const SEGMENTS: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "dp"];
+
 /// A component pin, for reports.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PinRef {
@@ -69,6 +74,13 @@ pub enum Element {
         anode: NetId,
         cathode: NetId,
     },
+    /// A seven-segment display, common cathode. `segments` are the anode
+    /// nets in the order of [`SEGMENTS`]; the two `commons` are one cathode.
+    Display {
+        id: String,
+        segments: [NetId; 8],
+        commons: [NetId; 2],
+    },
     /// A push button (`momentary`) or toggle switch. `closed` is the position
     /// the project records; a push button is always recorded open.
     Switch {
@@ -87,6 +99,7 @@ impl Element {
             | Element::Power { id, .. }
             | Element::Resistor { id, .. }
             | Element::Led { id, .. }
+            | Element::Display { id, .. }
             | Element::Switch { id, .. } => id,
         }
     }
@@ -190,6 +203,17 @@ impl Netlist {
                         id,
                         vcc: net_of(*vcc),
                         gnd: net_of(*gnd),
+                    });
+                }
+                PartSpec::SevenSegment { .. } => {
+                    let net = |name: &str| {
+                        let pin = placed.pins.iter().find(|pin| pin.name == name);
+                        net_of(pin.expect("a display has every one of its pins").hole)
+                    };
+                    elements.push(Element::Display {
+                        id,
+                        segments: SEGMENTS.map(net),
+                        commons: [net("com"), net("com2")],
                     });
                 }
                 PartSpec::Chip { chip, .. } => {
