@@ -24,7 +24,10 @@ use crate::error::{Result, bail, err};
 use crate::logic::{Signal, Value};
 use crate::netlist::{NetId, Netlist, SEGMENTS};
 use crate::pcb;
-use crate::project::{KINDS, LED_COLORS, Occupancy, Part, PartSpec, Project, WIRE_COLORS};
+use crate::project::{
+    COMPUTER_PINS, Firmware, KINDS, LED_COLORS, Occupancy, Part, PartSpec, Project, SCREEN_PINS,
+    SCREEN_SIZE, WIRE_COLORS,
+};
 use crate::sim::{DriverKind, Sim};
 use crate::time::{Dur, MS, Time, format_time, parse_frequency, period_of_hz};
 use crate::vcd;
@@ -80,7 +83,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "place",
-        "Add a part. Args: kind plus its fields, optional id, dry_run. Kinds: power {vcc, gnd}, chip {chip, at}, resistor {a, b, ohms}, led {anode, cathode, color}, seven_segment {at, color}, button {a, b}, switch {a, b}, wire {from, to, color}. A chip name works as kind: {kind: \"74HC00\", at: \"F10\"}. With dry_run: true the placement is only checked.",
+        "Add a part. Args: kind plus its fields, optional id, dry_run. Kinds: power {vcc, gnd}, chip {chip, at}, computer {at, firmware}, screen {at}, resistor {a, b, ohms}, led {anode, cathode, color}, seven_segment {at, color}, button {a, b}, switch {a, b}, wire {from, to, color}. A chip name works as kind: {kind: \"74HC00\", at: \"F10\"}. With dry_run: true the placement is only checked.",
     ),
     (
         "update",
@@ -96,6 +99,10 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         "define_chip",
         "Add a custom chip from a spec; its test vectors must pass. Args: spec (object) or toml (string).",
+    ),
+    (
+        "flash",
+        "Say what a computer runs, by file name: its firmware. Args: id, elf (a bare-metal program, or the boot firmware), and for an operating system kernel, initrd, bootargs. With only an id the computer is wiped.",
     ),
     (
         "drive",
@@ -283,6 +290,20 @@ struct DefineChipArgs {
     spec: Option<ChipSpec>,
     #[serde(default)]
     toml: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlashArgs {
+    id: String,
+    #[serde(default)]
+    elf: String,
+    #[serde(default)]
+    kernel: String,
+    #[serde(default)]
+    initrd: String,
+    #[serde(default)]
+    bootargs: String,
 }
 
 #[derive(Deserialize)]
@@ -567,6 +588,24 @@ impl Session {
             }
             Ok(())
         })
+    }
+
+    /// Say what a computer runs. Blank firmware wipes it.
+    pub fn flash(&mut self, id: &str, firmware: Firmware) -> Result<Json> {
+        let part = self.project.require(id)?;
+        if !matches!(part.spec, PartSpec::Computer { .. }) {
+            bail!(
+                "bad_target",
+                "{} is a {}, not a computer: there is nothing in it to flash",
+                part.id,
+                part.spec.kind()
+            );
+        }
+        let id = part.id.clone();
+        let mut changes = Map::new();
+        changes.insert("firmware".to_string(), json!(firmware));
+        self.update_part(&id, changes, false)?;
+        Ok(json!({ "id": id, "firmware": firmware }))
     }
 
     /// Import a chip spec. It must compile and pass its own test vectors.
@@ -943,6 +982,17 @@ impl Session {
                 }
                 state
             }),
+            PartSpec::Computer { .. } => self.sim.computer(&part.id).map(
+                |state| json!({ "powered": state.powered, "reset": state.held, "on": state.on() }),
+            ),
+            PartSpec::Screen { .. } => self.sim.screen(&part.id).map(|(powered, source)| {
+                json!({
+                    "powered": powered,
+                    "source": source,
+                    "width": SCREEN_SIZE.0,
+                    "height": SCREEN_SIZE.1,
+                })
+            }),
             PartSpec::SevenSegment { .. } => {
                 self.sim.display(&part.id).map(|(lit, overcurrent)| {
                     let segments: String = SEGMENTS
@@ -1112,11 +1162,29 @@ impl Session {
                 })
             })
             .collect();
+        let pins = |names: &[&str]| -> Vec<Json> {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| json!({ "n": i + 1, "name": name }))
+                .collect()
+        };
         json!({
             "kinds": KINDS,
             "wire_colors": WIRE_COLORS,
             "led_colors": LED_COLORS,
             "chips": chips,
+            "computer": {
+                "title": "64-bit RISC-V computer module",
+                "pins": pins(&COMPUTER_PINS),
+                "width": crate::project::COMPUTER_WIDTH,
+            },
+            "screen": {
+                "title": "Screen for a computer's video output",
+                "pins": pins(&SCREEN_PINS),
+                "width": SCREEN_SIZE.0,
+                "height": SCREEN_SIZE.1,
+            },
         })
     }
 
@@ -1305,6 +1373,22 @@ impl Session {
                     ),
                 };
                 self.define_chip(spec)
+            }
+            "flash" => {
+                let FlashArgs {
+                    id,
+                    elf,
+                    kernel,
+                    initrd,
+                    bootargs,
+                } = parse(cmd, args)?;
+                let firmware = Firmware {
+                    elf,
+                    kernel,
+                    initrd,
+                    bootargs,
+                };
+                self.flash(&id, firmware)
             }
             "drive" => {
                 let DriveArgs { target, value } = parse(cmd, args)?;

@@ -394,6 +394,28 @@ pub fn dip_footprint(
     Ok(Footprint { pins, blocked })
 }
 
+/// Where a single row of `pin_count` pins lands when pin 1 sits in `pin1`:
+/// the holes to its right in the same row, one strip each.
+pub fn header_footprint(board: BoardKind, pin1: Hole, pin_count: usize) -> Result<Vec<Hole>> {
+    let Hole::Term { row, col } = board.check(pin1)? else {
+        bail!(
+            "bad_placement",
+            "a row of pins cannot go on a power rail (pin 1 at {pin1}): every pin there would \
+             be joined to the next"
+        );
+    };
+    let last = col as usize + pin_count - 1;
+    if last > board.cols() as usize {
+        bail!(
+            "bad_placement",
+            "a row of {pin_count} pins with pin 1 at {pin1} runs off the board"
+        );
+    }
+    Ok((0..pin_count as u16)
+        .map(|i| Hole::Term { row, col: col + i })
+        .collect())
+}
+
 /// Static geometry for front ends: every hole with its position and strip.
 pub fn layout(board: BoardKind) -> Json {
     let holes: Vec<Json> = board

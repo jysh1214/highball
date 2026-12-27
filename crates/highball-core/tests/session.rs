@@ -1312,3 +1312,485 @@ fn a_board_with_nothing_on_it_can_still_be_asked_for() {
     assert_eq!(board["stats"]["nets"], 0);
     assert_eq!(board["tracks"], json!([]));
 }
+
+/// A computer module with an LED on GP0, a switch that pulls GP1 to ground,
+/// and a push button that pulls its reset pin low. Nothing here runs its
+/// processor: the tests say what its pins drive, as an emulator would.
+fn computer_board() -> Session {
+    let mut session = Session::default();
+    run(
+        &mut session,
+        &[
+            json!({"cmd": "place", "kind": "power", "vcc": "T+1", "gnd": "T-1"}),
+            json!({"cmd": "place", "kind": "computer", "at": "G3"}),
+            json!({"cmd": "place", "kind": "switch", "id": "SW_PWR", "a": "T+3", "b": "A3", "closed": true}),
+            json!({"cmd": "place", "kind": "wire", "from": "J12", "to": "T-12"}),
+            json!({"cmd": "place", "kind": "resistor", "a": "J3", "b": "J16", "ohms": 330}),
+            json!({"cmd": "place", "kind": "led", "anode": "I16", "cathode": "T-16"}),
+            json!({"cmd": "place", "kind": "switch", "id": "SW_IN", "a": "J4", "b": "T-4"}),
+            json!({"cmd": "place", "kind": "button", "id": "SW_RST", "a": "A4", "b": "T-5"}),
+        ],
+    );
+    session
+}
+
+/// What a computer's pins drive: everything let go, except the pins named.
+fn pins(drive: &[(&str, highball_core::logic::Signal)]) -> Vec<highball_core::logic::Signal> {
+    use highball_core::project::COMPUTER_PINS;
+    let mut pins = vec![highball_core::logic::Signal::Z; COMPUTER_PINS.len()];
+    for (name, signal) in drive {
+        let pin = COMPUTER_PINS.iter().position(|pin| pin == name).unwrap();
+        pins[pin] = *signal;
+    }
+    pins
+}
+
+#[test]
+fn a_computer_sits_like_a_wide_chip_and_its_pins_do_as_they_are_told() {
+    use highball_core::logic::{Signal, Value};
+    let mut session = computer_board();
+    let computer = part(&mut session, "CPU1");
+    assert_eq!(computer["kind"], "computer");
+    assert_eq!(computer["pins"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        computer["pins"][0],
+        json!({"n": 1, "name": "GP0", "hole": "G3", "net": "N11", "level": "Z"})
+    );
+    assert_eq!(computer["pins"][8]["name"], "VIDEO");
+    assert_eq!(computer["pins"][19]["name"], "VCC");
+    assert_eq!(computer["pins"][19]["hole"], "C3");
+    assert_eq!(
+        computer["state"],
+        json!({"powered": true, "reset": false, "on": true})
+    );
+    // Its body covers the rows between its two rows of pins.
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "place", "kind": "wire", "from": "E5", "to": "A20"})
+        ),
+        "hole_blocked"
+    );
+    // The reset pin is pulled high inside the module.
+    assert_eq!(
+        ok(&mut session, json!({"cmd": "read", "target": "CPU1.RST"}))["code"],
+        "H"
+    );
+
+    // Nothing is driven until something says so.
+    assert!(!lit(&mut session, "LED1"));
+    assert_eq!(level(&mut session, "CPU1.GP0"), "Z");
+    assert!(
+        session
+            .sim_mut()
+            .set_computer_pins("CPU1", &pins(&[("GP0", Signal::strong(Value::One))]))
+    );
+    assert!(lit(&mut session, "LED1"));
+    assert_eq!(level(&mut session, "CPU1.1"), "1");
+
+    // An input with its pull-up on reads 1 until the switch grounds it.
+    let gp1 = |session: &Session| session.sim().computer_reads("CPU1").unwrap()[1];
+    assert_eq!(gp1(&session), Value::X);
+    session.sim_mut().set_computer_pins(
+        "CPU1",
+        &pins(&[
+            ("GP0", Signal::strong(Value::One)),
+            ("GP1", Signal::weak(Value::One)),
+        ]),
+    );
+    assert_eq!(gp1(&session), Value::One);
+    ok(
+        &mut session,
+        json!({"cmd": "set_switch", "id": "SW_IN", "closed": true}),
+    );
+    assert_eq!(gp1(&session), Value::Zero);
+    assert!(codes(&mut session).is_empty(), "{:?}", codes(&mut session));
+
+    // Two outputs against each other are reported like any others.
+    ok(
+        &mut session,
+        json!({"cmd": "drive", "target": "J3", "value": 0}),
+    );
+    assert_eq!(codes(&mut session), ["contention"]);
+    let message = ok(&mut session, json!({"cmd": "diagnostics"}))[0]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(message.contains("CPU1.1 (GP0) drives 1"), "{message}");
+    ok(
+        &mut session,
+        json!({"cmd": "drive", "target": "J3", "value": null}),
+    );
+
+    // It is not a computer's business to drive its own supply.
+    let mut all = pins(&[
+        ("VCC", Signal::strong(Value::Zero)),
+        ("RST", Signal::strong(Value::Zero)),
+    ]);
+    all[0] = Signal::strong(Value::One);
+    assert!(session.sim_mut().set_computer_pins("CPU1", &all));
+    assert_eq!(part(&mut session, "CPU1")["state"]["on"], true);
+    assert!(!session.sim_mut().set_computer_pins("LED1", &all));
+    assert!(!session.sim_mut().set_computer_pins("CPU1", &all[..3]));
+}
+
+#[test]
+fn a_computer_without_power_or_in_reset_lets_go_of_its_pins() {
+    use highball_core::logic::{Signal, Value};
+    let mut session = computer_board();
+    let high = pins(&[("GP0", Signal::strong(Value::One))]);
+    session.sim_mut().set_computer_pins("CPU1", &high);
+    assert!(lit(&mut session, "LED1"));
+    let epoch = |session: &Session| session.sim().computer("CPU1").unwrap().epoch;
+    assert_eq!(epoch(&session), 0);
+
+    // Power off: the pins are gone at once, and what ran is gone for good.
+    ok(
+        &mut session,
+        json!({"cmd": "set_switch", "id": "SW_PWR", "closed": false}),
+    );
+    assert!(!lit(&mut session, "LED1"));
+    assert_eq!(
+        part(&mut session, "CPU1")["state"],
+        json!({"powered": false, "reset": false, "on": false})
+    );
+    assert_eq!(epoch(&session), 1);
+    assert_eq!(codes(&mut session), ["unpowered"]);
+    assert!(
+        !session.sim_mut().set_computer_pins("CPU1", &high),
+        "nothing to drive with"
+    );
+    // Power back on does not bring the old pins back.
+    ok(
+        &mut session,
+        json!({"cmd": "set_switch", "id": "SW_PWR", "closed": true}),
+    );
+    assert!(part(&mut session, "CPU1")["state"]["on"].as_bool().unwrap());
+    assert!(!lit(&mut session, "LED1"));
+    assert_eq!(epoch(&session), 1);
+
+    // The reset button does the same while it is held.
+    session.sim_mut().set_computer_pins("CPU1", &high);
+    assert!(lit(&mut session, "LED1"));
+    ok(&mut session, json!({"cmd": "press", "id": "SW_RST"}));
+    assert!(!lit(&mut session, "LED1"));
+    assert_eq!(
+        part(&mut session, "CPU1")["state"],
+        json!({"powered": true, "reset": true, "on": false})
+    );
+    assert_eq!(codes(&mut session), ["in_reset"]);
+    assert_eq!(epoch(&session), 2);
+    ok(&mut session, json!({"cmd": "release", "id": "SW_RST"}));
+    assert!(part(&mut session, "CPU1")["state"]["on"].as_bool().unwrap());
+    assert!(!lit(&mut session, "LED1"));
+
+    // A computer that pulls its own reset low resets itself, once.
+    ok(
+        &mut session,
+        json!({"cmd": "place", "kind": "wire", "from": "B4", "to": "H5"}),
+    );
+    session
+        .sim_mut()
+        .set_computer_pins("CPU1", &pins(&[("GP2", Signal::strong(Value::Zero))]));
+    assert_eq!(epoch(&session), 3);
+    assert_eq!(part(&mut session, "CPU1")["state"]["on"], true);
+    assert_eq!(
+        ok(&mut session, json!({"cmd": "read", "target": "CPU1.RST"}))["code"],
+        "H"
+    );
+
+    // Editing the board around a running computer leaves it running.
+    session.sim_mut().set_computer_pins("CPU1", &high);
+    ok(
+        &mut session,
+        json!({"cmd": "place", "kind": "wire", "from": "A25", "to": "A28"}),
+    );
+    assert!(lit(&mut session, "LED1"));
+    assert_eq!(epoch(&session), 3);
+    ok(&mut session, json!({"cmd": "undo"}));
+    assert!(lit(&mut session, "LED1"));
+    // Time zero is a fresh start.
+    ok(&mut session, json!({"cmd": "reset"}));
+    assert!(!lit(&mut session, "LED1"));
+}
+
+#[test]
+fn a_screen_shows_the_computer_whose_video_reaches_it() {
+    use highball_core::logic::{Signal, Value};
+    let mut session = computer_board();
+    run(
+        &mut session,
+        &[
+            json!({"cmd": "place", "kind": "screen", "at": "A20"}),
+            json!({"cmd": "place", "kind": "wire", "from": "B20", "to": "T+20"}),
+            json!({"cmd": "place", "kind": "wire", "from": "B21", "to": "T-21"}),
+        ],
+    );
+    let screen = part(&mut session, "SCR1");
+    assert_eq!(
+        screen["pins"],
+        json!([
+            {"n": 1, "name": "VCC", "hole": "A20", "net": "VCC", "level": "1"},
+            {"n": 2, "name": "GND", "hole": "A21", "net": "GND", "level": "0"},
+            {"n": 3, "name": "IN", "hole": "A22", "net": "N11", "level": "Z"},
+        ])
+    );
+    assert_eq!(
+        screen["state"],
+        json!({"powered": true, "source": null, "width": 640, "height": 480})
+    );
+    assert_eq!(codes(&mut session), ["no_signal"]);
+
+    // Wired to the video pin, it has a picture once the computer sends one.
+    ok(
+        &mut session,
+        json!({"cmd": "connect", "a": "CPU1.VIDEO", "b": "SCR1.IN"}),
+    );
+    assert_eq!(part(&mut session, "SCR1")["state"]["source"], Json::Null);
+    let video = pins(&[("VIDEO", Signal::strong(Value::One))]);
+    session.sim_mut().set_computer_pins("CPU1", &video);
+    assert_eq!(part(&mut session, "SCR1")["state"]["source"], "CPU1");
+    assert!(codes(&mut session).is_empty());
+    assert_eq!(session.sim().screen("SCR1"), Some((true, Some("CPU1"))));
+
+    // The picture goes with the computer's power, and with the screen's own.
+    ok(&mut session, json!({"cmd": "press", "id": "SW_RST"}));
+    assert_eq!(part(&mut session, "SCR1")["state"]["source"], Json::Null);
+    ok(&mut session, json!({"cmd": "release", "id": "SW_RST"}));
+    session.sim_mut().set_computer_pins("CPU1", &video);
+    assert_eq!(part(&mut session, "SCR1")["state"]["source"], "CPU1");
+    ok(&mut session, json!({"cmd": "remove", "id": "W2"}));
+    assert_eq!(
+        part(&mut session, "SCR1")["state"],
+        json!({"powered": false, "source": null, "width": 640, "height": 480})
+    );
+    assert_eq!(codes(&mut session), ["unpowered"]);
+    ok(&mut session, json!({"cmd": "undo"}));
+    assert_eq!(part(&mut session, "SCR1")["state"]["source"], "CPU1");
+
+    // A level from anywhere else is not a picture, and two video outputs on
+    // one input make none.
+    session.sim_mut().set_computer_pins("CPU1", &pins(&[]));
+    ok(
+        &mut session,
+        json!({"cmd": "drive", "target": "SCR1.IN", "value": 1}),
+    );
+    assert_eq!(part(&mut session, "SCR1")["state"]["source"], Json::Null);
+    ok(
+        &mut session,
+        json!({"cmd": "drive", "target": "SCR1.IN", "value": null}),
+    );
+    run(
+        &mut session,
+        &[
+            json!({"cmd": "new", "board": "full"}),
+            json!({"cmd": "place", "kind": "power", "vcc": "T+1", "gnd": "T-1"}),
+            json!({"cmd": "place", "kind": "computer", "at": "G3"}),
+            json!({"cmd": "place", "kind": "computer", "at": "G20"}),
+            json!({"cmd": "place", "kind": "screen", "at": "A40"}),
+            json!({"cmd": "connect", "a": "CPU1.VCC", "b": "T+"}),
+            json!({"cmd": "connect", "a": "CPU2.VCC", "b": "T+"}),
+            json!({"cmd": "connect", "a": "SCR1.VCC", "b": "T+"}),
+            json!({"cmd": "connect", "a": "CPU1.GND", "b": "T-"}),
+            json!({"cmd": "connect", "a": "CPU2.GND", "b": "T-"}),
+            json!({"cmd": "connect", "a": "SCR1.GND", "b": "T-"}),
+            json!({"cmd": "connect", "a": "CPU2.VIDEO", "b": "SCR1.IN"}),
+        ],
+    );
+    session.sim_mut().set_computer_pins("CPU1", &video);
+    session.sim_mut().set_computer_pins("CPU2", &video);
+    assert_eq!(part(&mut session, "SCR1")["state"]["source"], "CPU2");
+    ok(
+        &mut session,
+        json!({"cmd": "connect", "a": "CPU1.VIDEO", "b": "SCR1.IN"}),
+    );
+    assert_eq!(part(&mut session, "SCR1")["state"]["source"], Json::Null);
+}
+
+#[test]
+fn firmware_is_flashed_by_name_and_saved_with_the_project() {
+    let mut session = computer_board();
+    let saved = ok(&mut session, json!({"cmd": "save"}));
+    assert_eq!(
+        saved["project"]["parts"][1],
+        json!({"id": "CPU1", "kind": "computer", "at": "G3"})
+    );
+
+    let flashed = ok(
+        &mut session,
+        json!({"cmd": "flash", "id": "cpu1", "elf": "firmware/blink.elf"}),
+    );
+    assert_eq!(
+        flashed,
+        json!({"id": "CPU1", "firmware": {"elf": "firmware/blink.elf"}})
+    );
+    assert_eq!(
+        part(&mut session, "CPU1")["firmware"],
+        json!({"elf": "firmware/blink.elf"})
+    );
+    let linux = json!({"elf": "fw_jump.elf", "kernel": "Image", "initrd": "rootfs.cpio", "bootargs": "console=tty0"});
+    let mut request = linux.clone();
+    request["cmd"] = json!("flash");
+    request["id"] = json!("CPU1");
+    ok(&mut session, request);
+    let saved = ok(&mut session, json!({"cmd": "save"}));
+    assert_eq!(saved["project"]["parts"][1]["firmware"], linux);
+    assert!(saved["text"].as_str().unwrap().contains(
+        r#"{"id": "CPU1", "kind": "computer", "at": "G3", "firmware": {"elf": "fw_jump.elf", "kernel": "Image", "initrd": "rootfs.cpio", "bootargs": "console=tty0"}}"#
+    ));
+    // It loads back, and can be given when the part is placed.
+    let mut copy = Session::default();
+    ok(
+        &mut copy,
+        json!({"cmd": "load", "project": saved["project"]}),
+    );
+    assert_eq!(part(&mut copy, "CPU1")["firmware"], linux);
+    ok(&mut copy, json!({"cmd": "new"}));
+    ok(
+        &mut copy,
+        json!({"cmd": "place", "kind": "computer", "at": "G3", "firmware": {"elf": "a.elf"}}),
+    );
+    assert_eq!(part(&mut copy, "CPU1")["firmware"], json!({"elf": "a.elf"}));
+
+    // Flashing is an edit like any other, and with no file it wipes.
+    ok(&mut session, json!({"cmd": "undo"}));
+    assert_eq!(
+        part(&mut session, "CPU1")["firmware"],
+        json!({"elf": "firmware/blink.elf"})
+    );
+    ok(&mut session, json!({"cmd": "flash", "id": "CPU1"}));
+    assert_eq!(part(&mut session, "CPU1").get("firmware"), None);
+
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "flash", "id": "LED1", "elf": "a.elf"})
+        ),
+        "bad_target"
+    );
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "flash", "id": "CPU9", "elf": "a.elf"})
+        ),
+        "unknown_part"
+    );
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "flash", "id": "CPU1", "kernel": "Image"})
+        ),
+        "bad_part"
+    );
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "flash", "id": "CPU1", "elf": "a.elf", "rom": "b"})
+        ),
+        "bad_request"
+    );
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "flash", "id": "CPU1", "elf": "a\nb"})
+        ),
+        "bad_part"
+    );
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "update", "id": "CPU1", "firmware": {"elf": "a.elf", "speed": 3}})
+        ),
+        "bad_part"
+    );
+}
+
+#[test]
+fn computers_and_screens_go_where_they_fit() {
+    let mut session = Session::default();
+    // A computer straddles the channel like any wide package ...
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "place", "kind": "computer", "at": "A3"})
+        ),
+        "bad_placement"
+    );
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "place", "kind": "computer", "at": "G25"})
+        ),
+        "bad_placement"
+    );
+    let placed = ok(
+        &mut session,
+        json!({"cmd": "place", "kind": "computer", "at": "G21", "dry_run": true}),
+    );
+    assert_eq!(placed["pins"]["VCC"], "C21");
+    assert_eq!(placed["pins"]["GND"], "G30");
+    // ... and can be turned round.
+    let turned = ok(
+        &mut session,
+        json!({"cmd": "place", "kind": "computer", "at": "C12"}),
+    );
+    assert_eq!(turned["id"], "CPU1");
+    assert_eq!(turned["pins"]["GP0"], "C12");
+    assert_eq!(turned["pins"]["VCC"], "G12");
+
+    // A screen's three pins stand side by side in any row but a rail.
+    let screen = ok(
+        &mut session,
+        json!({"cmd": "place", "kind": "screen", "at": "J28"}),
+    );
+    assert_eq!(
+        screen,
+        json!({"id": "SCR1", "holes": ["J28", "J29", "J30"], "pins": {"VCC": "J28", "GND": "J29", "IN": "J30"}})
+    );
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "place", "kind": "screen", "at": "J29"})
+        ),
+        "bad_placement"
+    );
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "place", "kind": "screen", "at": "T+3"})
+        ),
+        "bad_placement"
+    );
+    assert_eq!(
+        fails(
+            &mut session,
+            json!({"cmd": "place", "kind": "screen", "at": "J27"})
+        ),
+        "hole_occupied"
+    );
+    ok(
+        &mut session,
+        json!({"cmd": "update", "id": "SCR1", "at": "A1"}),
+    );
+    assert_eq!(part(&mut session, "SCR1")["pins"][2]["hole"], "A3");
+
+    let library = ok(&mut session, json!({"cmd": "library"}));
+    assert!(
+        library["kinds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("computer"))
+    );
+    assert_eq!(library["computer"]["pins"].as_array().unwrap().len(), 20);
+    assert_eq!(library["screen"]["pins"][2], json!({"n": 3, "name": "IN"}));
+
+    // On a circuit board the module has a socket and the screen a header.
+    let board = ok(&mut session, json!({"cmd": "pcb"}));
+    let footprints: Vec<&str> = board["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["footprint"].as_str().unwrap())
+        .collect();
+    assert_eq!(footprints, ["DIP-20W", "header-1x3"]);
+}

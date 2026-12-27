@@ -22,7 +22,7 @@ use serde_json::{Value as Json, json};
 use crate::chip::Library;
 use crate::error::Result;
 use crate::netlist::{Element, NetId, Netlist};
-use crate::project::{PartSpec, Project};
+use crate::project::{COMPUTER_PINS, COMPUTER_WIDTH, PartSpec, Project, SCREEN_PINS};
 use footprint::{CELL_MM, Footprint, turn, turn_f};
 
 /// Width of a signal track, in millimetres.
@@ -116,6 +116,15 @@ impl Input {
                 PartSpec::Led { .. } => Footprint::Led,
                 PartSpec::Button { .. } | PartSpec::Switch { .. } => Footprint::Switch,
                 PartSpec::Power { .. } => Footprint::Terminal,
+                // The module goes in a socket; the screen plugs into a
+                // header, being off the board.
+                PartSpec::Computer { .. } => Footprint::Dip {
+                    pins: COMPUTER_PINS.len(),
+                    width: COMPUTER_WIDTH,
+                },
+                PartSpec::Screen { .. } => Footprint::Header {
+                    pins: SCREEN_PINS.len(),
+                },
             };
             let placed = part.placed(project.board, library)?;
             let nets = placed
@@ -518,7 +527,10 @@ impl Layout {
                 let (bx, by) = turn_f((x1, y1), at.turns);
                 let size = part.footprint.pad_size();
                 // Pin 1 of a package with numbered pins has a square pad.
-                let marked = matches!(part.footprint, Footprint::Dip { .. } | Footprint::Display);
+                let marked = matches!(
+                    part.footprint,
+                    Footprint::Dip { .. } | Footprint::Display | Footprint::Header { .. }
+                );
                 let pads: Vec<Json> = (0..part.pads.len())
                     .map(|pad| {
                         let (x, y) = self.pad(input, index, pad);

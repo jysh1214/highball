@@ -13,6 +13,10 @@
 //!   swallowed). A chip whose power pins are not at solid 1 and 0 drives
 //!   nothing.
 //! * LEDs only watch: lit when the anode reads 1 and the cathode reads 0.
+//! * A computer's pins drive whatever they are told to, from outside: the
+//!   engine does not run its processor. It does decide whether the module
+//!   has power, and takes its pins away the moment it has not. A screen only
+//!   watches which computer's video output reaches it.
 //!
 //! What this deliberately does not model: voltages and currents. Two
 //! resistors pulling a net in opposite directions give `X` and a diagnostic,
@@ -35,6 +39,7 @@ use serde::Serialize;
 use crate::chip::PinRole;
 use crate::logic::{Signal, Strength, Value};
 use crate::netlist::{Element, NetId, Netlist};
+use crate::project::{COMPUTER_GND, COMPUTER_PINS, COMPUTER_RST, COMPUTER_VCC, COMPUTER_VIDEO};
 use crate::time::Time;
 use crate::util::UnionFind;
 
@@ -91,6 +96,25 @@ pub struct Diagnostic {
     pub nets: Vec<String>,
 }
 
+/// Whether a computer module is in a state to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputerState {
+    /// Its power pins are at solid 1 and 0.
+    pub powered: bool,
+    /// Its reset pin is held low.
+    pub held: bool,
+    /// How many times it has been switched off or put in reset. Whatever
+    /// was running in an earlier epoch is gone.
+    pub epoch: u64,
+}
+
+impl ComputerState {
+    /// Powered and out of reset: the processor runs.
+    pub fn on(&self) -> bool {
+        self.powered && !self.held
+    }
+}
+
 /// Result of advancing the simulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outcome {
@@ -127,6 +151,16 @@ enum Runtime {
         /// Which segments are lit, in the order of `netlist::SEGMENTS`.
         lit: [bool; 8],
         overcurrent: bool,
+    },
+    Computer {
+        state: ComputerState,
+        /// What each pin is made to drive, by whoever runs the processor.
+        drive: Vec<Signal>,
+    },
+    Screen {
+        powered: bool,
+        /// The computer (an element index) whose picture it shows.
+        source: Option<usize>,
     },
     Passive,
 }
@@ -396,6 +430,24 @@ impl Sim {
                     lit: [false; 8],
                     overcurrent: false,
                 },
+                // A computer goes on running through an edit of the board.
+                (Element::Computer { pins, .. }, Some((_, Runtime::Computer { state, drive })))
+                    if drive.len() == pins.len() =>
+                {
+                    Runtime::Computer { state, drive }
+                }
+                (Element::Computer { pins, .. }, _) => Runtime::Computer {
+                    state: ComputerState {
+                        powered: false,
+                        held: false,
+                        epoch: 0,
+                    },
+                    drive: vec![Signal::Z; pins.len()],
+                },
+                (Element::Screen { .. }, _) => Runtime::Screen {
+                    powered: false,
+                    source: None,
+                },
                 _ => Runtime::Passive,
             })
             .collect();
@@ -487,6 +539,36 @@ impl Sim {
     pub fn chip_powered(&self, id: &str) -> Option<bool> {
         match self.runtime.get(*self.index.get(id)?)? {
             Runtime::Chip { powered, .. } => Some(*powered),
+            _ => None,
+        }
+    }
+
+    /// Whether a computer module has power and is out of reset.
+    pub fn computer(&self, id: &str) -> Option<ComputerState> {
+        match self.runtime.get(*self.index.get(id)?)? {
+            Runtime::Computer { state, .. } => Some(*state),
+            _ => None,
+        }
+    }
+
+    /// What each pin of a computer reads right now, in pin order.
+    pub fn computer_reads(&self, id: &str) -> Option<Vec<Value>> {
+        match self.netlist.elements.get(*self.index.get(id)?)? {
+            Element::Computer { pins, .. } => {
+                Some(pins.iter().map(|&net| self.signals[net].read()).collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// `(powered, source)` for a screen: `source` is the id of the computer
+    /// whose picture it shows, if exactly one video output reaches it.
+    pub fn screen(&self, id: &str) -> Option<(bool, Option<&str>)> {
+        match self.runtime.get(*self.index.get(id)?)? {
+            Runtime::Screen { powered, source } => Some((
+                *powered,
+                source.map(|element| self.netlist.elements[element].id()),
+            )),
             _ => None,
         }
     }
@@ -587,6 +669,39 @@ impl Sim {
         };
         if *state != closed {
             *state = closed;
+            self.changes += 1;
+            self.propagate();
+        }
+        true
+    }
+
+    /// Say what every pin of a computer drives from now on, in pin order:
+    /// `Signal::Z` for a pin that is an input or is left alone. Returns
+    /// false, and does nothing, if `id` is not a computer that is on: a
+    /// module without power drives nothing, whatever its processor wants.
+    pub fn set_computer_pins(&mut self, id: &str, pins: &[Signal]) -> bool {
+        let Some(&element) = self.index.get(id) else {
+            return false;
+        };
+        let Runtime::Computer { state, drive } = &mut self.runtime[element] else {
+            return false;
+        };
+        if !state.on() || pins.len() != drive.len() {
+            return false;
+        }
+        let mut changed = false;
+        for (pin, (now, &wanted)) in drive.iter_mut().zip(pins).enumerate() {
+            // The power and reset pins are not the processor's to drive.
+            let wanted = match pin {
+                COMPUTER_VCC | COMPUTER_GND | COMPUTER_RST => Signal::Z,
+                _ => wanted,
+            };
+            if *now != wanted {
+                *now = wanted;
+                changed = true;
+            }
+        }
+        if changed {
             self.changes += 1;
             self.propagate();
         }
@@ -703,7 +818,9 @@ impl Sim {
         }
     }
 
-    fn next_event_time(&mut self) -> Option<Time> {
+    /// When the next thing is due to happen by itself, if anything is: a
+    /// chip output changing, a clock ticking over.
+    pub fn next_event_time(&mut self) -> Option<Time> {
         while let Some(Reverse(event)) = self.queue.peek() {
             if self.is_live(event) {
                 return Some(event.time);
@@ -797,6 +914,28 @@ impl Sim {
                         }
                     }
                 }
+                (Element::Computer { id, pins }, Runtime::Computer { state, drive }) => {
+                    let output = |pin: usize| Source::Output {
+                        part: id,
+                        number: pin + 1,
+                        name: COMPUTER_PINS[pin],
+                    };
+                    if state.powered {
+                        // The reset pin is pulled high inside the module.
+                        visit(
+                            pins[COMPUTER_RST],
+                            Signal::weak(Value::One),
+                            output(COMPUTER_RST),
+                        );
+                    }
+                    if state.on() {
+                        for (pin, signal) in drive.iter().enumerate() {
+                            if !signal.is_z() {
+                                visit(pins[pin], *signal, output(pin));
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -872,19 +1011,30 @@ impl Sim {
     /// Recompute every net at the current instant and note which chips need
     /// to look at their inputs again.
     fn resolve(&mut self) {
-        let mut resolution = self.resolution();
         let mut changed = false;
-        for net in 0..self.signals.len() {
-            let signal = resolution.signal(net);
-            if self.signals[net] != signal {
-                self.signals[net] = signal;
-                changed = true;
-                for &chip in &self.fanout[net] {
-                    if !self.is_dirty[chip] {
-                        self.is_dirty[chip] = true;
-                        self.dirty.push(chip);
+        loop {
+            let mut resolution = self.resolution();
+            for net in 0..self.signals.len() {
+                let signal = resolution.signal(net);
+                if self.signals[net] != signal {
+                    self.signals[net] = signal;
+                    changed = true;
+                    for &chip in &self.fanout[net] {
+                        if !self.is_dirty[chip] {
+                            self.is_dirty[chip] = true;
+                            self.dirty.push(chip);
+                        }
                     }
                 }
+            }
+            // A computer that went off has let go of its pins, so the nets
+            // are not what was just worked out: once more. It cannot come
+            // back on with pins still driven, so this ends.
+            let (moved, released) = self.refresh_computers();
+            changed |= moved;
+            if !released {
+                changed |= self.refresh_screens(&mut resolution);
+                break;
             }
         }
         changed |= self.refresh_leds();
@@ -892,6 +1042,88 @@ impl Sim {
             self.changes += 1;
             self.record_probes();
         }
+    }
+
+    fn is_solid(&self, net: NetId, want: Value) -> bool {
+        let signal = self.signals[net];
+        is_hard(signal) && signal.value == want
+    }
+
+    /// See which computers have power and which are held in reset. Returns
+    /// whether any of that changed, and whether a computer that went off was
+    /// still driving a pin (which it no longer is).
+    fn refresh_computers(&mut self) -> (bool, bool) {
+        let (mut changed, mut released) = (false, false);
+        for element in 0..self.runtime.len() {
+            let Element::Computer { pins, .. } = &self.netlist.elements[element] else {
+                continue;
+            };
+            let powered = self.is_solid(pins[COMPUTER_VCC], Value::One)
+                && self.is_solid(pins[COMPUTER_GND], Value::Zero);
+            let held = self.signals[pins[COMPUTER_RST]].is_low();
+            let Runtime::Computer { state, drive } = &mut self.runtime[element] else {
+                unreachable!("computer elements always have computer runtime state")
+            };
+            if (state.powered, state.held) == (powered, held) {
+                continue;
+            }
+            let was_on = state.on();
+            (state.powered, state.held) = (powered, held);
+            changed = true;
+            if was_on && !state.on() {
+                // Whatever was running is gone, and its pins with it.
+                state.epoch += 1;
+                if drive.iter().any(|signal| !signal.is_z()) {
+                    drive.fill(Signal::Z);
+                    released = true;
+                }
+            }
+        }
+        (changed, released)
+    }
+
+    /// See which screens have power, and whose picture each one is given: a
+    /// screen shows the one computer whose video output drives its input.
+    fn refresh_screens(&mut self, resolution: &mut Resolution) -> bool {
+        // Video outputs that are on, by the group of nets each one drives.
+        let mut videos: Vec<(usize, usize)> = Vec::new();
+        for (element, runtime) in self.runtime.iter().enumerate() {
+            if let (Element::Computer { pins, .. }, Runtime::Computer { state, drive }) =
+                (&self.netlist.elements[element], runtime)
+            {
+                let video = drive[COMPUTER_VIDEO];
+                if state.on() && is_hard(video) && video.value == Value::One {
+                    videos.push((resolution.joined.find(pins[COMPUTER_VIDEO]), element));
+                }
+            }
+        }
+        let mut changed = false;
+        for element in 0..self.runtime.len() {
+            let Element::Screen {
+                vcc, gnd, input, ..
+            } = &self.netlist.elements[element]
+            else {
+                continue;
+            };
+            let now_powered = self.is_solid(*vcc, Value::One) && self.is_solid(*gnd, Value::Zero);
+            let mut now_source = None;
+            if now_powered && self.is_solid(*input, Value::One) {
+                let group = resolution.joined.find(*input);
+                let mut reaching = videos.iter().filter(|(root, _)| *root == group);
+                // Two outputs on one input make no picture at all.
+                if let (Some((_, computer)), None) = (reaching.next(), reaching.next()) {
+                    now_source = Some(*computer);
+                }
+            }
+            let Runtime::Screen { powered, source } = &mut self.runtime[element] else {
+                unreachable!("screen elements always have screen runtime state")
+            };
+            if (*powered, *source) != (now_powered, now_source) {
+                (*powered, *source) = (now_powered, now_source);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn refresh_leds(&mut self) -> bool {
@@ -1337,6 +1569,75 @@ impl Sim {
                                  them to a rail",
                                 def.name,
                                 unused.join(", ")
+                            ),
+                            parts: vec![id.clone()],
+                            nets: Vec::new(),
+                        });
+                    }
+                }
+                (Element::Computer { id, pins }, Runtime::Computer { state, .. }) => {
+                    let reads = |pin: usize| {
+                        format!(
+                            "{} (pin {}) reads {}",
+                            COMPUTER_PINS[pin],
+                            pin + 1,
+                            self.signals[pins[pin]].level()
+                        )
+                    };
+                    if !state.powered {
+                        found.push(Diagnostic {
+                            severity: Severity::Warning,
+                            code: "unpowered",
+                            message: format!(
+                                "{id} (computer) is not powered: {}, {}",
+                                reads(COMPUTER_VCC),
+                                reads(COMPUTER_GND)
+                            ),
+                            parts: vec![id.clone()],
+                            nets: Vec::new(),
+                        });
+                    } else if state.held {
+                        found.push(Diagnostic {
+                            severity: Severity::Info,
+                            code: "in_reset",
+                            message: format!(
+                                "{id} (computer) is held in reset: {}",
+                                reads(COMPUTER_RST)
+                            ),
+                            parts: vec![id.clone()],
+                            nets: Vec::new(),
+                        });
+                    }
+                }
+                (
+                    Element::Screen {
+                        id,
+                        vcc,
+                        gnd,
+                        input,
+                    },
+                    Runtime::Screen { powered, source },
+                ) => {
+                    if !powered {
+                        found.push(Diagnostic {
+                            severity: Severity::Warning,
+                            code: "unpowered",
+                            message: format!(
+                                "{id} (screen) is not powered: VCC reads {}, GND reads {}",
+                                self.signals[*vcc].level(),
+                                self.signals[*gnd].level()
+                            ),
+                            parts: vec![id.clone()],
+                            nets: Vec::new(),
+                        });
+                    } else if source.is_none() {
+                        found.push(Diagnostic {
+                            severity: Severity::Info,
+                            code: "no_signal",
+                            message: format!(
+                                "{id} (screen) has no picture: IN reads {}. It shows the one \
+                                 running computer whose VIDEO pin is wired to it",
+                                self.signals[*input].level()
                             ),
                             parts: vec![id.clone()],
                             nets: Vec::new(),

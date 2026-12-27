@@ -90,6 +90,21 @@ pub enum Element {
         closed: bool,
         momentary: bool,
     },
+    /// A computer module. `pins` are the nets of its pins, in the order of
+    /// [`crate::project::COMPUTER_PINS`]. What its pins do is not decided
+    /// here: something outside the simulation runs its processor.
+    Computer {
+        id: String,
+        pins: Vec<NetId>,
+    },
+    /// A screen: it shows the picture of the computer whose video output
+    /// reaches `input`.
+    Screen {
+        id: String,
+        vcc: NetId,
+        gnd: NetId,
+        input: NetId,
+    },
 }
 
 impl Element {
@@ -100,7 +115,9 @@ impl Element {
             | Element::Resistor { id, .. }
             | Element::Led { id, .. }
             | Element::Display { id, .. }
-            | Element::Switch { id, .. } => id,
+            | Element::Switch { id, .. }
+            | Element::Computer { id, .. }
+            | Element::Screen { id, .. } => id,
         }
     }
 }
@@ -148,7 +165,8 @@ impl Netlist {
         for part in &project.parts {
             let placed = part.placed(board, library)?;
             let is_wire = matches!(part.spec, PartSpec::Wire { .. });
-            let is_chip = matches!(part.spec, PartSpec::Chip { .. });
+            // Parts whose pins are numbered, and are called by number.
+            let is_chip = matches!(part.spec, PartSpec::Chip { .. } | PartSpec::Computer { .. });
             for pin in &placed.pins {
                 let net = &mut nets[net_of(pin.hole)];
                 net.leads += 1;
@@ -220,6 +238,22 @@ impl Netlist {
                     let def = Arc::clone(library.require(chip)?);
                     let nets = placed.pins.iter().map(|pin| net_of(pin.hole)).collect();
                     elements.push(Element::Chip { id, def, nets });
+                }
+                PartSpec::Computer { .. } => {
+                    let pins = placed.pins.iter().map(|pin| net_of(pin.hole)).collect();
+                    elements.push(Element::Computer { id, pins });
+                }
+                PartSpec::Screen { .. } => {
+                    let net = |name: &str| {
+                        let pin = placed.pins.iter().find(|pin| pin.name == name);
+                        net_of(pin.expect("a screen has every one of its pins").hole)
+                    };
+                    elements.push(Element::Screen {
+                        id,
+                        vcc: net("VCC"),
+                        gnd: net("GND"),
+                        input: net("IN"),
+                    });
                 }
             }
         }

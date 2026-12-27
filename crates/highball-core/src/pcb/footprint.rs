@@ -118,6 +118,9 @@ pub enum Footprint {
     Switch,
     /// A two-way screw terminal for the supply, 0.2" pitch. Pad 1 is +.
     Terminal,
+    /// A single row of `pins` header pins, 0.1" apart: where something that
+    /// is not on the board plugs in.
+    Header { pins: usize },
 }
 
 impl Footprint {
@@ -130,6 +133,7 @@ impl Footprint {
             Footprint::Led => "LED-5mm".to_string(),
             Footprint::Switch => "SW-6mm".to_string(),
             Footprint::Terminal => "terminal-2x5.08mm".to_string(),
+            Footprint::Header { pins } => format!("header-1x{pins}"),
         }
     }
 
@@ -151,6 +155,7 @@ impl Footprint {
             Footprint::Resistor => vec![(0, 0), (8, 0)],
             Footprint::Led => vec![(0, 0), (2, 0)],
             Footprint::Switch | Footprint::Terminal => vec![(0, 0), (4, 0)],
+            Footprint::Header { pins } => (0..pins as i32).map(|i| (2 * i, 0)).collect(),
         }
     }
 
@@ -173,6 +178,7 @@ impl Footprint {
             Footprint::Led => Rect::new(-2, -3, 4, 3),
             Footprint::Switch => Rect::new(-1, -3, 5, 3),
             Footprint::Terminal => Rect::new(-3, -4, 7, 4),
+            Footprint::Header { pins } => Rect::new(-1, -1, 2 * pins as i32 - 1, 1),
         }
     }
 
@@ -190,6 +196,7 @@ impl Footprint {
             Footprint::Led => [-1.3, -2.3, 3.3, 2.3],
             Footprint::Switch => [-0.4, -2.4, 4.4, 2.4],
             Footprint::Terminal => [-2.0, -3.0, 6.0, 3.0],
+            Footprint::Header { pins } => [-1.0, -1.0, 2.0 * pins as f64 - 1.0, 1.0],
         }
     }
 
@@ -207,7 +214,7 @@ impl Footprint {
 mod tests {
     use super::*;
 
-    const ALL: [Footprint; 8] = [
+    const ALL: [Footprint; 9] = [
         Footprint::Dip { pins: 8, width: 3 },
         Footprint::Dip { pins: 14, width: 3 },
         Footprint::Dip { pins: 28, width: 6 },
@@ -216,6 +223,7 @@ mod tests {
         Footprint::Led,
         Footprint::Switch,
         Footprint::Terminal,
+        Footprint::Header { pins: 3 },
     ];
 
     #[test]

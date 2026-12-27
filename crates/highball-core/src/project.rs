@@ -14,7 +14,7 @@ use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value as Json};
 
-use crate::board::{BoardKind, Hole, dip_footprint};
+use crate::board::{BoardKind, Hole, dip_footprint, header_footprint};
 use crate::chip::{ChipSpec, Library};
 use crate::error::{Error, Result, bail, err};
 
@@ -92,6 +92,62 @@ fn one_line<T: Serialize>(value: &T) -> String {
     String::from_utf8(buffer).expect("serde_json writes UTF-8")
 }
 
+/// What has been flashed into a computer: the files it boots from.
+///
+/// These are names of files, not their contents: a kernel is tens of
+/// megabytes, and a project file is meant to be read. A name that is not
+/// absolute is looked for next to the project file. Reading them is the
+/// business of whoever runs the processor (see the `highball-cosim` crate);
+/// this crate only keeps the names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Firmware {
+    /// The program the processor starts in, an ELF file: a bare-metal
+    /// program, or the boot firmware (OpenSBI) that starts a kernel.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub elf: String,
+    /// A kernel image for the boot firmware to start.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kernel: String,
+    /// The kernel's initial file system.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub initrd: String,
+    /// The kernel's command line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bootargs: String,
+}
+
+impl Firmware {
+    /// Nothing has been flashed: the computer has nothing to run.
+    pub fn is_blank(&self) -> bool {
+        *self == Firmware::default()
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.elf.is_empty() && !self.is_blank() {
+            bail!(
+                "bad_part",
+                "firmware needs an \"elf\" to start in: a kernel, an initrd and boot arguments \
+                 are for the boot firmware to use"
+            );
+        }
+        for (what, text) in [
+            ("elf", &self.elf),
+            ("kernel", &self.kernel),
+            ("initrd", &self.initrd),
+            ("bootargs", &self.bootargs),
+        ] {
+            if text.chars().any(char::is_control) {
+                bail!(
+                    "bad_part",
+                    "firmware {what} {text:?} has a control character in it"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -161,6 +217,18 @@ pub enum PartSpec {
         #[serde(default = "default_led_color")]
         color: String,
     },
+    /// A single-board computer: a 64-bit RISC-V processor with sixteen
+    /// general-purpose pins and a video output, on a module that sits like a
+    /// wide DIP. `at` is the hole of pin 1. What it runs is its `firmware`.
+    Computer {
+        at: Hole,
+        #[serde(default, skip_serializing_if = "Firmware::is_blank")]
+        firmware: Firmware,
+    },
+    /// A screen for a computer's video output. Its three pins stand in one
+    /// row, `at` being the hole of pin 1; the panel itself hangs off the edge
+    /// of the board.
+    Screen { at: Hole },
 }
 
 /// Pin names of the seven-segment display, pin 1 first: the usual pinout of
@@ -169,10 +237,40 @@ pub const DISPLAY_PINS: [&str; 10] = ["e", "d", "com", "c", "dp", "b", "a", "com
 /// Row spacing of the display package, in hole pitches (0.6").
 pub const DISPLAY_WIDTH: u8 = 6;
 
+/// Pin names of the computer module, pin 1 first. Sixteen general-purpose
+/// pins, the video output, and a reset input that is pulled high inside the
+/// module: tie it low to hold the processor in reset.
+pub const COMPUTER_PINS: [&str; 20] = [
+    "GP0", "GP1", "GP2", "GP3", "GP4", "GP5", "GP6", "GP7", "VIDEO", "GND", "GP8", "GP9", "GP10",
+    "GP11", "GP12", "GP13", "GP14", "GP15", "RST", "VCC",
+];
+/// Row spacing of the computer module, in hole pitches (0.6").
+pub const COMPUTER_WIDTH: u8 = 6;
+/// How many general-purpose pins the computer has: `GP0` up to `GP15`.
+pub const COMPUTER_GPIOS: usize = 16;
+/// Where the other pins are in [`COMPUTER_PINS`].
+pub const COMPUTER_VIDEO: usize = 8;
+pub const COMPUTER_GND: usize = 9;
+pub const COMPUTER_RST: usize = 18;
+pub const COMPUTER_VCC: usize = 19;
+
+/// The place of general-purpose pin `line` (`GP0` is line 0) in
+/// [`COMPUTER_PINS`].
+pub const fn computer_gpio_pin(line: usize) -> usize {
+    if line < 8 { line } else { line + 2 }
+}
+
+/// Pin names of the screen, pin 1 first.
+pub const SCREEN_PINS: [&str; 3] = ["VCC", "GND", "IN"];
+/// The picture a screen shows, in pixels.
+pub const SCREEN_SIZE: (u32, u32) = (640, 480);
+
 /// The kinds accepted by `place`, in palette order.
-pub const KINDS: [&str; 8] = [
+pub const KINDS: [&str; 10] = [
     "power",
     "chip",
+    "computer",
+    "screen",
     "resistor",
     "led",
     "seven_segment",
@@ -192,6 +290,8 @@ impl PartSpec {
             PartSpec::Power { .. } => "power",
             PartSpec::Chip { .. } => "chip",
             PartSpec::SevenSegment { .. } => "seven_segment",
+            PartSpec::Computer { .. } => "computer",
+            PartSpec::Screen { .. } => "screen",
         }
     }
 
@@ -205,10 +305,13 @@ impl PartSpec {
             PartSpec::Power { .. } => "PWR",
             PartSpec::Chip { .. } => "U",
             PartSpec::SevenSegment { .. } => "DS",
+            PartSpec::Computer { .. } => "CPU",
+            PartSpec::Screen { .. } => "SCR",
         }
     }
 
-    /// Names and holes of a two-lead part; `None` for chips.
+    /// Names and holes of a two-lead part; `None` for a part with a fixed
+    /// shape (a chip, a display, a computer, a screen).
     pub fn leads(&self) -> Option<[(&'static str, Hole); 2]> {
         match self {
             PartSpec::Wire { from, to, .. } => Some([("from", *from), ("to", *to)]),
@@ -219,7 +322,10 @@ impl PartSpec {
                 Some([("anode", *anode), ("cathode", *cathode)])
             }
             PartSpec::Power { vcc, gnd, .. } => Some([("vcc", *vcc), ("gnd", *gnd)]),
-            PartSpec::Chip { .. } | PartSpec::SevenSegment { .. } => None,
+            PartSpec::Chip { .. }
+            | PartSpec::SevenSegment { .. }
+            | PartSpec::Computer { .. }
+            | PartSpec::Screen { .. } => None,
         }
     }
 
@@ -250,6 +356,7 @@ impl PartSpec {
             PartSpec::Power { volts, .. } if !(volts.is_finite() && *volts > 0.0) => {
                 bail!("bad_part", "supply voltage must be positive, not {volts}")
             }
+            PartSpec::Computer { firmware, .. } => firmware.check(),
             _ => Ok(()),
         }
     }
@@ -320,11 +427,46 @@ impl Part {
                 blocked: footprint.blocked,
             });
         }
+        if let PartSpec::Computer { at, .. } = &self.spec {
+            let footprint = dip_footprint(board, *at, COMPUTER_PINS.len(), COMPUTER_WIDTH)?;
+            let pins = footprint
+                .pins
+                .into_iter()
+                .zip(COMPUTER_PINS)
+                .enumerate()
+                .map(|(i, (hole, name))| Pin {
+                    number: i + 1,
+                    name: name.to_string(),
+                    hole,
+                })
+                .collect();
+            return Ok(Placed {
+                pins,
+                blocked: footprint.blocked,
+            });
+        }
+        if let PartSpec::Screen { at } = &self.spec {
+            let holes = header_footprint(board, *at, SCREEN_PINS.len())?;
+            let pins = holes
+                .into_iter()
+                .zip(SCREEN_PINS)
+                .enumerate()
+                .map(|(i, (hole, name))| Pin {
+                    number: i + 1,
+                    name: name.to_string(),
+                    hole,
+                })
+                .collect();
+            return Ok(Placed {
+                pins,
+                blocked: Vec::new(),
+            });
+        }
         let mut placed = Placed::default();
         let leads = self
             .spec
             .leads()
-            .expect("every part that is not a chip has two leads");
+            .expect("every part without a fixed shape has two leads");
         for (i, (name, hole)) in leads.into_iter().enumerate() {
             board.check(hole)?;
             placed.pins.push(Pin {
