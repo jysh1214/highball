@@ -1,0 +1,181 @@
+# 74HC595: 8-bit shift register with output latches, tri-state outputs
+# SRCLK shifts SER in towards QH. RCLK copies the shift register to the
+# output latches, which drive QA..QH while OE_n is low. QH_s (QH' on the
+# datasheet) is the serial output for chaining and is not latched.
+# SRCLR_n low clears the shift register only.
+spec_version = 1
+name = "74HC595"
+aliases = ["74595", "74LS595", "74HCT595"]
+title = "8-bit shift register with latches"
+package = "DIP-16"
+pins = ["QB", "QC", "QD", "QE", "QF", "QG", "QH", "GND", "QH_s", "SRCLR_n", "SRCLK", "RCLK", "OE_n", "SER", "QA", "VCC"]
+delay_ns = 16
+
+[power]
+vcc = "VCC"
+gnd = "GND"
+
+# The shift register: SER -> sa -> sb -> ... -> sh.
+[[register]]
+name = "sa"
+clock = "SRCLK"
+clear = "!SRCLR_n"
+next = "SER"
+
+[[register]]
+name = "sb"
+clock = "SRCLK"
+clear = "!SRCLR_n"
+next = "sa"
+
+[[register]]
+name = "sc"
+clock = "SRCLK"
+clear = "!SRCLR_n"
+next = "sb"
+
+[[register]]
+name = "sd"
+clock = "SRCLK"
+clear = "!SRCLR_n"
+next = "sc"
+
+[[register]]
+name = "se"
+clock = "SRCLK"
+clear = "!SRCLR_n"
+next = "sd"
+
+[[register]]
+name = "sf"
+clock = "SRCLK"
+clear = "!SRCLR_n"
+next = "se"
+
+[[register]]
+name = "sg"
+clock = "SRCLK"
+clear = "!SRCLR_n"
+next = "sf"
+
+[[register]]
+name = "sh"
+clock = "SRCLK"
+clear = "!SRCLR_n"
+next = "sg"
+
+# The output latches.
+[[register]]
+name = "la"
+clock = "RCLK"
+next = "sa"
+
+[[register]]
+name = "lb"
+clock = "RCLK"
+next = "sb"
+
+[[register]]
+name = "lc"
+clock = "RCLK"
+next = "sc"
+
+[[register]]
+name = "ld"
+clock = "RCLK"
+next = "sd"
+
+[[register]]
+name = "le"
+clock = "RCLK"
+next = "se"
+
+[[register]]
+name = "lf"
+clock = "RCLK"
+next = "sf"
+
+[[register]]
+name = "lg"
+clock = "RCLK"
+next = "sg"
+
+[[register]]
+name = "lh"
+clock = "RCLK"
+next = "sh"
+
+[[output]]
+pin = "QA"
+expr = "la"
+enable = "!OE_n"
+
+[[output]]
+pin = "QB"
+expr = "lb"
+enable = "!OE_n"
+
+[[output]]
+pin = "QC"
+expr = "lc"
+enable = "!OE_n"
+
+[[output]]
+pin = "QD"
+expr = "ld"
+enable = "!OE_n"
+
+[[output]]
+pin = "QE"
+expr = "le"
+enable = "!OE_n"
+
+[[output]]
+pin = "QF"
+expr = "lf"
+enable = "!OE_n"
+
+[[output]]
+pin = "QG"
+expr = "lg"
+enable = "!OE_n"
+
+[[output]]
+pin = "QH"
+expr = "lh"
+enable = "!OE_n"
+
+[[output]]
+pin = "QH_s"
+expr = "sh"
+
+[[test]]
+name = "shift, latch, output enable"
+inputs = ["SRCLR_n", "OE_n", "SER", "SRCLK", "RCLK"]
+outputs = ["QA", "QB", "QC", "QH_s"]
+vectors = [
+    "10000 XXXX", # everything unknown at power-up
+    "00000 XXX0", # clear the shift register; the latches are untouched
+    "10001 0000", # latch: all zeros come out
+    "10100 0000", # a 1 waits on SER
+    "10110 0000", # shifted in, but not latched yet
+    "10101 1000", # latched: QA
+    "10000 1000",
+    "10010 1000", # shift a 0 in behind it
+    "10001 0100", # latched: the 1 has moved to QB
+    "11001 ZZZ0", # outputs off; the serial output is not affected
+    "10001 0100",
+]
+
+[[test]]
+name = "a bit travels the whole register"
+inputs = ["SRCLR_n", "SER", "SRCLK"]
+outputs = ["QH_s"]
+vectors = [
+    "000 0", "110 0", "111 0", "100 0",
+    "101 0", "100 0", "101 0", "100 0", "101 0", "100 0", "101 0", "100 0",
+    "101 0", "100 0", "101 0", "100 0",
+    "101 1", # the eighth clock: the 1 reaches the end
+    "100 1",
+    "101 0", # and falls off
+]

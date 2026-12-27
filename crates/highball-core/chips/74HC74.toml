@@ -1,0 +1,71 @@
+# 74HC74: Dual D-type flip-flop with preset and clear
+# Each half loads D at the rising edge of CLK. PRE_n and CLR_n are active
+# low and need no clock.
+#
+# One simplification: with PRE_n and CLR_n both low a real chip drives both
+# outputs high; here clear wins, so Q is low and Q_n high.
+spec_version = 1
+name = "74HC74"
+aliases = ["7474", "74LS74", "74HCT74"]
+title = "Dual D flip-flop"
+package = "DIP-14"
+pins = ["1CLR_n", "1D", "1CLK", "1PRE_n", "1Q", "1Q_n", "GND", "2Q_n", "2Q", "2PRE_n", "2CLK", "2D", "2CLR_n", "VCC"]
+delay_ns = 14
+
+[power]
+vcc = "VCC"
+gnd = "GND"
+
+[[register]]
+name = "ff1"
+clock = "1CLK"
+next = "1D"
+clear = "!1CLR_n"
+preset = "!1PRE_n"
+
+[[register]]
+name = "ff2"
+clock = "2CLK"
+next = "2D"
+clear = "!2CLR_n"
+preset = "!2PRE_n"
+
+[[output]]
+pin = "1Q"
+expr = "ff1"
+
+[[output]]
+pin = "1Q_n"
+expr = "!ff1"
+
+[[output]]
+pin = "2Q"
+expr = "ff2"
+
+[[output]]
+pin = "2Q_n"
+expr = "!ff2"
+
+[[test]]
+name = "flip-flop 1"
+inputs = ["1PRE_n", "1CLR_n", "1D", "1CLK"]
+outputs = ["1Q", "1Q_n"]
+vectors = [
+    "1100 XX", # unknown at power-up
+    "1000 01", # clear
+    "1100 01", # ... and it stays
+    "1110 01", # data is there, but no clock yet
+    "1111 10", # rising edge: loaded
+    "1101 10", # data changes while the clock is high: nothing
+    "1100 10", # falling edge: nothing
+    "1101 01", # rising edge with D = 0
+    "0101 10", # preset, no clock needed
+    "1100 10", # released, clock low again
+    "1111 01", # D and CLK rise together: the old D is what gets loaded
+]
+
+[[test]]
+name = "flip-flop 2"
+inputs = ["2PRE_n", "2CLR_n", "2D", "2CLK"]
+outputs = ["2Q", "2Q_n"]
+vectors = ["1000 01", "1110 01", "1111 10", "1100 10", "0000 01"]

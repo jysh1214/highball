@@ -329,7 +329,7 @@ class Session:
     def part(self, id: str) -> dict[str, Any]:
         """One part from :meth:`state`: its fields, its pins with their holes
         and levels, and its live ``state`` (an LED's ``lit``, a button's
-        ``closed``, a chip's ``powered``)."""
+        ``closed``, a chip's ``powered`` and the ``registers`` it holds)."""
         for part in self.state()["parts"]:
             if part["id"].lower() == id.lower():
                 return part

@@ -103,6 +103,46 @@ def test_driving_signals_directly(demo):
     assert demo.state()["drivers"] == []
 
 
+def test_a_flip_flop_holds_what_it_was_clocked_with():
+    s = hb.Session()
+    s.place("power", vcc="T+1", gnd="T-1")
+    s.place("74HC74", at="F10")
+    s.wire("A10", "T+8")  # VCC
+    s.wire("J16", "T-13")  # GND
+
+    def held() -> str:
+        return s.part("U1")["state"]["registers"]["ff1"]
+
+    for pin, value in (("1CLR_n", 1), ("1PRE_n", 1), ("1D", 1), ("1CLK", 0)):
+        s.drive(f"U1.{pin}", value)
+    s.settle()
+    assert (held(), s.read("U1.1Q")) == ("X", "X"), "nothing has been clocked in yet"
+
+    s.drive("U1.1CLK", 1)
+    assert held() == "1", "the flip-flop has it at the edge,"
+    assert s.read("U1.1Q") == "X", "and the pin shows it a propagation delay later"
+    s.settle()
+    assert (s.read("U1.1Q"), s.read("U1.1Q_n")) == ("1", "0")
+
+    s.drive("U1.1D", 0)  # D changes while the clock is high, then the clock falls:
+    s.drive("U1.1CLK", 0)
+    s.settle()
+    assert (held(), s.read("U1.1Q")) == ("1", "1"), "neither of those is a rising edge"
+
+    s.drive("U1.1CLK", 1)
+    s.settle()
+    assert (held(), s.read("U1.1Q")) == ("0", "0")
+
+    s.drive("U1.1PRE_n", 0)  # preset needs no clock
+    s.settle()
+    assert (held(), s.read("U1.1Q")) == ("1", "1")
+
+    # The other flip-flop of the package was never touched.
+    assert s.part("U1")["state"]["registers"] == {"ff1": "1", "ff2": "X"}
+    s.reset()
+    assert held() == "X", "a reset is a power cycle"
+
+
 def test_rejected_commands_raise_with_a_code_and_change_nothing(demo):
     before = demo.state()
     with pytest.raises(hb.HighballError) as rejected:

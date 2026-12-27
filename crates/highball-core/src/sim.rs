@@ -109,6 +109,12 @@ enum Runtime {
         /// A scheduled change per output: (event sequence number, new signal).
         pending: Vec<Option<(u64, Signal)>>,
         powered: bool,
+        /// The chip's memory: the value of each of its registers.
+        state: Vec<Value>,
+        /// What each pin read the last time the chip looked.
+        seen: Vec<Value>,
+        /// What each register's clock amounted to the last time it looked.
+        clocks: Vec<Value>,
     },
     Switch {
         closed: bool,
@@ -349,18 +355,29 @@ impl Sim {
                     Some((
                         Element::Chip { def: old, .. },
                         Runtime::Chip {
-                            driven, powered, ..
+                            driven,
+                            powered,
+                            state,
+                            seen,
+                            clocks,
+                            ..
                         },
                     )),
                 ) if Arc::ptr_eq(def, &old) => Runtime::Chip {
                     pending: vec![None; driven.len()],
                     driven,
                     powered,
+                    state,
+                    seen,
+                    clocks,
                 },
                 (Element::Chip { def, .. }, _) => Runtime::Chip {
                     driven: vec![Signal::Z; def.outputs.len()],
                     pending: vec![None; def.outputs.len()],
                     powered: false,
+                    state: vec![Value::X; def.registers.len()],
+                    seen: vec![Value::X; def.pin_count],
+                    clocks: vec![Value::X; def.registers.len()],
                 },
                 // A held push button stays held through an edit; a toggle
                 // switch takes its position from the project.
@@ -459,6 +476,14 @@ impl Sim {
         }
     }
 
+    /// The value of each register of a chip, in the order of its spec.
+    pub fn chip_registers(&self, id: &str) -> Option<&[Value]> {
+        match self.runtime.get(*self.index.get(id)?)? {
+            Runtime::Chip { state, .. } => Some(state),
+            _ => None,
+        }
+    }
+
     pub fn chip_powered(&self, id: &str) -> Option<bool> {
         match self.runtime.get(*self.index.get(id)?)? {
             Runtime::Chip { powered, .. } => Some(*powered),
@@ -512,6 +537,33 @@ impl Sim {
             },
         );
         self.push(next_toggle, EventKind::Clock { key, generation });
+        self.changes += 1;
+        self.propagate();
+    }
+
+    /// Change several level drivers in the same instant: `Some` clips a
+    /// level on, `None` lets go. The circuit sees all of it at once, which
+    /// matters to a clocked chip: data that changes together with the clock
+    /// is not what the clock edge loads.
+    pub fn drive_levels(&mut self, changes: &[(&str, NetId, Option<Value>)]) {
+        for &(key, net, level) in changes {
+            match level {
+                Some(level) => {
+                    self.seq += 1;
+                    let driver = Driver {
+                        net,
+                        kind: DriverKind::Level,
+                        level,
+                        next_toggle: 0,
+                        generation: self.seq,
+                    };
+                    self.drivers.insert(Arc::from(key), driver);
+                }
+                None => {
+                    self.drivers.remove(key);
+                }
+            }
+        }
         self.changes += 1;
         self.propagate();
     }
@@ -942,6 +994,9 @@ impl Sim {
             driven,
             pending,
             powered,
+            state,
+            seen,
+            clocks,
         } = &mut self.runtime[element]
         else {
             unreachable!("chip elements always have chip runtime state")
@@ -950,6 +1005,69 @@ impl Sim {
             *powered = now_powered;
             self.changes += 1;
         }
+
+        // The registers first: they decide what the outputs will show.
+        if !now_powered {
+            // Without power the memory is gone.
+            state.fill(Value::X);
+            clocks.fill(Value::X);
+        } else if !def.registers.is_empty() {
+            // Expressions see the pins followed by the registers. `before`
+            // is the chip as it was when it last looked: a clock edge loads
+            // what was there just before it, as a real flip-flop does.
+            let with_state = |pins: &[Value]| -> Vec<Value> {
+                pins.iter().chain(state.iter()).copied().collect()
+            };
+            let (before, now) = (with_state(seen), with_state(&inputs));
+            let mut next_state = state.clone();
+            for (r, register) in def.registers.iter().enumerate() {
+                let current = state[r];
+                let clock = register.clock.eval(&now);
+                let was = std::mem::replace(&mut clocks[r], clock);
+                let loaded = || {
+                    let next = register.next.eval(&before);
+                    match register
+                        .enable
+                        .as_ref()
+                        .map_or(Value::One, |e| e.eval(&before))
+                    {
+                        Value::One => next,
+                        Value::Zero => current,
+                        // Maybe enabled: only certain if loading changes nothing.
+                        Value::X if next == current => current,
+                        Value::X => Value::X,
+                    }
+                };
+                let mut value = match (was, clock) {
+                    (Value::Zero, Value::One) => loaded(),
+                    // There may have been an edge, or not.
+                    (Value::Zero, Value::X) | (Value::X, Value::One) if loaded() != current => {
+                        Value::X
+                    }
+                    _ => current,
+                };
+                // Preset and clear need no clock; clear has the last word.
+                for (input, forced) in [
+                    (&register.preset, Value::One),
+                    (&register.clear, Value::Zero),
+                ] {
+                    match input.as_ref().map(|expr| expr.eval(&now)) {
+                        Some(Value::One) => value = forced,
+                        Some(Value::X) if value != forced => value = Value::X,
+                        _ => {}
+                    }
+                }
+                next_state[r] = value;
+            }
+            if *state != next_state {
+                *state = next_state;
+                self.changes += 1;
+            }
+        }
+        seen.clear();
+        seen.extend_from_slice(&inputs);
+        // From here on `inputs` is what the output expressions see.
+        inputs.extend(state.iter().copied());
         for (k, output) in def.outputs.iter().enumerate() {
             let desired = if now_powered {
                 def.output_signal(output, &inputs)

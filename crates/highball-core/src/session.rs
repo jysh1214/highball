@@ -917,10 +917,24 @@ impl Session {
                 .sim
                 .switch_closed(&part.id)
                 .map(|closed| json!({ "closed": closed })),
-            PartSpec::Chip { .. } => self
-                .sim
-                .chip_powered(&part.id)
-                .map(|powered| json!({ "powered": powered })),
+            PartSpec::Chip { chip, .. } => self.sim.chip_powered(&part.id).map(|powered| {
+                let mut state = json!({ "powered": powered });
+                // A sequential chip also shows what it remembers.
+                let names = self.library.get(chip).map(|def| &def.registers);
+                if let (Some(names), Some(values)) = (names, self.sim.chip_registers(&part.id)) {
+                    if !names.is_empty() {
+                        let registers: Map<String, Json> = names
+                            .iter()
+                            .zip(values)
+                            .map(|(register, value)| {
+                                (register.name.clone(), json!(value.as_char().to_string()))
+                            })
+                            .collect();
+                        state["registers"] = Json::Object(registers);
+                    }
+                }
+                state
+            }),
             PartSpec::SevenSegment { .. } => {
                 self.sim.display(&part.id).map(|(lit, overcurrent)| {
                     let segments: String = SEGMENTS

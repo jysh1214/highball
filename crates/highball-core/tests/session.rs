@@ -1098,3 +1098,99 @@ fn pins_named_alike_in_different_case_are_told_apart() {
     assert_eq!(read(&mut s, "U1.RBI_n"), "F9");
     assert_eq!(read(&mut s, "u1.rbi_n"), "F9"); // no exact match: case is ignored
 }
+
+#[test]
+fn a_counter_remembers_and_forgets_when_it_loses_power() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        &[
+            json!({"cmd": "place", "kind": "power", "vcc": "T+1", "gnd": "T-1"}),
+            json!({"cmd": "place", "kind": "74HC161", "at": "F5"}),
+            json!({"cmd": "connect", "a": "U1.VCC", "b": "T+"}),
+            json!({"cmd": "connect", "a": "U1.GND", "b": "T-"}),
+            json!({"cmd": "drive", "target": "U1.ENP", "value": 1}),
+            json!({"cmd": "drive", "target": "U1.ENT", "value": 1}),
+            json!({"cmd": "drive", "target": "U1.LOAD_n", "value": 1}),
+            json!({"cmd": "drive", "target": "U1.CLK", "value": 0}),
+            json!({"cmd": "drive", "target": "U1.CLR_n", "value": 1}),
+            json!({"cmd": "settle"}),
+        ],
+    );
+    // Never cleared: what it holds is anybody's guess.
+    assert_eq!(level(&mut s, "U1.QA"), "X");
+    assert_eq!(
+        part(&mut s, "U1")["state"]["registers"],
+        json!({"qa": "X", "qb": "X", "qc": "X", "qd": "X"})
+    );
+
+    let count = |s: &mut Session| {
+        ["U1.QD", "U1.QC", "U1.QB", "U1.QA"]
+            .map(|pin| level(s, pin))
+            .join("")
+    };
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "U1.CLR_n", "value": 0}),
+    );
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "U1.CLR_n", "value": 1}),
+    );
+    ok(&mut s, json!({"cmd": "settle"}));
+    assert_eq!(count(&mut s), "0000");
+
+    // Five clock pulses: the outputs follow each edge after the chip's delay.
+    for _ in 0..5 {
+        ok(
+            &mut s,
+            json!({"cmd": "drive", "target": "U1.CLK", "value": 1}),
+        );
+        ok(
+            &mut s,
+            json!({"cmd": "drive", "target": "U1.CLK", "value": 0}),
+        );
+    }
+    assert_eq!(part(&mut s, "U1")["state"]["registers"]["qa"], "1"); // counted already...
+    assert_eq!(count(&mut s), "0000"); // ...but the pins have not caught up
+    ok(&mut s, json!({"cmd": "settle"}));
+    assert_eq!(count(&mut s), "0101");
+
+    // A free-running clock: 16 more edges bring it back to where it was.
+    ok(
+        &mut s,
+        json!({"cmd": "clock", "target": "U1.CLK", "period": "100ns"}),
+    );
+    ok(&mut s, json!({"cmd": "step", "duration": "1600ns"}));
+    assert_eq!(count(&mut s), "0101");
+    ok(&mut s, json!({"cmd": "step", "duration": "300ns"}));
+    assert_eq!(count(&mut s), "1000");
+
+    // An unrelated edit leaves its memory alone...
+    ok(
+        &mut s,
+        json!({"cmd": "drive", "target": "U1.CLK", "value": 0}),
+    );
+    ok(
+        &mut s,
+        json!({"cmd": "place", "kind": "led", "anode": "A20", "cathode": "A21"}),
+    );
+    ok(&mut s, json!({"cmd": "settle"}));
+    assert_eq!(count(&mut s), "1000");
+    // ...but pulling its power wire wipes it.
+    let wires: Vec<String> = ok(&mut s, json!({"cmd": "state"}))["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["kind"] == "wire" && p["color"] == "red")
+        .map(|p| p["id"].as_str().unwrap().to_string())
+        .collect();
+    ok(&mut s, json!({"cmd": "remove", "ids": wires}));
+    ok(&mut s, json!({"cmd": "settle"}));
+    assert_eq!(part(&mut s, "U1")["state"]["powered"], false);
+    assert_eq!(level(&mut s, "U1.QA"), "Z");
+    ok(&mut s, json!({"cmd": "undo"}));
+    ok(&mut s, json!({"cmd": "settle"}));
+    assert_eq!(part(&mut s, "U1")["state"]["registers"]["qd"], "X");
+    assert_eq!(count(&mut s), "XXXX");
+}

@@ -1,0 +1,85 @@
+# 74HC161: 4-bit synchronous binary counter with asynchronous clear
+# Counts up at each rising edge of CLK while ENP and ENT are both high.
+# LOAD_n low loads D..A at the next edge instead (A is the least significant
+# bit). CLR_n low clears at once. RCO is high at 15 while ENT is high, to
+# chain counters.
+spec_version = 1
+name = "74HC161"
+aliases = ["74161", "74LS161", "74HCT161"]
+title = "4-bit binary counter"
+package = "DIP-16"
+pins = ["CLR_n", "CLK", "A", "B", "C", "D", "ENP", "GND", "LOAD_n", "ENT", "QD", "QC", "QB", "QA", "RCO", "VCC"]
+delay_ns = 19
+
+[power]
+vcc = "VCC"
+gnd = "GND"
+
+# Each bit either loads its input or toggles when all the bits below it are 1.
+[[register]]
+name = "qa"
+clock = "CLK"
+clear = "!CLR_n"
+next = "(!LOAD_n & A) | (LOAD_n & (qa ^ (ENP & ENT)))"
+
+[[register]]
+name = "qb"
+clock = "CLK"
+clear = "!CLR_n"
+next = "(!LOAD_n & B) | (LOAD_n & (qb ^ (ENP & ENT & qa)))"
+
+[[register]]
+name = "qc"
+clock = "CLK"
+clear = "!CLR_n"
+next = "(!LOAD_n & C) | (LOAD_n & (qc ^ (ENP & ENT & qa & qb)))"
+
+[[register]]
+name = "qd"
+clock = "CLK"
+clear = "!CLR_n"
+next = "(!LOAD_n & D) | (LOAD_n & (qd ^ (ENP & ENT & qa & qb & qc)))"
+
+[[output]]
+pin = "QA"
+expr = "qa"
+
+[[output]]
+pin = "QB"
+expr = "qb"
+
+[[output]]
+pin = "QC"
+expr = "qc"
+
+[[output]]
+pin = "QD"
+expr = "qd"
+
+[[output]]
+pin = "RCO"
+expr = "ENT & qa & qb & qc & qd"
+
+[[test]]
+name = "clear, count, load, hold, wrap"
+inputs = ["CLR_n", "LOAD_n", "ENP", "ENT", "D", "C", "B", "A", "CLK"]
+outputs = ["QD", "QC", "QB", "QA", "RCO"]
+vectors = [
+    "011100000 00000", # clear
+    "111100000 00000",
+    "111100001 00010", # 1
+    "111100000 00010",
+    "111100001 00100", # 2
+    "111100000 00100",
+    "111100001 00110", # 3
+    "101111100 00110", # load 14 requested; nothing until the clock
+    "101111101 11100", # 14
+    "111100000 11100",
+    "111100001 11111", # 15: ripple carry out
+    "110100000 11111", # ENP low: hold
+    "110100001 11111",
+    "111000000 11110", # ENT low: hold, and no carry out
+    "111000001 11110",
+    "111100000 11111",
+    "111100001 00000", # wraps to 0
+]

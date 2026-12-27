@@ -57,10 +57,37 @@ pub struct ChipSpec {
     pub delay_ns: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power: Option<PowerSpec>,
+    #[serde(default, rename = "register", skip_serializing_if = "Vec::is_empty")]
+    pub registers: Vec<RegisterSpec>,
     #[serde(default, rename = "output", skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<OutputSpec>,
     #[serde(default, rename = "test", skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<TestSpec>,
+}
+
+/// One bit of memory inside the chip: what makes a chip sequential.
+///
+/// The bit takes the value of `next` at each rising edge of `clock` (write
+/// `"!CLK_n"` for a falling edge), provided `enable` is true. What it
+/// captures is what was there just *before* the edge, as in a real
+/// flip-flop: data that changes together with the clock arrives too late.
+/// `clear` and `preset` act at once, without a clock, for as long as they
+/// are true; `clear` wins if both are. The bit is unknown (`X`) from power-up
+/// until something sets it.
+///
+/// Other expressions refer to the bit by `name`, like a pin.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterSpec {
+    pub name: String,
+    pub clock: String,
+    pub next: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -131,8 +158,20 @@ pub struct Output {
     pub enable: Option<Expr>,
     pub drive: DriveKind,
     pub delay: Time,
-    /// Pins this output depends on.
+    /// Pins this output depends on, directly or through registers.
     pub reads: Vec<usize>,
+}
+
+/// A compiled [`RegisterSpec`]. Expressions index a value list made of the
+/// pin readings followed by the register values.
+#[derive(Debug)]
+pub struct Register {
+    pub name: String,
+    pub clock: Expr,
+    pub next: Expr,
+    pub enable: Option<Expr>,
+    pub clear: Option<Expr>,
+    pub preset: Option<Expr>,
 }
 
 #[derive(Debug)]
@@ -170,6 +209,8 @@ pub struct ChipDef {
     pub vcc: Option<usize>,
     pub gnd: Option<usize>,
     pub outputs: Vec<Output>,
+    /// The chip's memory; empty for a combinational chip.
+    pub registers: Vec<Register>,
     /// Pins whose level the chip reacts to (inputs and power).
     pub watched: Vec<bool>,
     pub max_delay: Time,
@@ -230,6 +271,7 @@ struct Compiled {
     vcc: Option<usize>,
     gnd: Option<usize>,
     outputs: Vec<Output>,
+    registers: Vec<Register>,
     watched: Vec<bool>,
     tests: Vec<Test>,
 }
@@ -270,12 +312,29 @@ fn compile(spec: &ChipSpec) -> std::result::Result<Compiled, String> {
             return Err(format!("pin name {name:?} is used twice"));
         }
     }
+    for (i, register) in spec.registers.iter().enumerate() {
+        let name = &register.name;
+        if !valid_pin_name(name) || name == "NC" {
+            return Err(format!(
+                "register name {name:?} must use letters, digits and '_' and cannot be a bare number"
+            ));
+        }
+        if spec.pins.contains(name) {
+            return Err(format!("register {name:?} has the same name as a pin"));
+        }
+        if spec.registers[..i].iter().any(|other| other.name == *name) {
+            return Err(format!("register name {name:?} is used twice"));
+        }
+    }
+    // Expressions see the pins first, then the registers.
     let index = |name: &str| {
         if name == "NC" {
-            None
-        } else {
-            spec.pins.iter().position(|pin| pin == name)
+            return None;
         }
+        spec.pins.iter().position(|pin| pin == name).or_else(|| {
+            let register = spec.registers.iter().position(|r| r.name == name)?;
+            Some(pin_count + register)
+        })
     };
     let pin = |name: &str, what: &str| {
         index(name).ok_or_else(|| format!("{what} refers to unknown pin {name:?}"))
@@ -303,6 +362,71 @@ fn compile(spec: &ChipSpec) -> std::result::Result<Compiled, String> {
         }
         Ok((expr, reads))
     };
+    // Clocks and the asynchronous inputs come straight from pins.
+    let parse_pin_expr = |src: &str, what: &str| {
+        let (expr, reads) = parse_expr(src, what)?;
+        match reads.iter().find(|&&i| i >= pin_count) {
+            Some(&i) => Err(format!(
+                "{what} {src:?} reads register {}; it may only read pins",
+                spec.registers[i - pin_count].name
+            )),
+            None => Ok((expr, reads)),
+        }
+    };
+
+    let mut registers: Vec<Register> = Vec::new();
+    // What each register reads directly: pins and other registers.
+    let mut register_reads: Vec<Vec<usize>> = Vec::new();
+    for register in &spec.registers {
+        let what = format!("register {:?}", register.name);
+        let mut reads = Vec::new();
+        let (clock, more) = parse_pin_expr(&register.clock, &format!("{what}: clock"))?;
+        reads.extend(more);
+        let (next, more) = parse_expr(&register.next, &format!("{what}: next"))?;
+        reads.extend(more);
+        let mut optional = |src: &Option<String>, field: &str, pins_only: bool| match src {
+            Some(src) => {
+                let what = format!("{what}: {field}");
+                let parsed = if pins_only {
+                    parse_pin_expr(src, &what)
+                } else {
+                    parse_expr(src, &what)
+                };
+                let (expr, more) = parsed?;
+                reads.extend(more);
+                Ok::<_, String>(Some(expr))
+            }
+            None => Ok(None),
+        };
+        let enable = optional(&register.enable, "enable", false)?;
+        let clear = optional(&register.clear, "clear", true)?;
+        let preset = optional(&register.preset, "preset", true)?;
+        registers.push(Register {
+            name: register.name.clone(),
+            clock,
+            next,
+            enable,
+            clear,
+            preset,
+        });
+        register_reads.push(reads);
+    }
+    // The pins a set of pin and register indices leads back to.
+    let pins_behind = |start: Vec<usize>| {
+        let mut pins = Vec::new();
+        let mut visited = vec![false; register_reads.len()];
+        let mut todo = start;
+        while let Some(i) = todo.pop() {
+            if i < pin_count {
+                pins.push(i);
+            } else if !std::mem::replace(&mut visited[i - pin_count], true) {
+                todo.extend(&register_reads[i - pin_count]);
+            }
+        }
+        pins.sort_unstable();
+        pins.dedup();
+        pins
+    };
 
     let mut outputs: Vec<Output> = Vec::new();
     for out in &spec.outputs {
@@ -323,8 +447,7 @@ fn compile(spec: &ChipSpec) -> std::result::Result<Compiled, String> {
             }
             None => None,
         };
-        reads.sort_unstable();
-        reads.dedup();
+        let reads = pins_behind(reads);
         let delay = match out.delay_ns {
             Some(ns) => delay_ps(ns)?,
             None => default_delay,
@@ -343,7 +466,8 @@ fn compile(spec: &ChipSpec) -> std::result::Result<Compiled, String> {
     let mut watched = Vec::with_capacity(pin_count);
     for i in 0..pin_count {
         let drives = outputs.iter().any(|o| o.pin == i);
-        let reads = outputs.iter().any(|o| o.reads.contains(&i));
+        let reads = outputs.iter().any(|o| o.reads.contains(&i))
+            || register_reads.iter().any(|reads| reads.contains(&i));
         roles.push(if Some(i) == vcc {
             PinRole::Vcc
         } else if Some(i) == gnd {
@@ -439,6 +563,7 @@ fn compile(spec: &ChipSpec) -> std::result::Result<Compiled, String> {
         vcc,
         gnd,
         outputs,
+        registers,
         watched,
         tests,
     })
@@ -456,6 +581,7 @@ impl ChipDef {
             vcc,
             gnd,
             outputs,
+            registers,
             watched,
             tests,
         } = compiled;
@@ -469,6 +595,7 @@ impl ChipDef {
             vcc,
             gnd,
             outputs,
+            registers,
             watched,
             max_delay,
             tests,
@@ -508,15 +635,14 @@ impl ChipDef {
             let mut sim = Sim::new(Netlist::for_chip(self));
             let budget = self.max_delay * 8 + NS;
             for (v, vector) in test.vectors.iter().enumerate() {
-                for (&pin, level) in test.inputs.iter().zip(&vector.drive) {
-                    let key = self.pin_name(pin);
-                    match level {
-                        Some(value) => sim.drive_level(key, pin, *value),
-                        None => {
-                            sim.remove_driver(key);
-                        }
-                    }
-                }
+                // The whole vector is applied in one instant.
+                let changes: Vec<(&str, usize, Option<Value>)> = test
+                    .inputs
+                    .iter()
+                    .zip(&vector.drive)
+                    .map(|(&pin, level)| (self.pin_name(pin), pin, *level))
+                    .collect();
+                sim.drive_levels(&changes);
                 let deadline = sim.time() + budget;
                 sim.settle(deadline, u64::MAX);
                 for (&pin, expect) in test.outputs.iter().zip(&vector.expect) {
@@ -581,6 +707,9 @@ const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("74HC86", include_str!("../chips/74HC86.toml")),
     ("74HC125", include_str!("../chips/74HC125.toml")),
     ("74HC138", include_str!("../chips/74HC138.toml")),
+    ("74HC74", include_str!("../chips/74HC74.toml")),
+    ("74HC161", include_str!("../chips/74HC161.toml")),
+    ("74HC595", include_str!("../chips/74HC595.toml")),
     ("74LS48", include_str!("../chips/74LS48.toml")),
 ];
 
@@ -773,6 +902,97 @@ mod tests {
         assert!(broken(&|s| s.spec_version = 99).contains("not supported"));
         assert!(broken(&|s| s.name = "my chip".into()).contains("letters"));
         assert!(broken(&|s| s.delay_ns = Some(-1.0)).contains("out of range"));
+    }
+
+    fn counter_spec() -> ChipSpec {
+        parse_spec_toml(
+            r#"
+            name = "DIV4"
+            package = "DIP-8"
+            pins = ["CLK", "CLR_n", "EN", "Q0", "GND", "Q1", "NC", "VCC"]
+
+            [power]
+            vcc = "VCC"
+            gnd = "GND"
+
+            [[register]]
+            name = "b0"
+            clock = "CLK"
+            clear = "!CLR_n"
+            enable = "EN"
+            next = "!b0"
+
+            [[register]]
+            name = "b1"
+            clock = "CLK"
+            clear = "!CLR_n"
+            enable = "EN"
+            next = "b1 ^ b0"
+
+            [[output]]
+            pin = "Q0"
+            expr = "b0"
+
+            [[output]]
+            pin = "Q1"
+            expr = "b1"
+
+            [[test]]
+            name = "counts to three and wraps"
+            inputs = ["CLR_n", "EN", "CLK"]
+            outputs = ["Q1", "Q0"]
+            vectors = [
+                "010 00", "110 00", "111 01", "110 01", "111 10", "110 10", "111 11",
+                "100 11", "101 11", "110 11", "111 00",
+            ]
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn registers_compile_and_count() {
+        let def = Arc::new(ChipDef::compile(counter_spec()).unwrap());
+        assert_eq!(def.registers.len(), 2);
+        assert_eq!(def.run_tests(), Vec::<String>::new());
+        use PinRole::*;
+        // Pins that only feed registers are inputs all the same.
+        assert_eq!(
+            def.roles,
+            [Input, Input, Input, Output, Gnd, Output, Unused, Vcc]
+        );
+        // An output depends on every pin behind the register it shows.
+        assert_eq!(def.outputs[0].reads, [0, 1, 2]);
+        assert_eq!(
+            def.watched,
+            [true, true, true, false, true, false, false, true]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_registers() {
+        let broken = |edit: &dyn Fn(&mut ChipSpec)| {
+            let mut spec = counter_spec();
+            edit(&mut spec);
+            ChipDef::compile(spec).unwrap_err().message
+        };
+        assert!(broken(&|s| s.registers[0].name = "EN".into()).contains("same name as a pin"));
+        assert!(broken(&|s| s.registers[1].name = "b0".into()).contains("used twice"));
+        assert!(broken(&|s| s.registers[0].name = "9".into()).contains("bare number"));
+        assert!(broken(&|s| s.registers[1].clock = "b0".into()).contains("may only read pins"));
+        assert!(
+            broken(&|s| s.registers[1].clear = Some("b0".into())).contains("may only read pins")
+        );
+        assert!(broken(&|s| s.registers[0].next = "nope".into()).contains("unknown pin"));
+        assert!(broken(&|s| s.registers[0].clock = "VCC".into()).contains("reads power pin"));
+        let text = "name = \"T\"\npackage = \"DIP-4\"\npins = [\"A\", \"B\", \"C\", \"D\"]\n\
+                    [[register]]\nname = \"r\"\nclock = \"A\"\nnext = \"B\"\nreset = \"C\"\n";
+        assert!(
+            parse_spec_toml(text)
+                .unwrap_err()
+                .message
+                .contains("unknown field `reset`")
+        );
     }
 
     #[test]

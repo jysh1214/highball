@@ -44,7 +44,9 @@ file stays self-contained. The built-in chips in
 [`crates/highball-core/chips`](../crates/highball-core/chips) are written in
 this same format and make good examples: gates (74HC00, 02, 04, 08, 32, 86),
 open-drain outputs (74HC03), tri-state outputs (74HC125), a 3-to-8 decoder
-(74HC138) and a BCD to seven-segment decoder (74LS48).
+(74HC138), a BCD to seven-segment decoder (74LS48), and three chips with
+memory: a flip-flop (74HC74), a counter (74HC161) and a shift register
+(74HC595).
 
 ## Fields
 
@@ -57,6 +59,7 @@ open-drain outputs (74HC03), tri-state outputs (74HC125), a 3-to-8 decoder
 | `pins` | Pin names in pin-number order, pin 1 first. Letters, digits and `_`; use `"NC"` for unconnected pins |
 | `delay_ns` | Propagation delay of every output (default 10) |
 | `[power]` | `vcc` and `gnd`: the names of the two power pins |
+| `[[register]]` | One per bit of memory, see below. A chip without any is purely combinational |
 | `[[output]]` | One per driven pin, see below |
 | `[[test]]` | Test vectors, see below |
 
@@ -81,6 +84,68 @@ is 0, whatever `B` is.
 A pin that is driven by one output and read by an expression is
 bidirectional. A powered-down chip (see `[power]`) drives nothing.
 
+## Registers
+
+A `[[register]]` is one bit of memory inside the chip. This is a D flip-flop:
+
+```toml
+name = "DFF1"
+package = "DIP-8"
+pins = ["D", "CLK", "CLR_n", "GND", "NC", "Q_n", "Q", "VCC"]
+
+[power]
+vcc = "VCC"
+gnd = "GND"
+
+[[register]]
+name = "ff"
+clock = "CLK"
+next = "D"
+clear = "!CLR_n"
+
+[[output]]
+pin = "Q"
+expr = "ff"
+
+[[output]]
+pin = "Q_n"
+expr = "!ff"
+
+[[test]]
+inputs = ["CLR_n", "D", "CLK"]
+outputs = ["Q", "Q_n"]
+vectors = ["000 01", "110 01", "111 10", "100 10", "101 01"]
+```
+
+| Field | |
+|---|---|
+| `name` | How other expressions refer to the bit. Not the name of a pin |
+| `clock` | The bit loads at each rising edge of this expression; write `"!CLK_n"` for a falling edge. Pins only |
+| `next` | What it loads. May read pins and registers, so `"!ff"` toggles and `"other"` shifts |
+| `enable` | Optional. The edge is ignored while this is false |
+| `clear`, `preset` | Optional. Force the bit to 0 or 1 at once, without a clock, for as long as they are true. Pins only; `clear` wins if both are true |
+
+Three things to know:
+
+- A register loads what was there just *before* the clock edge, as a real
+  flip-flop does. Data that changes in the same instant as the clock arrives
+  too late. In a test, set the data in one vector and raise the clock in the
+  next.
+- Every register of a chip that sees the same edge loads together, each
+  from the others' old values. That is what makes a shift register or a
+  counter a few one-line `next` expressions.
+- A register is unknown (`X`) from power-up until something sets it, and
+  again whenever the chip loses power. A chip that can never be cleared or
+  loaded stays unknown, so give it a way in.
+
+The propagation delay applies to the outputs: a register changes at the
+edge, and the pins that show it follow `delay_ns` later.
+
+A chip's registers are part of its state, next to `powered`: in the `state`
+command's result, or `s.part("U1")["state"]["registers"]` in Python, as
+`{"ff": "1"}`. That is the place to look when the pins do not tell you what
+a chip is holding.
+
 ## Tests
 
 Each vector is `"<inputs> <outputs>"`, with one character per listed pin:
@@ -95,5 +160,7 @@ applied in order. Input pins that the test does not list are left floating.
 
 ## Limits
 
-Specs are combinational for now: there is no way yet to describe a flip-flop
-or a counter. Only DIP packages exist.
+Only DIP packages exist. A register's clock comes from pins, not from
+another register, so a ripple counter has to be written as a synchronous
+one. Analog parts of a chip (an oscillator, a comparator) cannot be
+described.

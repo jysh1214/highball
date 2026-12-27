@@ -33,6 +33,11 @@ A chip reacts to its inputs after its propagation delay. The delay is
 inertial: a pulse shorter than the delay is swallowed. A chip whose power
 pins are not at a solid 1 and 0 drives nothing at all.
 
+A chip with memory (a flip-flop, a counter, a shift register) loads its
+registers at a clock edge, from what its inputs were just before the edge.
+The registers are unknown at power-up and whenever the chip loses power; see
+[chip specs](chip-specs.md#registers).
+
 ## Time
 
 Time is a count of picoseconds that moves only when a client asks:

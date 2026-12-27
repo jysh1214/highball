@@ -99,7 +99,7 @@ def test_the_board_is_drawn(page):
     assert page.count("#board .hole") == 400
     assert page.count("#board .part") == 8  # U1, PWR1, 2 switches, 3 resistors, LED
     assert page.count("#board .wire") == 5
-    assert page.count("#palette .palette-item.chip") == 10
+    assert page.count("#palette .palette-item.chip") == 13
     assert page.browser.js("return document.title;") == "board.json · highball"
     # The clock is running, so the circuit has settled on its own: LED on.
     page.wait("document.querySelector('[data-part=LED1] .led-dome.lit')")

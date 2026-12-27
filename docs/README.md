@@ -30,6 +30,6 @@
 ## Not there yet
 
 - Analog behaviour of any kind, and microcontrollers.
-- Sequential chip specs (flip-flops, counters, memories).
+- Memories (RAM, ROM): a chip spec can hold a few dozen bits, not an array.
 - LEDs and diodes that conduct: two LEDs in series, or diode logic.
 - More than one board; a schematic view.
