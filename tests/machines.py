@@ -1,13 +1,16 @@
 """Whether computers can run here.
 
-A computer module's processor runs in the Spike RISC-V simulator, which is
-not part of highball, and Linux boots from files that are built, not kept
-in the repository. Tests that need either are skipped where it is missing,
-and say what is.
+A computer module's processor runs in the Spike RISC-V simulator: the one
+built with highball from third-party/, unless that was left out or
+HIGHBALL_SPIKE names another. Linux boots from files that are built, not
+kept in the repository. Tests that need either are skipped where it is
+missing, and say what is.
 """
 
 import functools
+import os
 import pathlib
+import shutil
 
 import pytest
 
@@ -29,6 +32,14 @@ def missing() -> str | None:
     s.step("1ms")
     state = s.part("CPU1")["state"]
     return None if state["status"] == "halted" else state.get("message", state["status"])
+
+
+def spike() -> str | None:
+    """The Spike that a computer would run on here, by highball's own order
+    of preference; None if there is none."""
+    import highball._core
+
+    return os.environ.get("HIGHBALL_SPIKE") or highball._core.BUNDLED_SPIKE or shutil.which("spike")
 
 
 def linux_missing() -> str | None:

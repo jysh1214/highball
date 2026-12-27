@@ -7,10 +7,12 @@
 //! ever runs when it is told to and for as long as it is told to, so the two
 //! simulations cannot drift apart, and a run is repeated exactly.
 //!
-//! Spike itself is not shipped with highball: it is looked for on the
-//! `PATH` (or where `HIGHBALL_SPIKE` says), and the plugin is compiled
-//! against its headers the first time it is needed.
+//! Which Spike: the one `HIGHBALL_SPIKE` names, if it is set; else the one
+//! that was built along with highball from `third-party/spike` (see
+//! `build.rs`), if one was; else `spike` on the `PATH`. Whichever it is, the
+//! plugin is compiled against its headers the first time it is needed.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
@@ -27,6 +29,9 @@ use highball_core::time::{NS, Time};
 
 /// One count of the machine's timer, which is what the plugin counts in.
 pub const TICK: Time = 100 * NS;
+
+/// Where the Spike that was built along with highball is, if one was.
+pub const BUNDLED: Option<&str> = option_env!("HIGHBALL_BUNDLED_SPIKE");
 
 const BRIDGE_SOURCE: &str = include_str!("../spike/bridge.cc");
 /// How long a new Spike may take to load its program and say hello.
@@ -53,6 +58,48 @@ fn fnv(parts: &[&[u8]]) -> u64 {
         }
     }
     hash
+}
+
+/// Which Spike to run: the one the user names, before the one that came
+/// with highball, before whatever `spike` is on the `PATH`.
+fn choose(named: Option<&OsStr>, bundled: Option<&Path>, path: &OsStr) -> Result<PathBuf> {
+    if let Some(named) = named {
+        let named = PathBuf::from(named);
+        if named.is_file() {
+            return Ok(named);
+        }
+        // Said and wrong is not the same as not said: no falling back.
+        return Err(Error::new(
+            "no_emulator",
+            format!(
+                "HIGHBALL_SPIKE is set to {}, which is not a file",
+                named.display()
+            ),
+        ));
+    }
+    if let Some(bundled) = bundled.filter(|bundled| bundled.is_file()) {
+        return Ok(bundled.to_path_buf());
+    }
+    let on_path = std::env::split_paths(path)
+        .map(|dir| dir.join("spike"))
+        .find(|candidate| candidate.is_file());
+    on_path.ok_or_else(|| {
+        let own = match bundled {
+            Some(gone) => format!(
+                "the one that was built with highball is no longer at {}",
+                gone.display()
+            ),
+            None => "this highball was built without the one in third-party/spike".to_string(),
+        };
+        Error::new(
+            "no_emulator",
+            format!(
+                "a computer needs the Spike RISC-V simulator to run, and there is none: {own}, \
+                 HIGHBALL_SPIKE is not set, and `spike` is not on the PATH. Build highball with \
+                 its Spike, or set HIGHBALL_SPIKE to one of your own (see docs/computers.md)"
+            ),
+        )
+    })
 }
 
 /// A checksum of a picture, to tell whether it has changed.
@@ -93,31 +140,9 @@ impl Spike {
     }
 
     fn find_binary() -> Result<PathBuf> {
-        if let Some(given) = std::env::var_os("HIGHBALL_SPIKE").filter(|value| !value.is_empty()) {
-            let path = PathBuf::from(given);
-            if path.is_file() {
-                return Ok(path);
-            }
-            return Err(Error::new(
-                "no_emulator",
-                format!(
-                    "HIGHBALL_SPIKE is set to {}, which is not a file",
-                    path.display()
-                ),
-            ));
-        }
+        let named = std::env::var_os("HIGHBALL_SPIKE").filter(|value| !value.is_empty());
         let path = std::env::var_os("PATH").unwrap_or_default();
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("spike"))
-            .find(|candidate| candidate.is_file())
-            .ok_or_else(|| {
-                Error::new(
-                    "no_emulator",
-                    "a computer needs the Spike RISC-V simulator to run, and `spike` is not on the \
-                     PATH: install it (https://github.com/riscv-software-src/riscv-isa-sim), or \
-                     set HIGHBALL_SPIKE to where it is",
-                )
-            })
+        choose(named.as_deref(), BUNDLED.map(Path::new), &path)
     }
 
     /// Where the headers of this Spike are: `include` next to its `bin`.
@@ -633,6 +658,57 @@ mod tests {
         );
         tail.read(&mut text);
         assert_eq!(text, b"after\nmore\n", "nothing new, nothing read");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_users_spike_comes_before_ours_and_ours_before_any_other() {
+        let dir = private_dir().unwrap();
+        let program = |name: &str| {
+            let at = dir.join(name);
+            fs::create_dir_all(&at).unwrap();
+            File::create(at.join("spike")).unwrap();
+            at.join("spike")
+        };
+        let (own, bundled, other) = (program("own"), program("bundled"), program("other"));
+        let path = std::env::join_paths([dir.join("empty"), dir.join("other")]).unwrap();
+        let nowhere = std::env::join_paths([dir.join("empty")]).unwrap();
+        let gone = dir.join("gone").join("spike");
+
+        // Named by the user: that one, whatever else there is.
+        assert_eq!(
+            choose(Some(own.as_os_str()), Some(&bundled), &path).unwrap(),
+            own
+        );
+        // Not named: the one that came with highball, before the PATH.
+        assert_eq!(choose(None, Some(&bundled), &path).unwrap(), bundled);
+        // None came with it, or it has gone since: the PATH.
+        assert_eq!(choose(None, None, &path).unwrap(), other);
+        assert_eq!(choose(None, Some(&gone), &path).unwrap(), other);
+
+        // A name that is wrong is an error, not a reason to look elsewhere.
+        let wrong = choose(Some(gone.as_os_str()), Some(&bundled), &path).unwrap_err();
+        assert_eq!(wrong.code, "no_emulator");
+        assert!(
+            wrong.message.starts_with("HIGHBALL_SPIKE is set to"),
+            "{}",
+            wrong.message
+        );
+        // And with nothing anywhere, the message says what was looked for.
+        let none = choose(None, None, &nowhere).unwrap_err();
+        assert!(
+            none.message
+                .contains("built without the one in third-party/spike"),
+            "{}",
+            none.message
+        );
+        let none = choose(None, Some(&gone), &nowhere).unwrap_err();
+        assert!(none.message.contains("is no longer at"), "{}", none.message);
+        assert!(
+            none.message.contains("HIGHBALL_SPIKE is not set"),
+            "{}",
+            none.message
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

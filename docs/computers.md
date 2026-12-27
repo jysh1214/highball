@@ -22,18 +22,41 @@ highball serve examples/linux_board.json      # Linux (build its files first, se
 
 The processor is not simulated by highball itself but by
 [Spike](https://github.com/riscv-software-src/riscv-isa-sim), the RISC-V
-project's own simulator, which has to be installed:
+project's own simulator. Its source comes with highball, in
+[`third-party/spike`](../third-party/README.md), and is built along with it:
 
-- `spike` on the `PATH`, or `HIGHBALL_SPIKE` set to where it is.
-- Spike's headers next to it (`make install` puts them in `include`, beside
-  `bin`), or `HIGHBALL_SPIKE_INCLUDE` set to where they are.
-- A C++ compiler (`c++`, or whatever `CXX` names). The piece that joins
-  Spike to the board is compiled the first time a computer starts, once for
-  each Spike, and kept in `~/.cache/highball` (or `HIGHBALL_CACHE`).
+```sh
+cargo build     # the first time, this builds Spike too: a minute or a few
+```
 
-It was written against Spike 1.1.1-dev (commit `2c300cd9`), on Linux.
-Without Spike everything else works as before, and a computer that should
-be running says in the [diagnostics](#diagnostics) what is missing.
+That takes make and a C++ compiler, and is done once: the result is kept in
+`target/spike` until the source in `third-party/` changes. The same happens
+under `uv sync`, for the Python package.
+
+You do not have to have it built, and you can use a Spike of your own:
+
+| Variable | When | Does |
+|---|---|---|
+| `HIGHBALL_BUILD_SPIKE=0` | building | Leaves out the Spike in `third-party/`: nothing of it is compiled |
+| `HIGHBALL_SPIKE=/path/to/spike` | running | Uses that Spike, in preference to the one that was built with highball |
+| `HIGHBALL_SPIKE_INCLUDE=DIR` | running | Where that Spike's headers are, if not in `include` next to its `bin` (where `make install` puts them) |
+| `HIGHBALL_CACHE=DIR` | running | Where the piece that joins Spike to the board is kept, instead of `~/.cache/highball` |
+
+A computer runs on the first of these that there is: the Spike that
+`HIGHBALL_SPIKE` names, the one built with highball, `spike` on the `PATH`.
+A `HIGHBALL_SPIKE` that names no file is an error, not a reason to look
+further. To leave the build out for good, say so once in
+`.cargo/config.toml`: `HIGHBALL_BUILD_SPIKE = "0"` under `[env]`
+([`third-party/README.md`](../third-party/README.md) has it written out).
+
+Whichever Spike it is, the piece that joins it to the board is compiled the
+first time a computer starts, once for each Spike, with `c++` (or whatever
+`CXX` names).
+
+The Spike in `third-party/` is 1.1.1-dev, commit `2c300cd9`, and that is the
+one highball is written against and tested with, on Linux. Without any
+Spike everything else works as before, and a computer that should be
+running says in the [diagnostics](#diagnostics) what is missing.
 
 **Firmware is kept in its box.** Spike by itself lets the program it runs
 open, write and delete files on the machine it runs on, which is not what

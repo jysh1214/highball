@@ -28,6 +28,9 @@ cache-keys = [
     { file = "crates/**/*.rs" },
     { file = "crates/highball-core/chips/*.toml" },
     { file = "crates/highball-cosim/spike/*.cc" },
+    # The Spike that is built into it: which one, and whether at all.
+    { file = "third-party/SPIKE_VERSION" },
+    { env = "HIGHBALL_BUILD_SPIKE" },
 ]
 
 [tool.pytest.ini_options]

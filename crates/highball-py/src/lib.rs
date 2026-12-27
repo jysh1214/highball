@@ -37,5 +37,7 @@ impl Core {
 fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Core>()?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    // Where the Spike that was built with this package is, or None.
+    module.add("BUNDLED_SPIKE", highball_cosim::spike::BUNDLED)?;
     Ok(())
 }

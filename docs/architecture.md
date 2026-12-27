@@ -9,6 +9,7 @@
 | `python/highball` | The Python API, a thin wrapper over the protocol |
 | `web` | The browser UI: plain ES modules and SVG, no build step |
 | `examples`, `tests` | Circuits, each as a script and a saved project, and the firmware some of them run; Python, server and browser tests |
+| `third-party/spike` | The source of Spike, as it is upstream. Built by `highball-cosim`'s build script into `target/spike`, unless `HIGHBALL_BUILD_SPIKE=0` |
 
 ## One session, one protocol
 
@@ -63,6 +64,9 @@ Host ── Session (the board)
         └── bridge.cc, a plugin of ours inside it: the pins and the
             frame buffer, and a Unix socket back to the Host
 ```
+
+Which Spike: the one `HIGHBALL_SPIKE` names, else the one that was built
+from `third-party/spike` along with highball, else `spike` on the `PATH`.
 
 Spike runs only when the Host tells it to, one time slice (5 µs) or more at
 a time, and stops to report what its pins did. The Host applies that to the

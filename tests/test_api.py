@@ -3,9 +3,12 @@ driven the way a script or an agent would drive it."""
 
 import doctest
 import json
+import os
 import pathlib
 import random
 import runpy
+import subprocess
+import sys
 
 import pytest
 
@@ -659,6 +662,52 @@ def test_firmware_cannot_reach_the_files_of_this_machine(tmp_path, monkeypatch):
     assert (state["status"], state["exit_code"]) == ("halted", 0)
     assert [path.name for path in tmp_path.iterdir()] == ["highball-victim"]
     assert (tmp_path / "highball-victim").read_text() == "still here"
+
+
+def test_a_spike_named_wrongly_is_an_error_not_a_reason_to_look_further(monkeypatch, tmp_path):
+    # Whatever other Spike there is: what the user says, goes.
+    monkeypatch.setenv("HIGHBALL_SPIKE", str(tmp_path / "no-such-spike"))
+    s = computer("hello.elf")
+    s.step("1ms")
+    state = s.part("CPU1")["state"]
+    assert state["status"] == "failed"
+    assert state["message"] == f"HIGHBALL_SPIKE is set to {tmp_path / 'no-such-spike'}, which is not a file"
+    assert [d["code"] for d in s.diagnostics()] == ["emulator_failed", "no_signal"]
+
+
+@machines.needs_spike
+def test_a_spike_of_the_users_own_is_used_in_preference(tmp_path):
+    # A Spike of "the user's own": a script that says it was called and
+    # then is the real one. Named by HIGHBALL_SPIKE, it is what runs, though
+    # the Spike that was built with highball is there as well.
+    real = pathlib.Path(machines.spike()).resolve()
+    called = tmp_path / "called"
+    own = tmp_path / "own" / "bin" / "spike"
+    own.parent.mkdir(parents=True)
+    own.write_text(f'#!/bin/sh\necho called >> "{called}"\nexec "{real}" "$@"\n')
+    own.chmod(0o755)
+    script = (
+        "import highball as hb\n"
+        "s = hb.Session()\n"
+        "s.place('power', vcc='T+1', gnd='T-1')\n"
+        f"s.place('computer', at='G3', firmware={{'elf': {str(machines.FIRMWARE / 'hello.elf')!r}}})\n"
+        "s.connect('CPU1.VCC', 'T+'); s.connect('CPU1.GND', 'T-')\n"
+        "s.step('1ms')\n"
+        "state = s.part('CPU1')['state']\n"
+        "print(state['status'], state.get('message'), repr(s.console('CPU1')))\n"
+    )
+    environment = dict(
+        os.environ,
+        HIGHBALL_SPIKE=str(own),
+        # Its headers are where the real one's are, not next to the script.
+        HIGHBALL_SPIKE_INCLUDE=str(real.parent.parent / "include"),
+        HIGHBALL_CACHE=str(tmp_path / "cache"),
+    )
+    ran = subprocess.run([sys.executable, "-c", script], env=environment, capture_output=True, text=True, timeout=120)
+    assert ran.stdout.strip() == "halted its program has ended 'hello from the breadboard\\n'", ran.stdout + ran.stderr
+    assert called.read_text() == "called\n"
+    # The piece that joins Spike to the board was built for that Spike, where it was told to keep it.
+    assert [path.suffix for path in sorted((tmp_path / "cache").iterdir())] == [".cc", ".so"]
 
 
 def test_console_text_is_what_a_terminal_would_show():
