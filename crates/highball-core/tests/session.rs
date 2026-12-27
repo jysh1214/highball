@@ -1194,3 +1194,121 @@ fn a_counter_remembers_and_forgets_when_it_loses_power() {
     assert_eq!(part(&mut s, "U1")["state"]["registers"]["qd"], "X");
     assert_eq!(count(&mut s), "XXXX");
 }
+
+#[test]
+fn a_circuit_board_is_laid_out_from_the_circuit() {
+    let mut s = demo();
+    let board = ok(&mut s, json!({"cmd": "pcb"}));
+
+    // Every part but the wires is on it, and every net is routed.
+    let ids: Vec<&str> = board["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["LED1", "PWR1", "R1", "R2", "R3", "SW1", "SW2", "U1"]);
+    assert_eq!(board["unrouted"], json!([]));
+    assert_eq!(board["stats"]["unrouted"], 0);
+    assert!(!board["tracks"].as_array().unwrap().is_empty());
+
+    // Its nets are the circuit's nets, under the same names: each one that
+    // joins two pins or more, with exactly those pins.
+    let netlist = ok(&mut s, json!({"cmd": "netlist"}));
+    let pins = |net: &Json, key: &str| -> Vec<String> {
+        let mut pins: Vec<String> = net[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pin| format!("{}.{}", pin["part"].as_str().unwrap(), pin["n"]))
+            .collect();
+        pins.sort();
+        pins
+    };
+    let mut expected: Vec<(String, Vec<String>)> = netlist["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|net| net["pins"].as_array().unwrap().len() >= 2)
+        .map(|net| (net["name"].as_str().unwrap().to_string(), pins(net, "pins")))
+        .collect();
+    let mut laid: Vec<(String, Vec<String>)> = board["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|net| (net["name"].as_str().unwrap().to_string(), pins(net, "pads")))
+        .collect();
+    laid.sort();
+    expected.sort();
+    assert_eq!(laid, expected);
+    assert_eq!(laid.len(), 6);
+
+    // The board follows the circuit, not the breadboard. Holding a button
+    // down, or moving a lead to another hole of the same strip, changes
+    // nothing about it.
+    ok(&mut s, json!({"cmd": "press", "id": "SW1"}));
+    assert_eq!(ok(&mut s, json!({"cmd": "pcb"})), board);
+    ok(&mut s, json!({"cmd": "release", "id": "SW1"}));
+    ok(
+        &mut s,
+        json!({"cmd": "update", "id": "LED1", "cathode": "B-20"}),
+    );
+    assert_eq!(ok(&mut s, json!({"cmd": "pcb"})), board);
+
+    // A new connection does: the second gate's input now hangs on the
+    // first one's output.
+    ok(
+        &mut s,
+        json!({"cmd": "connect", "a": "U1.2A", "b": "U1.1Y"}),
+    );
+    let changed = ok(&mut s, json!({"cmd": "pcb"}));
+    assert_ne!(changed, board);
+    assert_eq!(changed["stats"]["unrouted"], 0);
+    let output = changed["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|net| pins(net, "pads").contains(&"U1.3".to_string()))
+        .unwrap();
+    assert_eq!(pins(output, "pads"), ["R3.1", "U1.3", "U1.4"]);
+
+    // Taking it back gives the first board again, to the last coordinate.
+    ok(&mut s, json!({"cmd": "undo"}));
+    assert_eq!(ok(&mut s, json!({"cmd": "pcb"})), board);
+
+    // So does a session that never laid out anything else.
+    let mut fresh = demo();
+    ok(
+        &mut fresh,
+        json!({"cmd": "update", "id": "LED1", "cathode": "B-20"}),
+    );
+    assert_eq!(ok(&mut fresh, json!({"cmd": "pcb"})), board);
+
+    assert_eq!(
+        fails(&mut s, json!({"cmd": "pcb", "layers": 4})),
+        "bad_request"
+    );
+}
+
+#[test]
+fn a_board_with_nothing_on_it_can_still_be_asked_for() {
+    let mut s = Session::default();
+    let board = ok(&mut s, json!({"cmd": "pcb"}));
+    assert_eq!(board["parts"], json!([]));
+    assert_eq!(board["tracks"], json!([]));
+    assert_eq!(board["stats"]["parts"], 0);
+
+    // Parts that are not connected to anything are placed all the same.
+    ok(
+        &mut s,
+        json!({"cmd": "place", "kind": "resistor", "a": "A1", "b": "A5"}),
+    );
+    ok(
+        &mut s,
+        json!({"cmd": "place", "kind": "74HC00", "at": "F10"}),
+    );
+    let board = ok(&mut s, json!({"cmd": "pcb"}));
+    assert_eq!(board["stats"]["parts"], 2);
+    assert_eq!(board["stats"]["nets"], 0);
+    assert_eq!(board["tracks"], json!([]));
+}

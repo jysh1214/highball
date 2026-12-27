@@ -4,12 +4,14 @@ driven the way a script or an agent would drive it."""
 import doctest
 import json
 import pathlib
+import random
 import runpy
 
 import pytest
 
 import highball as hb
 import highball._session
+import pcb_rules
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 example = runpy.run_path(str(ROOT / "examples" / "nand_led.py"))
@@ -83,6 +85,136 @@ def test_example_builds_checks_itself_and_matches_its_saved_project(name):
     assert [d for d in s.diagnostics() if d["severity"] != "info"] == []
     # The saved file loads back as the same project.
     assert hb.load(ROOT / "examples" / f"{name}.json").save() == saved
+
+
+EXAMPLES = ["nand_led", "bcd_display", "sr_latch", "full_adder", "decoder_chaser", "shared_bus", "hex_display"]
+
+
+@pytest.mark.parametrize("name", EXAMPLES)
+def test_every_example_makes_a_sound_circuit_board(name):
+    s = hb.load(ROOT / "examples" / f"{name}.json")
+    board = s.pcb()
+    # Everything is connected and the copper keeps its distance: measured on
+    # the finished board, not taken on the router's word.
+    assert board["unrouted"] == []
+    assert board["stats"]["unrouted"] == 0
+    assert pcb_rules.problems(board) == []
+
+    # The board carries the project's parts (a wire is not one)...
+    parts = {part["id"]: part["kind"] for part in s.state()["parts"] if part["kind"] != "wire"}
+    assert {part["id"]: part["kind"] for part in board["parts"]} == parts
+
+    # ...joined into the circuit's nets, under the same names.
+    def pins(net: dict, key: str) -> list[str]:
+        return sorted(f"{pin['part']}.{pin['n']}" for pin in net[key])
+
+    expected = {net["name"]: pins(net, "pins") for net in s.netlist() if len(net["pins"]) >= 2}
+    assert {net["name"]: pins(net, "pads") for net in board["nets"]} == expected
+    on_board = {name: [] for name in expected}
+    for part in board["parts"]:
+        for pad in part["pads"]:
+            if pad["net"] is not None:
+                on_board[pad["net"]].append(f"{part['id']}.{pad['n']}")
+    assert {name: sorted(pads) for name, pads in on_board.items()} == expected
+
+    # Laid out again from scratch, it is the same board.
+    assert hb.load(ROOT / "examples" / f"{name}.json").pcb() == board
+
+
+def random_circuit(seed: int) -> hb.Session:
+    """A few chips with resistors, LEDs and switches hung on them and wires
+    strung between their pins, all at random: nothing that works, but a
+    netlist like no hand-made example has."""
+    rng = random.Random(seed)
+    s = hb.Session()
+    s.new("full")
+    s.place("power", vcc="T+1", gnd="T-1")
+    column = 3
+    for _ in range(rng.randint(1, 4)):
+        s.place(rng.choice(["74HC00", "74HC04", "74HC86", "74HC125", "74HC138", "74HC74", "74HC161", "74HC595", "74LS48"]), at=f"F{column}")
+        column += 10
+    if rng.random() < 0.5:
+        s.place("seven_segment", at=f"H{column}")
+        column += 8
+    pins = [f"{part['id']}.{pin['n']}" for part in s.state()["parts"] if part["kind"] != "power" for pin in part["pins"]]
+    free = [f"{row}{c}" for c in range(column + 1, 62) for row in "ABCDEFGHIJ"]
+    rng.shuffle(free)
+    leads = {"resistor": ("a", "b"), "led": ("anode", "cathode"), "switch": ("a", "b"), "button": ("a", "b")}
+    wanted = []
+    for _ in range(rng.randint(2, 14)):
+        kind = rng.choice(["resistor", "resistor", "led", "switch", "button"])
+        a, b = free.pop(), free.pop()
+        s.place(kind, **dict(zip(leads[kind], (a, b))))
+        wanted += [(a, rng.choice([*pins, "T+", "T-", "T-"])), (b, rng.choice([*pins, "T+", "T-", "T-"]))]
+    wanted += [(rng.choice(pins), rng.choice([*pins, "T+", "T-"])) for _ in range(rng.randint(2, 16))]
+    for a, b in wanted:
+        try:
+            s.connect(a, b)
+        except hb.HighballError:
+            pass  # a strip with no hole left: one connection fewer
+    return s
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_random_circuits_make_sound_circuit_boards(seed):
+    s = random_circuit(seed)
+    board = s.pcb()
+    assert board["unrouted"] == []
+    assert pcb_rules.problems(board) == []
+    joined = {net["name"]: len(net["pins"]) for net in s.netlist() if len(net["pins"]) >= 2}
+    assert {net["name"]: len(net["pads"]) for net in board["nets"]} == joined
+    assert board["stats"]["parts"] == sum(part["kind"] != "wire" for part in s.state()["parts"])
+
+
+def test_the_design_rule_check_can_tell_a_broken_board():
+    board = hb.load(ROOT / "examples" / "bcd_display.json").pcb()
+    assert pcb_rules.problems(board) == []
+
+    def broken(change) -> str:
+        copy = json.loads(json.dumps(board))
+        change(copy)
+        return "\n".join(pcb_rules.problems(copy))
+
+    # A piece of track gone: its net is in two.
+    assert "is in 2 pieces, not 1" in broken(lambda b: b["tracks"].pop(3))
+
+    # Tracks wider than the gaps they run through.
+    def widen(b: dict) -> None:
+        for track in b["tracks"]:
+            track["width"] = 1.4
+
+    assert "mm apart" in broken(widen)
+
+    # A stray track from a pad of one net to a pad of another.
+    def short(b: dict) -> None:
+        a, z = b["parts"][0]["pads"][0], b["parts"][-1]["pads"][0]
+        assert a["net"] != z["net"]
+        b["tracks"].append({"net": a["net"], "layer": "top", "width": 0.3, "points": [[a["x"], a["y"]], [z["x"], z["y"]]]})
+
+    assert "mm apart" in broken(short)
+
+    # A via dropped next to somebody else's pad.
+    def crowd(b: dict) -> None:
+        pad = b["parts"][0]["pads"][0]
+        other = next(net["name"] for net in b["nets"] if net["name"] != pad["net"])
+        b["vias"].append({"net": other, "x": pad["x"] + 1.27, "y": pad["y"], "size": 0.8, "drill": 0.4})
+
+    assert "via at" in broken(crowd)
+
+    # The board cut too small for what is on it.
+    def shrink(b: dict) -> None:
+        b["width"] -= 6
+
+    assert "too near the edge" in broken(shrink)
+
+    # A connection the board owns up to is not a fault of the check's.
+    def admit(b: dict) -> None:
+        track = b["tracks"].pop(3)
+        net = next(net for net in b["nets"] if net["name"] == track["net"])
+        net["routed"] = False
+        b["unrouted"].append({"net": track["net"], "from": {}, "to": {}})
+
+    assert broken(admit) == ""
 
 
 def test_time_moves_only_when_asked(demo):

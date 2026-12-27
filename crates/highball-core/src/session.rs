@@ -23,6 +23,7 @@ use crate::chip::{ChipDef, ChipSpec, Library, parse_spec_toml};
 use crate::error::{Result, bail, err};
 use crate::logic::{Signal, Value};
 use crate::netlist::{NetId, Netlist, SEGMENTS};
+use crate::pcb;
 use crate::project::{KINDS, LED_COLORS, Occupancy, Part, PartSpec, Project, WIRE_COLORS};
 use crate::sim::{DriverKind, Sim};
 use crate::time::{Dur, MS, Time, format_time, parse_frequency, period_of_hz};
@@ -56,6 +57,10 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         "diagnostics",
         "Problems with the circuit as it stands: shorts, contention, floating inputs, ...",
+    ),
+    (
+        "pcb",
+        "A printed circuit board laid out from the circuit: board size, parts with their pads, tracks, vias, and what could not be routed.",
     ),
     (
         "read",
@@ -134,6 +139,8 @@ pub struct Session {
     undo: Vec<Project>,
     redo: Vec<Project>,
     version: u64,
+    /// The last circuit board laid out, and what it was laid out from.
+    pcb_cache: Option<(pcb::Input, pcb::Layout)>,
 }
 
 impl Default for Session {
@@ -374,6 +381,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             version: 0,
+            pcb_cache: None,
         })
     }
 
@@ -973,6 +981,31 @@ impl Session {
         Ok(json!({ "id": part.id, "holes": holes, "pins": pins }))
     }
 
+    /// The circuit board for the project as it stands.
+    ///
+    /// Laying a board out takes a moment, and the result depends only on
+    /// which parts there are and how they are joined, so it is kept: moving
+    /// a wire to another hole of the same strip, flipping a switch or
+    /// recoloring an LED gives the very same board back.
+    pub fn pcb(&mut self) -> Result<Json> {
+        let (input, nets) =
+            pcb::Input::from_project(&self.project, &self.library, self.sim.netlist())?;
+        let (input, layout) = match self.pcb_cache.take() {
+            Some((kept, layout)) if kept == input => (kept, layout),
+            _ => {
+                let layout = pcb::generate(&input);
+                (input, layout)
+            }
+        };
+        let names: Vec<String> = nets
+            .iter()
+            .map(|&net| self.net_name(net).to_string())
+            .collect();
+        let board = layout.to_json(&input, &names);
+        self.pcb_cache = Some((input, layout));
+        Ok(board)
+    }
+
     fn nets_json(&self, all: bool) -> Vec<Json> {
         let netlist = self.sim.netlist();
         netlist
@@ -1181,6 +1214,10 @@ impl Session {
             "diagnostics" => {
                 parse::<NoArgs>(cmd, args)?;
                 Ok(json!(self.sim.diagnostics()))
+            }
+            "pcb" => {
+                parse::<NoArgs>(cmd, args)?;
+                self.pcb()
             }
             "read" => {
                 let ReadArgs { target, targets } = parse(cmd, args)?;

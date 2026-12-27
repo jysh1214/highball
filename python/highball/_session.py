@@ -342,6 +342,23 @@ class Session:
             raise HighballError("bad_target", f"{id} is not an LED")
         return state["lit"]
 
+    def pcb(self) -> dict[str, Any]:
+        """A printed circuit board laid out from the circuit.
+
+        The parts are placed and their nets routed as tracks on two layers,
+        automatically; nothing of the breadboard's arrangement carries over,
+        only what is connected to what. Lengths are in millimetres from the
+        board's top left corner.
+
+        The result has ``width`` and ``height``; ``parts`` (each with its
+        ``footprint``, ``rotation``, ``body`` outline and ``pads``, and each
+        pad with its position and ``net``); ``tracks`` (``net``, ``layer``
+        "top" or "bottom", ``width`` and the ``points`` the track runs
+        through); ``vias``; ``nets``; ``unrouted``, the connections no way
+        was found for (empty on a finished board); and ``stats``.
+        """
+        return self.command("pcb")
+
     def diagnostics(self) -> list[dict[str, Any]]:
         """What is wrong with the circuit right now, most severe first.
 

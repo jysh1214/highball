@@ -15,6 +15,7 @@
 //! * [`project`]: the saved document (parts in holes) and its rules.
 //! * [`netlist`]: project → nets and elements.
 //! * [`sim`]: the event-driven engine, which only ever sees a netlist.
+//! * [`pcb`]: a circuit board laid out from the same netlist.
 //! * [`session`]: project + simulation + undo history behind the command
 //!   protocol.
 
@@ -24,6 +25,7 @@ pub mod error;
 pub mod expr;
 pub mod logic;
 pub mod netlist;
+pub mod pcb;
 pub mod project;
 pub mod session;
 pub mod sim;

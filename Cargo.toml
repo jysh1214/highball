@@ -18,3 +18,9 @@ serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]
 debug = "line-tables-only"
+
+# The simulation and layout engines are compute-bound, and a debug build
+# runs them an order of magnitude slower. `cargo run` and the tests use the
+# dev profile, so the core is optimised there too.
+[profile.dev.package.highball-core]
+opt-level = 2
