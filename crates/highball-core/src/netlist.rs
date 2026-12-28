@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::board::{Hole, Strip};
 use crate::chip::{ChipDef, Library};
 use crate::error::Result;
-use crate::project::{PartSpec, Project};
+use crate::project::{ComputerKind, PI_GROUND, PI_HIGH, PartSpec, Project};
 use crate::util::UnionFind;
 
 pub type NetId = usize;
@@ -90,11 +90,13 @@ pub enum Element {
         closed: bool,
         momentary: bool,
     },
-    /// A computer module. `pins` are the nets of its pins, in the order of
-    /// [`crate::project::COMPUTER_PINS`]. What its pins do is not decided
-    /// here: something outside the simulation runs its processor.
+    /// A computer: the module, or a Raspberry Pi. `pins` are the nets of
+    /// its pins, in the order of [`ComputerKind::pins`]. What its pins do
+    /// is not decided here: something outside the simulation runs its
+    /// processor.
     Computer {
         id: String,
+        kind: ComputerKind,
         pins: Vec<NetId>,
     },
     /// A screen: it shows the picture of the computer whose video output
@@ -166,7 +168,8 @@ impl Netlist {
             let placed = part.placed(board, library)?;
             let is_wire = matches!(part.spec, PartSpec::Wire { .. });
             // Parts whose pins are numbered, and are called by number.
-            let is_chip = matches!(part.spec, PartSpec::Chip { .. } | PartSpec::Computer { .. });
+            let is_chip =
+                matches!(part.spec, PartSpec::Chip { .. }) || part.spec.computer().is_some();
             for pin in &placed.pins {
                 let net = &mut nets[net_of(pin.hole)];
                 net.leads += 1;
@@ -239,9 +242,15 @@ impl Netlist {
                     let nets = placed.pins.iter().map(|pin| net_of(pin.hole)).collect();
                     elements.push(Element::Chip { id, def, nets });
                 }
-                PartSpec::Computer { .. } => {
-                    let pins = placed.pins.iter().map(|pin| net_of(pin.hole)).collect();
-                    elements.push(Element::Computer { id, pins });
+                PartSpec::Computer { .. } | PartSpec::RaspberryPi { .. } => {
+                    let (kind, ..) = part.spec.computer().expect("just matched");
+                    let pins: Vec<NetId> = placed.pins.iter().map(|pin| net_of(pin.hole)).collect();
+                    if kind == ComputerKind::Pi4 {
+                        // A Pi has a supply of its own, and brings it along.
+                        supply_nets.extend(PI_HIGH.map(|pin| (pins[pin], true)));
+                        supply_nets.extend(PI_GROUND.map(|pin| (pins[pin], false)));
+                    }
+                    elements.push(Element::Computer { id, kind, pins });
                 }
                 PartSpec::Screen { .. } => {
                     let net = |name: &str| {

@@ -85,6 +85,8 @@ COMPUTERS = {
     "pin_monitor": machines.missing,
     "computer_shell": machines.missing,
     "linux_board": machines.linux_missing,
+    "pi_blink": machines.pi_missing,
+    "pi_linux": machines.pi_linux_missing,
 }
 
 
@@ -119,6 +121,8 @@ EXAMPLES = [
     "pin_monitor",
     "computer_shell",
     "linux_board",
+    "pi_blink",
+    "pi_linux",
 ]
 
 
@@ -785,7 +789,8 @@ def test_a_computer_example_saved_somewhere_else_runs_all_the_same(name, tmp_pat
     # The file names the firmware from where the file is: the same files.
     here = json.loads((ROOT / "examples" / f"{name}.json").read_text())
     there = json.loads(saved.read_text())
-    firmware = lambda project: next(part["firmware"] for part in project["parts"] if part["kind"] == "computer")
+    computer = next(part for part in here["parts"] if part["kind"] in ("computer", "raspberry_pi"))
+    firmware = lambda project: next(part["firmware"] for part in project["parts"] if part["id"] == computer["id"])
     for which, named in firmware(here).items():
         if which == "bootargs":
             assert firmware(there)[which] == named
@@ -800,7 +805,8 @@ def test_a_computer_example_saved_somewhere_else_runs_all_the_same(name, tmp_pat
     # And so it starts from there.
     s = hb.load(saved)
     s.step("1ms")
-    assert s.part("CPU1")["state"]["status"] in ("running", "halted"), s.part("CPU1")["state"]
+    state = s.part(computer["id"])["state"]
+    assert state["status"] in ("running", "halted"), state
 
 
 def test_a_project_is_saved_where_it_lives_or_as_a_copy_for_elsewhere(tmp_path, monkeypatch):
@@ -834,6 +840,142 @@ def test_a_project_is_saved_where_it_lives_or_as_a_copy_for_elsewhere(tmp_path, 
         state = loaded.part("CPU1")["state"]
         assert "was not found" not in (state.get("message") or ""), state
         assert state["status"] != "failed" or machines.missing() is not None
+
+
+def raspberry_pi(firmware: dict | None = None) -> hb.Session:
+    """A Raspberry Pi with an LED on GPIO17 and a button from GPIO27 to ground."""
+    s = hb.Session()
+    s.set_dir(ROOT / "examples")
+    s.place("raspberry_pi", at="G5", **({"firmware": firmware} if firmware else {}))
+    s.place("resistor", a="J10", b="J27", ohms=330)
+    s.place("led", anode="I27", cathode="I29")
+    s.wire("J29", "J9", "black")
+    s.wire("I11", "A27", "green")
+    s.place("button", id="SW1", a="B27", b="B29")
+    s.wire("A29", "A11", "black")
+    return s
+
+
+def test_a_raspberry_pi_is_placed_by_its_header_and_powers_the_board():
+    s = raspberry_pi()
+    pi = s.part("PI1")
+    assert pi["kind"] == "raspberry_pi" and len(pi["pins"]) == 40
+    # Numbered as the Pi numbers them: 1 and 2 face each other.
+    named = {pin["n"]: (pin["name"], pin["hole"]) for pin in pi["pins"]}
+    assert named[1] == ("3V3", "G5") and named[2] == ("5V", "C5")
+    assert named[11] == ("GPIO17", "G10") and named[40] == ("GPIO21", "C24")
+    assert pi["state"] == {"powered": True, "reset": False, "on": True, "status": "blank"}
+    # By name and by number; its own supply is on its pins.
+    assert [s.read(pin) for pin in ("PI1.5V", "PI1.1", "PI1.GND", "PI1.GND_39", "PI1.GPIO17", "PI1.11")] == [
+        "1", "1", "0", "0", "Z", "Z",
+    ]
+    assert [d["code"] for d in s.diagnostics()] == ["no_firmware"]
+    assert "PI1 (Raspberry Pi) has nothing to run" in s.diagnostics()[0]["message"]
+    # What it starts in: a kernel with its device tree, or a program.
+    s.flash("PI1", kernel="firmware/pi/Image", dtb="firmware/pi/pi4.dtb", initrd="firmware/pi/rootfs.cpio", sd="card.img")
+    assert s.part("PI1")["firmware"] == {
+        "kernel": "firmware/pi/Image", "dtb": "firmware/pi/pi4.dtb", "initrd": "firmware/pi/rootfs.cpio", "sd": "card.img",
+    }
+    for wrong in ({"kernel": "Image"}, {"elf": "a.elf", "kernel": "Image", "dtb": "pi4.dtb"}):
+        with pytest.raises(hb.HighballError) as refused:
+            s.flash("PI1", **wrong)
+        assert refused.value.code == "bad_part"
+    s.flash("PI1")
+    assert "firmware" not in s.part("PI1")
+
+
+def test_a_raspberry_pi_without_its_qemu_says_what_is_missing(monkeypatch, tmp_path):
+    monkeypatch.setenv("HIGHBALL_QEMU", str(tmp_path / "no-such-qemu"))
+    s = raspberry_pi({"elf": "firmware/pi/blink.elf"})
+    s.step("1ms")
+    state = s.part("PI1")["state"]
+    assert state["status"] == "failed"
+    assert state["message"] == f"HIGHBALL_QEMU is set to {tmp_path / 'no-such-qemu'}, which is not a file"
+    assert [d["code"] for d in s.diagnostics()] == ["emulator_failed"]
+    # And a file that is not there is said before any QEMU is looked for.
+    s.flash("PI1", "firmware/pi/no-such.elf")
+    s.step("1ms")
+    assert 'the firmware file "firmware/pi/no-such.elf" was not found' in s.part("PI1")["state"]["message"]
+
+
+@machines.needs_pi
+def test_a_raspberry_pi_runs_the_same_way_however_time_is_cut():
+    def trace(steps: list[str]) -> tuple:
+        s = raspberry_pi({"elf": "firmware/pi/blink.elf"})
+        s.watch("PI1.GPIO17", "led")
+        s.watch("PI1.GPIO27", "button")
+        for n, step in enumerate(steps):
+            if n == len(steps) // 2:
+                s.press("SW1")
+            s.step(step)
+        return s.trace(), s.console("PI1"), s.time_ps
+
+    once = trace(["300ms", "300ms"])
+    assert trace(["300ms", "300ms"]) == once
+    assert trace(["1ms"] * 300 + ["1ms"] * 300) == once
+    assert trace(["7ms", "293ms", "123456ns", "299876544ns"]) == once
+    # To the nanosecond, by the Pi's own clock: on at 1 ms, and then every
+    # quarter of a second, until the button makes it every twentieth.
+    led = [(time, level) for time, level in once[0]["led"] if level in "01"]
+    assert led[1][1] == "1" and 1_000_000_000 < led[1][0] < 1_001_000_000
+    gaps = [b - a for (a, _), (b, _) in zip(led[1:], led[2:])]
+    assert len(gaps) == 3, gaps
+    assert all(abs(gap - 250_000_000_000) < 200_000 for gap in gaps[:2]), gaps
+    assert abs(gaps[2] - 50_000_000_000) < 200_000, gaps
+    # The button's pin: pulled up by the Pi, pulled down hard by the press.
+    assert [level for _, level in once[0]["button"]][-2:] == ["H", "0"]
+    assert once[1] == "blink: LED on GPIO17, button to ground on GPIO27\nslow\nfast\n"
+
+
+@machines.needs_pi_linux
+def test_linux_on_a_raspberry_pi_is_the_same_however_time_is_cut():
+    linux = {"kernel": "firmware/pi/Image", "dtb": "firmware/pi/pi4.dtb", "initrd": "firmware/pi/rootfs.cpio"}
+    command = "gp 17 1; echo the quick brown fox jumps over the lazy dog"  # more than its serial port takes at once
+
+    def session(booting: list[str], after: list[str]) -> tuple:
+        s = raspberry_pi(linux)
+        s.watch("PI1.GPIO17", "led")
+        for step in booting:
+            s.step(step)
+        s.type("PI1", command + "\n")
+        for step in after:
+            s.step(step)
+        return s.trace(), s.console("PI1", raw=True), s.time_ps
+
+    once = session(["200ms"], ["100ms"])
+    assert "# " + command + "\r\nthe quick brown fox jumps over the lazy dog\r\n~ # " in once[1]
+    assert [level for _, level in once[0]["led"]] == ["L", "1"]
+    # Every character of the console, and the LED to the picosecond.
+    assert session(["200ms"], ["100ms"]) == once
+    assert session(["1ms"] * 200, ["250us"] * 400) == once
+    assert session(["199999999999ps", "1ps"], ["7ms", "13ms", "123456789ps", "79876543211ps"]) == once
+
+
+@machines.needs_pi_linux
+def test_a_raspberry_pi_starts_again_when_linux_says_reboot():
+    linux = {"kernel": "firmware/pi/Image", "dtb": "firmware/pi/pi4.dtb", "initrd": "firmware/pi/rootfs.cpio"}
+    s = raspberry_pi(linux)
+    s.expect("PI1", "# ", within="2s")
+    assert s.part("PI1")["state"]["boot"] == 1
+    s.type("PI1", "gp 17 1\n")
+    s.expect("PI1", "# ", within="1s")
+    assert s.lit("LED1")
+    # It lets go of its pins, and comes back up as on the first day.
+    s.type("PI1", "reboot -f\n")
+    s.expect("PI1", "Linux is up", within="2s")
+    state = s.part("PI1")["state"]
+    assert (state["status"], state["boot"]) == ("running", 2)
+    assert not s.lit("LED1")
+    assert s.console("PI1").count("Linux is up") == 1, "the console is that of this start"
+    s.expect("PI1", "# ", within="2s")
+    s.type("PI1", "gp 17 1\n")
+    s.expect("PI1", "# ", within="1s")
+    assert s.lit("LED1")
+    # What is typed while the clock stands still waits for it.
+    s.type("PI1", "gp 17 0\n")
+    assert s.lit("LED1")
+    s.expect("PI1", "# ", within="1s")
+    assert not s.lit("LED1")
 
 
 def test_a_spike_named_wrongly_is_an_error_not_a_reason_to_look_further(monkeypatch, tmp_path):

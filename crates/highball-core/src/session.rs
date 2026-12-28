@@ -25,8 +25,8 @@ use crate::logic::{Signal, Value};
 use crate::netlist::{NetId, Netlist, SEGMENTS};
 use crate::pcb;
 use crate::project::{
-    COMPUTER_PINS, Firmware, KINDS, LED_COLORS, Occupancy, Part, PartSpec, Project, SCREEN_PINS,
-    SCREEN_SIZE, WIRE_COLORS,
+    COMPUTER_PINS, Firmware, KINDS, LED_COLORS, Occupancy, PI_PINS, Part, PartSpec, Project,
+    SCREEN_PINS, SCREEN_SIZE, WIRE_COLORS,
 };
 use crate::sim::{DriverKind, Sim};
 use crate::time::{Dur, MS, Time, format_time, parse_frequency, period_of_hz};
@@ -83,7 +83,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "place",
-        "Add a part. Args: kind plus its fields, optional id, dry_run. Kinds: power {vcc, gnd}, chip {chip, at}, computer {at, firmware}, screen {at}, resistor {a, b, ohms}, led {anode, cathode, color}, seven_segment {at, color}, button {a, b}, switch {a, b}, wire {from, to, color}. A chip name works as kind: {kind: \"74HC00\", at: \"F10\"}. With dry_run: true the placement is only checked.",
+        "Add a part. Args: kind plus its fields, optional id, dry_run. Kinds: power {vcc, gnd}, chip {chip, at}, computer {at, firmware}, raspberry_pi {at, firmware}, screen {at}, resistor {a, b, ohms}, led {anode, cathode, color}, seven_segment {at, color}, button {a, b}, switch {a, b}, wire {from, to, color}. A chip name works as kind: {kind: \"74HC00\", at: \"F10\"}. With dry_run: true the placement is only checked.",
     ),
     (
         "update",
@@ -102,7 +102,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "flash",
-        "Say what a computer runs, by file name: its firmware. Args: id, elf (a bare-metal program, or the boot firmware), and for an operating system kernel, initrd, bootargs. With only an id the computer is wiped.",
+        "Say what a computer runs, by file name: its firmware. Args: id, elf (a bare-metal program, or the computer module's boot firmware), and for an operating system kernel, initrd, bootargs; a Raspberry Pi starts in the kernel itself and also takes dtb (its device tree) and sd (an SD card image). With only an id the computer is wiped.",
     ),
     (
         "drive",
@@ -301,9 +301,13 @@ struct FlashArgs {
     #[serde(default)]
     kernel: String,
     #[serde(default)]
+    dtb: String,
+    #[serde(default)]
     initrd: String,
     #[serde(default)]
     bootargs: String,
+    #[serde(default)]
+    sd: String,
 }
 
 #[derive(Deserialize)]
@@ -593,7 +597,7 @@ impl Session {
     /// Say what a computer runs. Blank firmware wipes it.
     pub fn flash(&mut self, id: &str, firmware: Firmware) -> Result<Json> {
         let part = self.project.require(id)?;
-        if !matches!(part.spec, PartSpec::Computer { .. }) {
+        if part.spec.computer().is_none() {
             bail!(
                 "bad_target",
                 "{} is a {}, not a computer: there is nothing in it to flash",
@@ -982,9 +986,11 @@ impl Session {
                 }
                 state
             }),
-            PartSpec::Computer { .. } => self.sim.computer(&part.id).map(
+            PartSpec::Computer { .. } | PartSpec::RaspberryPi { .. } => {
+                self.sim.computer(&part.id).map(
                 |state| json!({ "powered": state.powered, "reset": state.held, "on": state.on() }),
-            ),
+            )
+            }
             PartSpec::Screen { .. } => self.sim.screen(&part.id).map(|(powered, source)| {
                 json!({
                     "powered": powered,
@@ -1178,6 +1184,13 @@ impl Session {
                 "title": "64-bit RISC-V computer module",
                 "pins": pins(&COMPUTER_PINS),
                 "width": crate::project::COMPUTER_WIDTH,
+            },
+            "raspberry_pi": {
+                "title": "Raspberry Pi 4 Model B, by its 40-pin header",
+                "pins": pins(&PI_PINS),
+                "width": crate::project::PI_WIDTH,
+                // Pins 1 and 2 face each other: they count across the rows.
+                "across": true,
             },
             "screen": {
                 "title": "Screen for a computer's video output",
@@ -1379,14 +1392,18 @@ impl Session {
                     id,
                     elf,
                     kernel,
+                    dtb,
                     initrd,
                     bootargs,
+                    sd,
                 } = parse(cmd, args)?;
                 let firmware = Firmware {
                     elf,
                     kernel,
+                    dtb,
                     initrd,
                     bootargs,
+                    sd,
                 };
                 self.flash(&id, firmware)
             }

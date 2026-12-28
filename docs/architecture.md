@@ -3,13 +3,14 @@
 | Path | What |
 |---|---|
 | `crates/highball-core` | The simulator: board, chip specs, netlist, engine, circuit board layout, command protocol. Pure library; no I/O, threads or wall clock |
-| `crates/highball-cosim` | The processors of computer modules: starts Spike, keeps it in step with the board. The one place that runs other programs |
+| `crates/highball-cosim` | The processors of computers: starts Spike for a computer module and QEMU for a Raspberry Pi, and keeps them in step with the board. The one place that runs other programs |
 | `crates/highball` | The `highball` binary: `serve`, `check`, `chip` |
 | `crates/highball-py` | The Python extension: one function, JSON in and out |
 | `python/highball` | The Python API, a thin wrapper over the protocol |
 | `web` | The browser UI: plain ES modules and SVG, no build step |
 | `examples`, `tests` | Circuits, each as a script and a saved project, and the firmware some of them run; Python, server and browser tests |
 | `third-party/spike` | The source of Spike, as it is upstream. Built by `highball-cosim`'s build script into `target/spike`, unless `HIGHBALL_BUILD_SPIKE=0` |
+| `third-party/qemu` | The source of QEMU, as it is released, with what its build would otherwise download beside it (`dtc`, `python-wheels`). Built by `highball-cosim`'s build script, through `third-party/build-qemu.sh`, into `target/qemu`, with highball's bridge added; unless `HIGHBALL_BUILD_QEMU=0`, or it cannot be built |
 
 ## One session, one protocol
 
@@ -95,6 +96,63 @@ seccomp filter takes away every system call but those that compute, use
 memory and work with what is already open. The few that name a file are
 answered by the plugin itself, which knows of one file: the program, opened
 beforehand and handed to Spike when Spike asks for it by that name.
+
+## A Raspberry Pi
+
+A [Raspberry Pi](raspberry-pi.md) is the same arrangement with another
+simulator in it. The core knows it as forty pins, some of which are a
+supply; the `Host` runs a QEMU for it where it runs a Spike for a module.
+
+```
+Host ── Session (the board)
+  │
+  └── one QEMU process per running Pi: its raspi4b machine
+        └── bridge.c, a device of ours built into it: the pins, the
+            clock, the watchdog, and a Unix socket back to the Host
+```
+
+QEMU has no plugins that could do this, so the bridge is a source file
+added to QEMU's own when it is built
+([`third-party/build-qemu.sh`](../third-party/build-qemu.sh), on a copy of
+the source in `third-party/qemu`, which stays as it is): one more device
+among QEMU's, put into the machine with `-device`. None of QEMU's own
+source is changed. What it does there:
+
+- **The pins.** QEMU's model of the Pi's GPIO lets nothing in from outside
+  and has no interrupts. The bridge lays its own model of those registers
+  over QEMU's: direction, level, pulls, the detection of edges and levels,
+  and the interrupts that go with it.
+- **Time.** QEMU is run with `-icount`, which makes its clock count
+  instructions: one a nanosecond. A timer of the bridge's on that clock
+  stops the machine where the Host said to, and the bridge keeps QEMU's
+  lock while it waits for the Host to say how far to go next. The Host only
+  ever says to go to the end of a slice of the Pi's time (5 µs, counted
+  from its start), so the Pi reads its pins at the same moments however
+  the board's own time was cut into steps.
+- **One processor.** QEMU runs a machine's processors in turn, and other
+  threads of QEMU cut a turn short at moments that depend on the computer
+  underneath. With one processor running there is no order to disturb; the
+  bridge never starts the other three.
+- **Random numbers.** The Pi's random number generator is given its numbers
+  by the bridge on the spot. QEMU's own source for it delivers from QEMU's
+  main loop, some time after it was asked: a different moment of the
+  machine's time on every run, which was enough to make no two boots of a
+  Linux the same.
+- **Going off.** A Pi switches itself off or starts again by letting its
+  watchdog run out. The bridge keeps the watchdog, so that this happens at
+  an instant of the machine's time, and tells the Host which of the two it
+  was. For a restart the Host starts a new QEMU.
+
+The Host stands in for the Pi's boot firmware where the kernel would notice
+the difference: it says in the device tree which board this is and gives
+the serial port on the header to the console, and reads `console=serial0`
+in the command line as the firmware would
+([what exactly](raspberry-pi.md#firmware)).
+
+What the Pi prints goes to a file that is read back at each stop, as with
+Spike; what is typed is handed to its serial port by the bridge, on a fixed
+beat of the Pi's clock; its display is written to a file when somebody
+asks for the picture.
 
 ## Time
 

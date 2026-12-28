@@ -383,7 +383,7 @@ export class BoardView {
     const parts = [];
     const wires = [];
     // Chips first, so that the smaller parts are drawn over them.
-    const big = (part) => ["chip", "seven_segment", "computer", "screen"].includes(part.kind);
+    const big = (part) => ["chip", "seven_segment", "computer", "raspberry_pi", "screen"].includes(part.kind);
     const ordered = [...state.parts].sort((a, b) => big(b) - big(a));
     for (const part of ordered) {
       const node = this.drawPart(part, ui);
@@ -413,6 +413,7 @@ export class BoardView {
       case "wire": return this.drawWire(part);
       case "chip": return this.drawChip(part);
       case "computer": return this.drawComputer(part);
+      case "raspberry_pi": return this.drawPi(part);
       case "screen": return this.drawScreen(part, ui.pictures?.get(part.id));
       case "seven_segment": return this.drawDisplay(part);
       case "resistor": return this.drawResistor(part);
@@ -488,6 +489,52 @@ export class BoardView {
     g.append(el("text", { class: "chip-name", x: centre, y: middle - 0.08 * P }, part.chip));
     g.append(el("text", { class: "chip-id", x: centre, y: middle + 0.62 * P }, part.id));
     if (part.state && !part.state.powered) g.classList.add("unpowered");
+    return g;
+  }
+
+  /**
+   * A Raspberry Pi, as much of it as is on the board: the forty pins of its
+   * header, brought there by a ribbon, each named as the Pi names it (a
+   * general-purpose pin by its GPIO number). A lamp is lit while it runs.
+   */
+  drawPi(part) {
+    const points = part.pins.map((pin) => this.pos(pin.hole));
+    if (points.some((point) => !point)) return null;
+    const xs = points.map((point) => point.x);
+    const ys = points.map((point) => point.y);
+    const [left, right] = [Math.min(...xs), Math.max(...xs)];
+    const [top, bottom] = [Math.min(...ys), Math.max(...ys)];
+    const g = el("g");
+    const body = { x: left - 0.48 * P, y: top - 0.3 * P, width: right - left + 0.96 * P, height: bottom - top + 0.6 * P };
+    g.append(el("rect", { class: "body pi-body", ...body, rx: 4 }));
+
+    for (const [index, point] of points.entries()) {
+      const pin = part.pins[index];
+      const upper = point.y === top;
+      const pad = el("circle", { class: `computer-pin chip-leg lv-${pin.level.toLowerCase()}`, cx: point.x, cy: point.y, r: 0.2 * P });
+      pad.append(el("title", {}, `${part.id}.${pin.n} ${pin.name} (${pin.hole}): ${pin.level}`));
+      // GPIO17 is written 17; of the grounds and supplies, what they are.
+      const name = pin.name.replace(/^GPIO/, "").replace(/_\d+$/, "");
+      const kind = /^\d+$/.test(name) ? "gpio" : name === "GND" ? "ground" : "other";
+      g.append(pad, el("text", { class: `computer-pin-name pi-pin-name ${kind}`, x: point.x, y: point.y + (upper ? 0.62 : -0.62) * P }, name));
+    }
+
+    const centre = { x: body.x + body.width / 2, y: body.y + body.height / 2 };
+    g.append(
+      el("text", { class: "chip-name pi-name", x: centre.x, y: centre.y - 0.12 * P }, "Raspberry Pi 4"),
+      el("text", { class: "chip-id", x: centre.x, y: centre.y + 0.5 * P }, part.id),
+      el("text", { class: "computer-legend", x: body.x + 2.4 * P, y: centre.y }, "pins by GPIO number"),
+    );
+    // The end where pin 1 is.
+    const pin1 = points[0];
+    g.append(el("circle", { class: "computer-mark", cx: pin1.x === left ? body.x + 0.3 * P : body.x + body.width - 0.3 * P, cy: centre.y, r: 0.13 * P }));
+
+    const status = part.state?.status ?? "ready";
+    g.append(
+      el("circle", { class: `computer-lamp ${status}`, cx: body.x + body.width - 1.5 * P, cy: centre.y - 0.25 * P, r: 0.2 * P }),
+      el("text", { class: "computer-legend", x: body.x + body.width - 1.5 * P, y: centre.y + 0.4 * P }, status),
+    );
+    g.append(el("title", {}, `${part.id}: Raspberry Pi 4, ${status}${part.state?.message ? ` (${part.state.message})` : ""}. Double-click for the console`));
     return g;
   }
 

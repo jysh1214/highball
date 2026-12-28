@@ -186,6 +186,16 @@ export class PcbView {
         g.append(el("title", {}, `${placed.id}: computer, ${part.state?.status ?? "off"} (${placed.footprint}). Double-click for the console`));
         break;
       }
+      case "raspberry_pi": {
+        // The header that the Pi's ribbon plugs into: two rows of twenty.
+        const name = { x: centre.x, y: body.y - 0.5 * P };
+        g.append(
+          el("rect", { class: "silk silk-body", ...body, rx: 2 }),
+          el("text", { class: "silk-text small", ...name }, `${placed.id}  Raspberry Pi 4`),
+          el("title", {}, `${placed.id}: Raspberry Pi 4, ${part.state?.status ?? "ready"} (${placed.footprint}). Double-click for the console`),
+        );
+        break;
+      }
       case "screen": {
         // The header the screen's ribbon plugs into.
         const upright = body.height > body.width;

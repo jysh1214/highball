@@ -1,0 +1,38 @@
+#!/bin/sh
+# Work one of the Pi's pins from a shell, by its GPIO number.
+#
+#   gp 17        read GPIO17: prints 0 or 1
+#   gp 17 1      drive GPIO17 high (gp 17 0: low)
+#   gp 17 in     let GPIO17 go, to be an input again
+#   gp 17 up     pull it up (down: pull it down; off: neither)
+#   gp 17 irq    have its edges interrupt: /proc/interrupts counts them
+case ${1:-} in
+[0-9] | 1[0-9] | 2[0-7]) ;;
+*)
+    echo "usage: gp PIN [0|1|in|up|down|off|irq]   (PIN is 0 to 27, the GPIO number)" >&2
+    exit 2
+    ;;
+esac
+# Linux numbers the pins from wherever it put the chip.
+base=$(cat /sys/class/gpio/gpiochip*/base | head -n 1)
+line=$((base + $1))
+pin=/sys/class/gpio/gpio$line
+[ -d $pin ] || echo $line > /sys/class/gpio/export
+# The pulls are two bits a pin, sixteen pins a register, in the chip itself.
+pull() {
+    at=$((0xfe2000e4 + $1 / 16 * 4))
+    shift=$(($1 % 16 * 2))
+    now=$(devmem $at 32)
+    devmem $at 32 $(((now & ~(3 << shift)) | ($2 << shift)))
+}
+case ${2:-} in
+"") cat $pin/value ;;
+0) echo low > $pin/direction ;;
+1) echo high > $pin/direction ;;
+in) echo in > $pin/direction ;;
+up) pull $1 1 ;;
+down) pull $1 2 ;;
+off) pull $1 0 ;;
+irq) echo both > $pin/edge ;;
+*) echo "gp: $2 is not 0, 1, in, up, down, off or irq" >&2; exit 2 ;;
+esac

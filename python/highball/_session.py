@@ -315,6 +315,10 @@ class Session:
         * ``"computer"``: ``at`` (pin 1; a 0.6" wide module, so e.g. row G),
           ``firmware`` (see :meth:`flash`). Pins ``GP0``-``GP15``, ``VIDEO``,
           ``RST``, ``VCC``, ``GND``
+        * ``"raspberry_pi"``: ``at`` (pin 1 of its forty-pin header, in row
+          G), ``firmware``. Pins by the Pi's own numbers (``PI1.11``) or
+          names: ``GPIO0``-``GPIO27``, ``3V3``, ``5V``, ``GND``. It has a
+          supply of its own, and brings it to the board on those pins
         * ``"screen"``: ``at`` (pin 1 of three in a row: ``VCC``, ``GND``,
           ``IN``)
         * ``"resistor"``: ``a``, ``b``, ``ohms``
@@ -390,14 +394,19 @@ class Session:
         elf: str | os.PathLike[str] | None = None,
         *,
         kernel: str | os.PathLike[str] | None = None,
+        dtb: str | os.PathLike[str] | None = None,
         initrd: str | os.PathLike[str] | None = None,
         bootargs: str | None = None,
+        sd: str | os.PathLike[str] | None = None,
     ) -> None:
         """Say what a computer runs: its firmware, by file name.
 
-        ``elf`` is a bare-metal program, or the boot firmware (OpenSBI) that
-        starts the ``kernel`` with its ``initrd`` and ``bootargs``. With no
-        file at all the computer is wiped.
+        For the computer module, ``elf`` is a bare-metal program, or the
+        boot firmware (OpenSBI) that starts the ``kernel`` with its
+        ``initrd`` and ``bootargs``. A Raspberry Pi starts in the ``kernel``
+        itself, which needs the Pi's device tree (``dtb``), and may have an
+        SD card image in its slot (``sd``); or in an ``elf``, a program with
+        no system under it. With no file at all the computer is wiped.
 
         The files are named, not copied: the project remembers the names. A
         relative name is looked for next to the project file (if the session
@@ -405,10 +414,11 @@ class Session:
         in the directory the ``HIGHBALL_FIRMWARE`` environment variable names.
 
         A flashed computer starts from the beginning the next time simulated
-        time moves, if it has power. It needs the Spike simulator; without
-        it, :meth:`diagnostics` says what is missing.
+        time moves, if it has power. The module needs the Spike simulator,
+        and a Raspberry Pi a QEMU with highball's bridge in it; without,
+        :meth:`diagnostics` says what is missing.
         """
-        names = {"elf": elf, "kernel": kernel, "initrd": initrd}
+        names = {"elf": elf, "kernel": kernel, "dtb": dtb, "initrd": initrd, "sd": sd}
         files = {key: os.fspath(name) for key, name in names.items() if name is not None}
         self.command("flash", id=id, bootargs=bootargs, **files)
 

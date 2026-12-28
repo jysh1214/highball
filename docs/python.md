@@ -40,6 +40,8 @@ project to open in the browser:
 | [`pin_monitor`](../examples/pin_monitor.py) | A program draws its pins on a screen | The screen, and reading its picture |
 | [`computer_shell`](../examples/computer_shell.py) | A program takes typed commands | Typing at a computer's console |
 | [`linux_board`](../examples/linux_board.py) | Linux works LEDs and a switch, with a shell to type at | Booting a kernel; waiting for the console; typing at it |
+| [`pi_blink`](../examples/pi_blink.py) | A Raspberry Pi blinks an LED, faster while a button is held | A [Raspberry Pi](raspberry-pi.md); a program with nothing under it |
+| [`pi_linux`](../examples/pi_linux.py) | Linux on a Raspberry Pi works an LED and reads a switch | A Pi's kernel and its pins: pulls, interrupts, its display |
 
 ## Things worth knowing
 
@@ -68,7 +70,7 @@ project to open in the browser:
 | Time | `step` `settle` `reset`; properties `time`, `time_ps` |
 | Look | `read` `probe` `state` `part` `lit` `diagnostics` `netlist` `library` `layout` `pcb` |
 | Waveforms | `watch` `unwatch` `trace` `vcd` |
-| [Computers](computers.md#from-a-script) | `flash` `console` `type` `expect` `screen` `set_dir` |
+| [Computers](computers.md#from-a-script), [a Raspberry Pi](raspberry-pi.md#from-a-script) | `flash` `console` `type` `expect` `screen` `set_dir` |
 | Anything else | `command(cmd, **args)` sends a raw [protocol command](protocol.md) |
 
 `watch()` records a net. `trace()` returns the changes as

@@ -39,5 +39,6 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // Where the Spike that was built with this package is, or None.
     module.add("BUNDLED_SPIKE", highball_cosim::spike::BUNDLED)?;
+    module.add("BUNDLED_QEMU", highball_cosim::qemu::BUNDLED)?;
     Ok(())
 }

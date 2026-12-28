@@ -1,0 +1,19 @@
+#!/bin/sh
+# The first program Linux runs on the Pi.
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev 2>/dev/null
+mkdir -p /dev/pts
+mount -t devpts none /dev/pts
+mount -t tmpfs none /tmp
+echo "highball: Linux is up, $(cut -d' ' -f1 /proc/uptime) s after power on"
+
+# A shell on the serial port, which is where what is typed at the console
+# arrives. Everything the session prints is copied to the screen as well,
+# so the screen is its terminal too: 80 columns by 30 rows. When the shell
+# is left, another one begins.
+stty rows 30 cols 80
+export TERM=linux
+while true; do
+    setsid cttyhack script -a -f -q -c /etc/session /dev/tty0 || setsid cttyhack /bin/sh
+done

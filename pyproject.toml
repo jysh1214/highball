@@ -31,6 +31,12 @@ cache-keys = [
     # The Spike that is built into it: which one, and whether at all.
     { file = "third-party/SPIKE_VERSION" },
     { env = "HIGHBALL_BUILD_SPIKE" },
+    # The QEMU that is built along with it, for a Raspberry Pi: which one,
+    # with which bridge, and whether at all.
+    { file = "third-party/QEMU_VERSION" },
+    { file = "third-party/build-qemu.sh" },
+    { file = "crates/highball-cosim/qemu/bridge.c" },
+    { env = "HIGHBALL_BUILD_QEMU" },
 ]
 
 [tool.pytest.ini_options]

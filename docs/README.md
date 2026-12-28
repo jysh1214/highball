@@ -5,6 +5,7 @@
 | [The browser UI](ui.md) | Starting the server, the three modes, keys, panels |
 | [The circuit board](pcb.md) | The PCB view: a board laid out automatically from the circuit |
 | [Computers](computers.md) | A RISC-V computer on the board: firmware, Linux, the screen and the console |
+| [A Raspberry Pi](raspberry-pi.md) | A Raspberry Pi 4 on the board, in QEMU: programs, Linux, Raspberry Pi OS |
 | [Python API](python.md) | Scripting a board, in-process or attached to a running server |
 | [How the simulation works](simulation.md) | Levels and strengths, time, diagnostics, what is not modelled |
 | [Command protocol](protocol.md) | The JSON commands that every client sends |
@@ -34,11 +35,16 @@
   bare-metal program or Linux, in step with the board: its pins drive your
   LEDs, its picture is on a screen, and its console, a double click away,
   can be typed at.
+- **A real Raspberry Pi.** A Raspberry Pi 4 by its forty pins, with QEMU's
+  model of the board inside: it runs a Pi's own software, Raspberry Pi OS
+  included, and a Python program on it that waits for a button waits for
+  the one on the breadboard.
 
 ## Not there yet
 
 - Analog behaviour of any kind.
-- Buses (a serial port, SPI, I2C) between a computer and other parts.
+- Buses (a serial port, SPI, I2C) between a computer and other parts, on a
+  Raspberry Pi as well.
 - Memories (RAM, ROM): a chip spec can hold a few dozen bits, not an array.
 - LEDs and diodes that conduct: two LEDs in series, or diode logic.
 - More than one board; a schematic view.

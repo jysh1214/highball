@@ -121,6 +121,9 @@ pub enum Footprint {
     /// A single row of `pins` header pins, 0.1" apart: where something that
     /// is not on the board plugs in.
     Header { pins: usize },
+    /// A header of two rows, `pins` in all, 0.1" apart either way. Pins
+    /// count across the rows: 1 and 2 face each other.
+    Header2 { pins: usize },
 }
 
 impl Footprint {
@@ -134,6 +137,7 @@ impl Footprint {
             Footprint::Switch => "SW-6mm".to_string(),
             Footprint::Terminal => "terminal-2x5.08mm".to_string(),
             Footprint::Header { pins } => format!("header-1x{pins}"),
+            Footprint::Header2 { pins } => format!("header-2x{}", pins / 2),
         }
     }
 
@@ -156,6 +160,9 @@ impl Footprint {
             Footprint::Led => vec![(0, 0), (2, 0)],
             Footprint::Switch | Footprint::Terminal => vec![(0, 0), (4, 0)],
             Footprint::Header { pins } => (0..pins as i32).map(|i| (2 * i, 0)).collect(),
+            Footprint::Header2 { pins } => (0..pins as i32)
+                .map(|i| (2 * (i / 2), 2 * (i % 2)))
+                .collect(),
         }
     }
 
@@ -179,6 +186,7 @@ impl Footprint {
             Footprint::Switch => Rect::new(-1, -3, 5, 3),
             Footprint::Terminal => Rect::new(-3, -4, 7, 4),
             Footprint::Header { pins } => Rect::new(-1, -1, 2 * pins as i32 - 1, 1),
+            Footprint::Header2 { pins } => Rect::new(-1, -1, pins as i32 - 1, 3),
         }
     }
 
@@ -197,6 +205,7 @@ impl Footprint {
             Footprint::Switch => [-0.4, -2.4, 4.4, 2.4],
             Footprint::Terminal => [-2.0, -3.0, 6.0, 3.0],
             Footprint::Header { pins } => [-1.0, -1.0, 2.0 * pins as f64 - 1.0, 1.0],
+            Footprint::Header2 { pins } => [-1.0, -1.0, pins as f64 - 1.0, 3.0],
         }
     }
 
@@ -214,7 +223,7 @@ impl Footprint {
 mod tests {
     use super::*;
 
-    const ALL: [Footprint; 9] = [
+    const ALL: [Footprint; 10] = [
         Footprint::Dip { pins: 8, width: 3 },
         Footprint::Dip { pins: 14, width: 3 },
         Footprint::Dip { pins: 28, width: 6 },
@@ -224,6 +233,7 @@ mod tests {
         Footprint::Switch,
         Footprint::Terminal,
         Footprint::Header { pins: 3 },
+        Footprint::Header2 { pins: 40 },
     ];
 
     #[test]

@@ -1201,3 +1201,61 @@ def test_the_page_cleans_console_text_as_the_python_api_does(page):
         "return [shown, performance.now() - began];"
     )
     assert took[0] == "done" + "x" * 199_996 + "\n" and took[1] < 2000, took[1]
+
+
+@pytest.fixture
+def pi(browser, serve, tmp_path) -> Page:
+    """The pi_blink example: a Raspberry Pi that blinks an LED."""
+    (tmp_path / "firmware" / "pi").mkdir(parents=True)
+    shutil.copy(ROOT / "examples" / "firmware" / "pi" / "blink.elf", tmp_path / "firmware" / "pi" / "blink.elf")
+    project = tmp_path / "pi.json"
+    shutil.copy(ROOT / "examples" / "pi_blink.json", project)
+    return Page(browser, serve(project), project, parts=4)
+
+
+@machines.needs_pi
+def test_a_raspberry_pi_on_the_board_and_in_the_console(pi):
+    page, browser = pi, pi.browser
+    page.wait("highball.state.parts.find((part) => part.id === 'PI1').state.status === 'running'")
+    # Forty pins, named as its header names them: pin 1 is 3.3 V, pin 2
+    # across from it 5 V, and a general-purpose pin goes by its number.
+    assert page.count("[data-part='PI1'] .computer-pin") == 40
+    names = browser.js("return [...document.querySelectorAll(\"[data-part='PI1'] .pi-pin-name\")].map((text) => text.textContent);")
+    assert names[:6] == ["3V3", "5V", "2", "5V", "3", "GND"] and names[10] == "17" and names[39] == "21"
+    assert page.count("[data-part='PI1'] .computer-lamp.running") == 1
+    assert "Raspberry Pi 4" in browser.js("return document.querySelector('#palette').textContent;")
+
+    # Its panel: what it is, and the files it starts from.
+    page.click("[data-part='PI1'] .pi-body")
+    page.wait("highball.ui.selected === 'PI1' && document.querySelector('#selection input.firmware')")
+    panel = browser.js("return document.querySelector('#selection').textContent;")
+    assert "Raspberry Pi 4 Model B" in panel and "its own" in panel
+    fields = browser.js("return [...document.querySelectorAll('#selection input.firmware')].map((field) => [field.dataset.field, field.value]);")
+    assert fields == [["kernel", ""], ["dtb", ""], ["initrd", ""], ["bootargs", ""], ["sd", ""], ["elf", "firmware/pi/blink.elf"]]
+    assert page.count("#selection .pins tr") == 41
+
+    # Live, the button does what it does on the real thing.
+    page.mode("interact")
+    browser.press(*page.centre("[data-part='SW1']"))
+    page.wait("highball.state.parts.find((part) => part.id === 'SW1').state.closed")
+    page.session.expect("PI1", "fast", within="2s")
+    browser.release()
+
+    # A double click on it: the console, with the Pi's own display (which
+    # this program leaves dark) and what it says on its serial port.
+    browser.double_click(*page.centre("[data-part='PI1'] .pi-body"))
+    page.wait("document.body.dataset.layout === 'console' && highball.console.typed === 'PI1'")
+    page.wait("document.querySelector('#console-text').textContent.includes('blink: LED on GPIO17')")
+    page.wait("!document.querySelector('#console-canvas').hidden")
+    assert browser.js("return document.querySelector('#console-screen-name').textContent;") == "PI1's own display"
+    assert browser.js("const canvas = document.querySelector('#console-canvas'); return [canvas.width, canvas.height];") == [640, 480]
+    assert canvas_pixel(page, 320, 240) == [0, 0, 0, 255]
+
+    # And on the circuit board, the header its ribbon plugs into.
+    page.click(".layouts [data-layout='board']")
+    browser.keys("p")
+    page.wait("document.querySelector(\"#pcb [data-part='PI1'] rect.silk\")")
+    assert "Raspberry Pi 4" in browser.js("return document.querySelector(\"#pcb [data-part='PI1']\").textContent;")
+    assert page.session.pcb()["parts"][0]["footprint"] in ("header-2x20",) or any(
+        part["footprint"] == "header-2x20" for part in page.session.pcb()["parts"]
+    )

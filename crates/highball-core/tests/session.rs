@@ -1854,3 +1854,194 @@ fn computers_and_screens_go_where_they_fit() {
         .collect();
     assert_eq!(footprints, ["DIP-20W", "header-1x3"]);
 }
+
+#[test]
+fn a_raspberry_pi_has_the_pins_of_its_header_and_a_supply_of_its_own() {
+    use highball_core::logic::{Signal, Value};
+    use highball_core::project::{ComputerKind, PI_PINS};
+
+    let mut session = Session::default();
+    let placed = ok(
+        &mut session,
+        json!({"cmd": "place", "kind": "raspberry_pi", "at": "G5"}),
+    );
+    assert_eq!(placed["id"], "PI1");
+    // Pins count as a Pi's header counts them: across the two rows, the
+    // odd ones in the row of pin 1, so that 1 and 2 face each other.
+    let pi = part(&mut session, "PI1");
+    let pin = |number: usize| {
+        let pin = &pi["pins"][number - 1];
+        assert_eq!(pin["n"], number);
+        (
+            pin["name"].as_str().unwrap().to_string(),
+            pin["hole"].as_str().unwrap().to_string(),
+        )
+    };
+    assert_eq!(pi["pins"].as_array().unwrap().len(), 40);
+    assert_eq!(pin(1), ("3V3".into(), "G5".into()));
+    assert_eq!(pin(2), ("5V".into(), "C5".into()));
+    assert_eq!(pin(3), ("GPIO2".into(), "G6".into()));
+    assert_eq!(pin(6), ("GND".into(), "C7".into()));
+    assert_eq!(pin(11), ("GPIO17".into(), "G10".into()));
+    assert_eq!(pin(39), ("GND_39".into(), "G24".into()));
+    assert_eq!(pin(40), ("GPIO21".into(), "C24".into()));
+    // Every general-purpose pin is where its name says, and nowhere else.
+    let kind = ComputerKind::Pi4;
+    for line in 0..kind.lines() {
+        assert_eq!(PI_PINS[kind.line_pin(line)], format!("GPIO{line}"));
+    }
+    assert_eq!(
+        PI_PINS
+            .iter()
+            .filter(|name| name.starts_with("GPIO"))
+            .count(),
+        kind.lines()
+    );
+
+    // It is on from the start, with nothing else on the board: its supply
+    // is its own, and is there on the header.
+    assert_eq!(
+        pi["state"],
+        json!({"powered": true, "reset": false, "on": true})
+    );
+    let read = |session: &mut Session, target: &str| {
+        ok(session, json!({"cmd": "read", "target": target}))["code"].clone()
+    };
+    for (target, level) in [
+        ("PI1.3V3", "1"),
+        ("PI1.5V", "1"),
+        ("PI1.5V_4", "1"),
+        ("PI1.17", "1"),
+        ("PI1.GND", "0"),
+        ("PI1.GND_39", "0"),
+        ("PI1.GPIO17", "Z"),
+        ("PI1.11", "Z"),
+    ] {
+        assert_eq!(read(&mut session, target), level, "{target}");
+    }
+    // So it can light an LED with no power supply part anywhere.
+    run(
+        &mut session,
+        &[
+            json!({"cmd": "place", "kind": "resistor", "a": "J5", "b": "J27", "ohms": 330}),
+            json!({"cmd": "place", "kind": "led", "anode": "I27", "cathode": "I29"}),
+            json!({"cmd": "place", "kind": "wire", "from": "J29", "to": "A7"}),
+        ],
+    );
+    assert!(lit(&mut session, "LED1"));
+    assert_eq!(ok(&mut session, json!({"cmd": "diagnostics"})), json!([]));
+
+    // Its general-purpose pins do as its processor says; the supply pins
+    // are not the processor's.
+    let mut drive = vec![Signal::Z; PI_PINS.len()];
+    drive[kind.line_pin(17)] = Signal::strong(Value::One);
+    drive[kind.line_pin(27)] = Signal::weak(Value::Zero);
+    drive[0] = Signal::strong(Value::Zero); // 3V3: not for the taking
+    assert!(session.sim_mut().set_computer_pins("PI1", &drive));
+    assert_eq!(read(&mut session, "PI1.GPIO17"), "1");
+    assert_eq!(read(&mut session, "PI1.GPIO27"), "L");
+    assert_eq!(read(&mut session, "PI1.3V3"), "1");
+    assert!(lit(&mut session, "LED1"));
+    let reads = session.sim().computer_reads("PI1").unwrap();
+    assert_eq!(reads[kind.line_pin(17)], Value::One);
+    assert_eq!(reads[kind.line_pin(27)], Value::Zero);
+
+    // Wired to a board's own supply as well: the same levels, no quarrel.
+    // But its 5 V to ground is a short like any other.
+    ok(
+        &mut session,
+        json!({"cmd": "place", "kind": "power", "vcc": "T+1", "gnd": "T-1"}),
+    );
+    ok(
+        &mut session,
+        json!({"cmd": "place", "kind": "wire", "from": "A5", "to": "T+5"}),
+    );
+    assert_eq!(ok(&mut session, json!({"cmd": "diagnostics"})), json!([]));
+    ok(
+        &mut session,
+        json!({"cmd": "place", "kind": "wire", "from": "B5", "to": "T-5"}),
+    );
+    let diagnostics = ok(&mut session, json!({"cmd": "diagnostics"}));
+    assert_eq!(diagnostics[0]["code"], "power_short", "{diagnostics}");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("PI1.2 (5V)")
+    );
+}
+
+#[test]
+fn a_raspberry_pi_is_flashed_with_a_kernel_or_a_program_of_its_own() {
+    let mut session = Session::default();
+    ok(
+        &mut session,
+        json!({"cmd": "place", "kind": "raspberry_pi", "at": "G5"}),
+    );
+    // Linux: the kernel itself, and the Pi's device tree with it.
+    let flashed = ok(
+        &mut session,
+        json!({"cmd": "flash", "id": "PI1", "kernel": "pi/Image", "dtb": "pi/pi4.dtb", "initrd": "pi/rootfs.cpio", "bootargs": "quiet", "sd": "card.img"}),
+    );
+    assert_eq!(
+        flashed["firmware"],
+        json!({"kernel": "pi/Image", "dtb": "pi/pi4.dtb", "initrd": "pi/rootfs.cpio", "bootargs": "quiet", "sd": "card.img"})
+    );
+    // Or a program with no system under it.
+    ok(
+        &mut session,
+        json!({"cmd": "flash", "id": "PI1", "elf": "pi/blink.elf"}),
+    );
+    assert_eq!(
+        part(&mut session, "PI1")["firmware"],
+        json!({"elf": "pi/blink.elf"})
+    );
+    // Not half of one, and not both.
+    for bad in [
+        json!({"cmd": "flash", "id": "PI1", "kernel": "pi/Image"}),
+        json!({"cmd": "flash", "id": "PI1", "dtb": "pi/pi4.dtb"}),
+        json!({"cmd": "flash", "id": "PI1", "elf": "a.elf", "kernel": "pi/Image", "dtb": "pi/pi4.dtb"}),
+    ] {
+        assert_eq!(fails(&mut session, bad), "bad_part");
+    }
+    assert_eq!(
+        part(&mut session, "PI1")["firmware"],
+        json!({"elf": "pi/blink.elf"})
+    );
+    // Wiped, saved and loaded like the other computer.
+    ok(&mut session, json!({"cmd": "flash", "id": "PI1"}));
+    assert!(part(&mut session, "PI1").get("firmware").is_none());
+    ok(&mut session, json!({"cmd": "undo"}));
+    let saved = ok(&mut session, json!({"cmd": "save"}));
+    assert!(saved["text"].as_str().unwrap().contains(
+        r#"{"id": "PI1", "kind": "raspberry_pi", "at": "G5", "firmware": {"elf": "pi/blink.elf"}}"#
+    ));
+    let mut loaded = Session::default();
+    ok(
+        &mut loaded,
+        json!({"cmd": "load", "project": saved["project"]}),
+    );
+    assert_eq!(
+        part(&mut loaded, "PI1")["firmware"],
+        json!({"elf": "pi/blink.elf"})
+    );
+
+    // The computer module still starts in its boot firmware, and has no
+    // use for a device tree or a card.
+    let mut module = Session::default();
+    ok(
+        &mut module,
+        json!({"cmd": "place", "kind": "computer", "at": "G3"}),
+    );
+    for bad in [
+        json!({"cmd": "flash", "id": "CPU1", "kernel": "Image"}),
+        json!({"cmd": "flash", "id": "CPU1", "elf": "fw.elf", "dtb": "pi4.dtb"}),
+        json!({"cmd": "flash", "id": "CPU1", "elf": "fw.elf", "sd": "card.img"}),
+    ] {
+        assert_eq!(fails(&mut module, bad), "bad_part");
+    }
+    ok(
+        &mut module,
+        json!({"cmd": "flash", "id": "CPU1", "elf": "fw.elf", "kernel": "Image"}),
+    );
+}

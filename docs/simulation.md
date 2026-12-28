@@ -41,7 +41,10 @@ The registers are unknown at power-up and whenever the chip loses power; see
 A [computer](computers.md) is the one part whose behaviour is not in the
 engine: its pins drive what its software says, strongly, or hold a weak 1
 where the software has switched a pull-up on. The engine decides whether it
-has power, and takes its pins away the moment it has not.
+has power, and takes its pins away the moment it has not. A
+[Raspberry Pi](raspberry-pi.md) is the same, with pull-downs too, and with
+a supply of its own: it is always on, and its power pins are a supply to
+the board.
 
 ## Time
 
@@ -65,7 +68,8 @@ A server adds a real-time clock on top: while it runs, simulated time
 follows the wall clock at a chosen speed. See [the protocol](protocol.md#server-only-commands).
 
 A computer keeps this time too, in slices of 5 µs: see
-[Computers](computers.md#time).
+[Computers](computers.md#time), and for a Raspberry Pi
+[its own page](raspberry-pi.md#time).
 
 ## Diagnostics
 

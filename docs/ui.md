@@ -29,7 +29,8 @@ there, but buttons and switches work and LEDs light.
 shows: the board with its palette and panels, a
 [computer's console](computers.md#the-console) alone, or the two side by
 side with the board on the left. The console is a computer's screen at full
-size and what it prints on its serial port. Double-clicking a screen or a
+size (for a [Raspberry Pi](raspberry-pi.md), its own display) and what it
+prints on its serial port. Double-clicking a screen or a
 computer opens it, in any mode and on the circuit board as well, and it can
 be typed at: while it has the keyboard, the keys below are the computer's,
 not the page's.
@@ -47,7 +48,8 @@ Three modes, so that a click never has two meanings:
 **Component.** Pick a part in the palette, then click the board. A chip
 drops with its middle under the pointer and pin 1 in row F; a two-lead part
 takes one click per lead (for an LED the first click is the anode). A
-computer drops like a wide chip, and a screen's three pins go in any row:
+computer drops like a wide chip, a Raspberry Pi like a very wide one
+(twenty columns), and a screen's three pins go in any row:
 its panel hangs off the nearer edge of the board, and the drawing grows to
 take it in.
 Shift-click keeps the tool for another part of the same kind. Drag a part to

@@ -84,6 +84,13 @@
 .computer-lamp.halted, .computer-lamp.failed { fill: var(--unknown); }
 .unpowered .computer-body { fill: #5f7d70; }
 
+/* A Raspberry Pi's header on the board: raspberry, with its pins named. */
+.pi-body { fill: #8a1a3d; stroke: #4f0d22; stroke-width: 1; }
+.pi-name { fill: #ffe3ec; }
+.pi-pin-name { font-size: 6.5px; fill: #ffe3ec; }
+.pi-pin-name.other { fill: #ffe08a; }
+.pi-pin-name.ground { fill: #c9b7bd; }
+
 /* A screen: a strip of three pins, a ribbon, and the panel off the board. */
 .screen-ribbon { fill: none; stroke-width: 2.2; stroke-linecap: round; opacity: 0.85; }
 .screen-header { fill: #2b2d31; }

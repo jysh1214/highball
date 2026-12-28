@@ -412,7 +412,7 @@ fn sweep(base: &Path) {
 
 /// A place for one machine's files, which nobody else can get at, and the
 /// lock that says it is in use.
-fn private_dir() -> Result<(PathBuf, File)> {
+pub(crate) fn private_dir() -> Result<(PathBuf, File)> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     static SWEPT: std::sync::Once = std::sync::Once::new();
     let base = private_base();
@@ -450,7 +450,7 @@ fn private_dir() -> Result<(PathBuf, File)> {
 }
 
 /// The reading end of a file that a machine prints into.
-struct Tail {
+pub(crate) struct Tail {
     file: File,
     /// How many bytes have been read, and how many had been when the file
     /// was last emptied.
@@ -459,7 +459,7 @@ struct Tail {
 }
 
 impl Tail {
-    fn open(path: &Path) -> std::io::Result<Tail> {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Tail> {
         let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
         Ok(Tail {
             file,
@@ -472,7 +472,7 @@ impl Tail {
     /// be called while nothing is writing: what has been read is not kept
     /// in the file. The writer goes on where it left off, and so does this,
     /// so the file is left with a hole in it, which takes no room.
-    fn read(&mut self, text: &mut Vec<u8>) {
+    pub(crate) fn read(&mut self, text: &mut Vec<u8>) {
         // No more at a time than a machine could sensibly have printed
         // since it was last asked: whatever is in that file, reading it
         // must not take all the memory there is.

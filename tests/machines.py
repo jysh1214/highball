@@ -6,6 +6,11 @@ HIGHBALL_SPIKE names another. Linux boots from files that are built, not
 kept in the repository. Tests that need either are skipped where it is
 missing, and say what is.
 
+A Raspberry Pi runs in QEMU, with highball's bridge built into it: the one
+built with highball from third-party/, unless that was left out (or could
+not be built) or HIGHBALL_QEMU names another. Its Linux is built, not kept
+(examples/firmware/pi/build.sh). The same goes for those.
+
 Missing, not broken: where there is a Spike and computers do not run on it,
 the tests run, and fail.
 """
@@ -22,6 +27,7 @@ import highball as hb
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIRMWARE = ROOT / "examples" / "firmware"
 LINUX = [FIRMWARE / "linux" / name for name in ("fw_jump.elf", "Image", "rootfs.cpio")]
+PI_LINUX = [FIRMWARE / "pi" / name for name in ("Image", "pi4.dtb", "rootfs.cpio")]
 
 
 def spike() -> str | None:
@@ -59,5 +65,30 @@ def linux_missing() -> str | None:
     return missing()
 
 
+def qemu() -> str | None:
+    """The QEMU that a Raspberry Pi would run in here; None if there is none."""
+    import highball._core
+
+    built = highball._core.BUNDLED_QEMU
+    return os.environ.get("HIGHBALL_QEMU") or (built if built and os.path.isfile(built) else None)
+
+
+def pi_missing() -> str | None:
+    """Why no Raspberry Pi can run here, or None if one can: there is no QEMU for it."""
+    return None if qemu() else "no QEMU with highball's bridge (it was not built with highball: third-party/build-qemu.sh)"
+
+
+def pi_linux_missing() -> str | None:
+    """Why Linux cannot be booted on a Raspberry Pi here, or None if it can."""
+    absent = [path.name for path in PI_LINUX if not path.exists()]
+    if absent:
+        return f"{', '.join(absent)} not built (run examples/firmware/pi/build.sh)"
+    return pi_missing()
+
+
 needs_spike = pytest.mark.skipif(missing() is not None, reason=f"no computer can run here: {missing()}")
+needs_pi = pytest.mark.skipif(pi_missing() is not None, reason=f"no Raspberry Pi can run here: {pi_missing()}")
+needs_pi_linux = pytest.mark.skipif(
+    pi_linux_missing() is not None, reason=f"Linux cannot boot on a Raspberry Pi here: {pi_linux_missing()}"
+)
 needs_linux = pytest.mark.skipif(linux_missing() is not None, reason=f"Linux cannot boot here: {linux_missing()}")

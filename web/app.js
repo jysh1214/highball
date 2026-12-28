@@ -44,6 +44,7 @@ const BASIC_PARTS = [
   ["button", "Push button", "Closed only while held"],
   ["switch", "Toggle switch", "Stays where you put it"],
   ["computer", "Computer", "A 64-bit RISC-V module: flash a program into it, or Linux"],
+  ["raspberry_pi", "Raspberry Pi 4", "A real one, by the 40 pins of its header: Linux, or a program of its own. It brings its own power"],
   ["screen", "Screen", "640 × 480, for a computer's VIDEO pin. Double-click it for the console"],
 ];
 
@@ -54,6 +55,11 @@ const HINTS = {
   pcb: "A circuit board laid out from the circuit: press buttons, flip switches, point at copper to see its net. Edit on the Breadboard.",
   console: "The console of a computer on the board: its screen, and what it prints on its serial port. Click it to type. Board and Split, in the toolbar, bring the board back.",
 };
+
+/** Whether a part is a computer of some kind: the module, or a Raspberry Pi. */
+const isComputer = (part) => part?.kind === "computer" || part?.kind === "raspberry_pi";
+/** A Raspberry Pi shows its picture by itself: it has no pin for a screen. */
+const isPi = (part) => part?.kind === "raspberry_pi";
 
 /** What a computer is doing, in words. */
 const STATUS = {
@@ -363,6 +369,15 @@ function renderSelection() {
       if (now.message) row("", h("span", { class: "detail" }, now.message));
       break;
     }
+    case "raspberry_pi": {
+      const now = part.state;
+      row("Model", "Raspberry Pi 4 Model B");
+      row("Pin 1", part.at);
+      row("Power", "its own: 5 V, 3.3 V and ground are on its header");
+      row("Status", STATUS[now.status] ?? now.status);
+      if (now.message) row("", h("span", { class: "detail" }, now.message));
+      break;
+    }
     case "screen":
       row("Pin 1", part.at);
       row("Power", part.state.powered ? "on" : "not powered");
@@ -375,7 +390,7 @@ function renderSelection() {
     h("table", { class: "fields" }, ...rows),
   ];
   const below = [];
-  if (part.kind === "computer" || part.kind === "screen") {
+  if (isComputer(part) || part.kind === "screen") {
     below.push(h("button", { class: "open-console", onclick: () => openConsole(part) }, "Open the console"));
   }
   if (shapeOf(part.kind, part.chip)) {
@@ -390,7 +405,7 @@ function renderSelection() {
   }
   below.push(h("button", { class: "danger", onclick: () => send("remove", { id: part.id }) }, "Remove (Delete)"));
 
-  if (part.kind !== "computer") {
+  if (!isComputer(part)) {
     firmwareShown = { id: null, firmware: "", node: null };
     box.replaceChildren(...above, ...below);
     return;
@@ -416,7 +431,14 @@ function renderSelection() {
  */
 function firmwareForm(part) {
   const firmware = part.firmware ?? {};
-  const fields = [
+  const fields = isPi(part) ? [
+    ["kernel", "Kernel", "A Linux kernel image for the Pi to start in (kernel8.img, Image)"],
+    ["dtb", "Device tree", "The Pi's device tree, which a kernel needs (bcm2711-rpi-4-b.dtb)"],
+    ["initrd", "File system", "The kernel's initial file system (optional)"],
+    ["bootargs", "Boot args", "The kernel's command line (optional)"],
+    ["sd", "SD card", "The image of the card in its slot (optional). It is read, never written"],
+    ["elf", "Program", "Instead of a kernel: an ELF file, a program with no system under it"],
+  ] : [
     ["elf", "Program", "An ELF file: a bare-metal program, or the boot firmware (OpenSBI) for a kernel"],
     ["kernel", "Kernel", "A kernel image for the boot firmware to start (optional)"],
     ["initrd", "File system", "The kernel's initial file system (optional)"],
@@ -427,7 +449,8 @@ function firmwareForm(part) {
     const args = { id: part.id };
     for (const [name, input] of inputs) if (input.value.trim()) args[name] = input.value.trim();
     document.activeElement?.blur?.();
-    if (await send("flash", args)) toast(args.elf ? `Flashed ${part.id}; it starts from the beginning.` : `Wiped ${part.id}.`);
+    const something = args.elf || args.kernel;
+    if (await send("flash", args)) toast(something ? `Flashed ${part.id}; it starts from the beginning.` : `Wiped ${part.id}.`);
   };
   const rows = fields.map(([name, label, about]) => {
     const input = h("input", {
@@ -634,7 +657,7 @@ function setLayout(next) {
 /** Open the console on a screen, or on a computer, ready to be typed at. */
 function openConsole(part) {
   ui.consoleScreen = part.kind === "screen" ? part.id : null;
-  ui.consoleComputer = part.kind === "computer" ? part.id : null;
+  ui.consoleComputer = isComputer(part) ? part.id : null;
   if (ui.layout === "board") {
     setLayout("console");
   } else {
@@ -778,7 +801,7 @@ function renderTyping() {
 function consoleTarget() {
   if (!state) return { screen: null, computer: null };
   const screens = state.parts.filter((part) => part.kind === "screen");
-  const computers = state.parts.filter((part) => part.kind === "computer");
+  const computers = state.parts.filter(isComputer);
   const showing = (computer) => screens.find((part) => part.state.source === computer.id);
   let screen = screens.find((part) => part.id === ui.consoleScreen) ?? null;
   let computer = computers.find((part) => part.id === ui.consoleComputer) ?? null;
@@ -854,7 +877,7 @@ function renderConsole() {
   const screen = partById(target.screen);
   const computer = partById(target.computer);
 
-  const computers = state.parts.filter((part) => part.kind === "computer");
+  const computers = state.parts.filter(isComputer);
   const picker = $("#console-computer");
   picker.hidden = computers.length < 2;
   if (picker !== document.activeElement) {
@@ -867,23 +890,29 @@ function renderConsole() {
     : "There is no computer on the board.";
   status.title = computer?.state.message ?? "";
 
-  const picture = screen?.state.source ? ui.pictures.get(screen.id) : null;
+  // A screen shows what it is sent; a Raspberry Pi shows its own display,
+  // which is not wired through the board.
+  const own = !screen && isPi(computer);
+  const shown = own ? computer : screen;
+  const picture = own ? ui.pictures.get(computer.id) : screen?.state.source ? ui.pictures.get(screen.id) : null;
   const canvas = /** @type {HTMLCanvasElement} */ ($("#console-canvas"));
   const words = $("#console-words");
   canvas.hidden = !picture?.pixels;
   words.hidden = !canvas.hidden;
-  if (picture?.pixels && canvas.dataset.frame !== `${screen.id} ${picture.frame}`) {
-    canvas.dataset.frame = `${screen.id} ${picture.frame}`;
+  if (picture?.pixels && canvas.dataset.frame !== `${shown.id} ${picture.frame}`) {
+    canvas.dataset.frame = `${shown.id} ${picture.frame}`;
     canvas.width = picture.pixels.width;
     canvas.height = picture.pixels.height;
     canvas.getContext("2d").putImageData(picture.pixels, 0, 0);
   }
   words.textContent = !screen && !computer ? "Put a computer and a screen on the board."
-    : !screen ? `No screen is wired to the VIDEO pin of ${computer.id}.`
-      : !screen.state.powered ? `${screen.id} has no power.`
-        : !screen.state.source ? `${screen.id} has no signal.`
-          : "Waiting for the picture…";
-  $("#console-screen-name").textContent = screen ? `${screen.id}${screen.state.source ? `, showing ${screen.state.source}` : ""}` : "";
+    : own ? (computer.state.status === "running" ? "Waiting for the picture…" : `${computer.id} is not running: its display is dark.`)
+      : !screen ? `No screen is wired to the VIDEO pin of ${computer.id}.`
+        : !screen.state.powered ? `${screen.id} has no power.`
+          : !screen.state.source ? `${screen.id} has no signal.`
+            : "Waiting for the picture…";
+  $("#console-screen-name").textContent = own ? `${computer.id}'s own display`
+    : screen ? `${screen.id}${screen.state.source ? `, showing ${screen.state.source}` : ""}` : "";
   renderTyping();
   renderSerial();
 }
@@ -924,8 +953,11 @@ async function fetchPicture(id) {
   if (drawn) {
     drawn.setAttribute("href", picture.url);
     if (ui.layout !== "board") renderConsole();
-  } else {
+  } else if (partById(id)?.kind === "screen") {
     render();
+  } else if (ui.layout !== "board") {
+    // A Pi's own picture: it is in the console and nowhere on the board.
+    renderConsole();
   }
 }
 
@@ -961,6 +993,9 @@ async function pollMachines() {
   try {
     for (const part of state.parts) {
       if (part.kind === "screen" && part.state.source) await fetchPicture(part.id);
+      // A Pi's picture is for its console: nothing on the board shows it.
+      if (isPi(part) && part.state.status === "running" && ui.layout !== "board"
+        && part.id === consoleTarget().computer) await fetchPicture(part.id);
     }
     if (ui.layout !== "board") await fetchSerial();
   } catch {
@@ -1012,8 +1047,8 @@ const isTerminal = (id) => /^[A-J]\d+$/.test(id);
 function shapeOf(kind, chipName) {
   // A seven-segment display sits like a 10-pin, 0.6" wide DIP.
   if (kind === "seven_segment") return { rows: 2, pins: 10, width: 6 };
-  if (kind === "computer" && ui.shapes.computer) {
-    return { rows: 2, pins: ui.shapes.computer.pins.length, width: ui.shapes.computer.width };
+  if ((kind === "computer" || kind === "raspberry_pi") && ui.shapes[kind]) {
+    return { rows: 2, pins: ui.shapes[kind].pins.length, width: ui.shapes[kind].width };
   }
   if (kind === "screen" && ui.shapes.screen) return { rows: 1, pins: ui.shapes.screen.pins.length };
   if (kind !== "chip") return null;
@@ -1214,7 +1249,7 @@ function opensConsole(part, event) {
   const twice = Boolean(part) && lastPress.id === part.id && event.timeStamp - lastPress.time < 450;
   // The second press of a pair is not the first of another.
   lastPress = { id: part?.id ?? null, time: twice ? -Infinity : event.timeStamp };
-  if (!twice || (part.kind !== "screen" && part.kind !== "computer")) return false;
+  if (!twice || (part.kind !== "screen" && !isComputer(part))) return false;
   cancelGesture();
   openConsole(part);
   return true;
@@ -1282,7 +1317,7 @@ function onPointerDown(event) {
   }
   // A click on a screen's panel or on a computer is not a click on a hole:
   // the first press of a double click would leave a signal clipped on.
-  if (part?.kind === "screen" || part?.kind === "computer") return;
+  if (part?.kind === "screen" || isComputer(part)) return;
   const hole = view.holeAt(event, 0.6);
   if (!hole) return;
   const driver = state.drivers.find((candidate) => candidate.hole === hole);
@@ -1481,7 +1516,7 @@ async function importChip(file) {
 async function loadLibrary() {
   const library = await api.send("library");
   ui.library = new Map(library.chips.map((chip) => [chip.name, chip]));
-  ui.shapes = { computer: library.computer, screen: library.screen };
+  ui.shapes = { computer: library.computer, raspberry_pi: library.raspberry_pi, screen: library.screen };
   renderPalette();
 }
 
@@ -1508,7 +1543,9 @@ async function applyState(next) {
   if (ui.view === "pcb" && next.version !== pcbFor) refreshPcb();
   // A screen that has lost its signal shows nothing, at once.
   for (const id of [...ui.pictures.keys()]) {
-    if (!partById(id)?.state?.source) ui.pictures.delete(id);
+    const part = partById(id);
+    const has = isPi(part) ? part.state.status === "running" : Boolean(part?.state?.source);
+    if (!has) ui.pictures.delete(id);
   }
   render();
   pollMachines();

@@ -39,7 +39,9 @@ use serde::Serialize;
 use crate::chip::PinRole;
 use crate::logic::{Signal, Strength, Value};
 use crate::netlist::{Element, NetId, Netlist};
-use crate::project::{COMPUTER_GND, COMPUTER_PINS, COMPUTER_RST, COMPUTER_VCC, COMPUTER_VIDEO};
+use crate::project::{
+    COMPUTER_GND, COMPUTER_RST, COMPUTER_VCC, COMPUTER_VIDEO, ComputerKind, PI_GROUND, PI_HIGH,
+};
 use crate::time::Time;
 use crate::util::UnionFind;
 
@@ -96,10 +98,11 @@ pub struct Diagnostic {
     pub nets: Vec<String>,
 }
 
-/// Whether a computer module is in a state to run.
+/// Whether a computer is in a state to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComputerState {
-    /// Its power pins are at solid 1 and 0.
+    /// The module's power pins are at solid 1 and 0. (A Raspberry Pi has
+    /// a supply of its own: it always is.)
     pub powered: bool,
     /// Its reset pin is held low.
     pub held: bool,
@@ -436,9 +439,9 @@ impl Sim {
                 {
                     Runtime::Computer { state, drive }
                 }
-                (Element::Computer { pins, .. }, _) => Runtime::Computer {
+                (Element::Computer { pins, kind, .. }, _) => Runtime::Computer {
                     state: ComputerState {
-                        powered: false,
+                        powered: *kind == ComputerKind::Pi4,
                         held: false,
                         epoch: 0,
                     },
@@ -683,6 +686,9 @@ impl Sim {
         let Some(&element) = self.index.get(id) else {
             return false;
         };
+        let Element::Computer { kind, .. } = self.netlist.elements[element] else {
+            return false;
+        };
         let Runtime::Computer { state, drive } = &mut self.runtime[element] else {
             return false;
         };
@@ -692,10 +698,11 @@ impl Sim {
         let mut changed = false;
         for (pin, (now, &wanted)) in drive.iter_mut().zip(pins).enumerate() {
             // The power and reset pins are not the processor's to drive.
-            let wanted = match pin {
-                COMPUTER_VCC | COMPUTER_GND | COMPUTER_RST => Signal::Z,
-                _ => wanted,
+            let own = match kind {
+                ComputerKind::Module => [COMPUTER_VCC, COMPUTER_GND, COMPUTER_RST].contains(&pin),
+                ComputerKind::Pi4 => PI_HIGH.contains(&pin) || PI_GROUND.contains(&pin),
             };
+            let wanted = if own { Signal::Z } else { wanted };
             if *now != wanted {
                 *now = wanted;
                 changed = true;
@@ -914,19 +921,29 @@ impl Sim {
                         }
                     }
                 }
-                (Element::Computer { id, pins }, Runtime::Computer { state, drive }) => {
+                (Element::Computer { id, kind, pins }, Runtime::Computer { state, drive }) => {
                     let output = |pin: usize| Source::Output {
                         part: id,
                         number: pin + 1,
-                        name: COMPUTER_PINS[pin],
+                        name: kind.pins()[pin],
                     };
-                    if state.powered {
+                    match kind {
                         // The reset pin is pulled high inside the module.
-                        visit(
+                        ComputerKind::Module if state.powered => visit(
                             pins[COMPUTER_RST],
                             Signal::weak(Value::One),
                             output(COMPUTER_RST),
-                        );
+                        ),
+                        ComputerKind::Module => {}
+                        // A Pi's supply is on its header: 3.3 V, 5 V, ground.
+                        ComputerKind::Pi4 => {
+                            for pin in PI_HIGH {
+                                visit(pins[pin], Signal::supply(Value::One), output(pin));
+                            }
+                            for pin in PI_GROUND {
+                                visit(pins[pin], Signal::supply(Value::Zero), output(pin));
+                            }
+                        }
                     }
                     if state.on() {
                         for (pin, signal) in drive.iter().enumerate() {
@@ -1058,12 +1075,18 @@ impl Sim {
     fn refresh_computers(&mut self) -> bool {
         let mut changed = false;
         for element in 0..self.runtime.len() {
-            let Element::Computer { pins, .. } = &self.netlist.elements[element] else {
+            let Element::Computer { pins, kind, .. } = &self.netlist.elements[element] else {
                 continue;
             };
-            let powered = self.is_solid(pins[COMPUTER_VCC], Value::One)
-                && self.is_solid(pins[COMPUTER_GND], Value::Zero);
-            let held = self.signals[pins[COMPUTER_RST]].is_low();
+            let (powered, held) = match kind {
+                ComputerKind::Module => (
+                    self.is_solid(pins[COMPUTER_VCC], Value::One)
+                        && self.is_solid(pins[COMPUTER_GND], Value::Zero),
+                    self.signals[pins[COMPUTER_RST]].is_low(),
+                ),
+                // With a supply of its own and no reset pin on its header.
+                ComputerKind::Pi4 => (true, false),
+            };
             let Runtime::Computer { state, drive } = &mut self.runtime[element] else {
                 unreachable!("computer elements always have computer runtime state")
             };
@@ -1088,8 +1111,12 @@ impl Sim {
         // Video outputs that are on, by the group of nets each one drives.
         let mut videos: Vec<(usize, usize)> = Vec::new();
         for (element, runtime) in self.runtime.iter().enumerate() {
-            if let (Element::Computer { pins, .. }, Runtime::Computer { state, drive }) =
+            // (The module's. A Raspberry Pi's picture does not come out of
+            // its header.)
+            let module = ComputerKind::Module;
+            if let (Element::Computer { pins, kind, .. }, Runtime::Computer { state, drive }) =
                 (&self.netlist.elements[element], runtime)
+                && *kind == module
             {
                 let video = drive[COMPUTER_VIDEO];
                 if state.on() && is_hard(video) && video.value == Value::One {
@@ -1575,11 +1602,18 @@ impl Sim {
                         });
                     }
                 }
-                (Element::Computer { id, pins }, Runtime::Computer { state, .. }) => {
+                (
+                    Element::Computer {
+                        id,
+                        kind: kind @ ComputerKind::Module,
+                        pins,
+                    },
+                    Runtime::Computer { state, .. },
+                ) => {
                     let reads = |pin: usize| {
                         format!(
                             "{} (pin {}) reads {}",
-                            COMPUTER_PINS[pin],
+                            kind.pins()[pin],
                             pin + 1,
                             self.signals[pins[pin]].level()
                         )

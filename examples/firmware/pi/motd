@@ -1,0 +1,7 @@
+
+  Linux on a Raspberry Pi, on the breadboard
+  ------------------------------------------
+  gp 17      read GPIO17
+  gp 17 1    drive it high   (gp 17 0: low,  gp 17 in: let it go)
+  gp 27 up   pull GPIO27 up  (down, off)
+  gp 27 irq  have its edges interrupt (see /proc/interrupts)

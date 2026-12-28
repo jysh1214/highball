@@ -1013,3 +1013,300 @@ fn a_board_without_a_computer_is_just_the_session() {
         );
     }
 }
+
+// ---------------------------------------------------------- Raspberry Pi
+
+/// Whether there is a QEMU to run a Raspberry Pi in. That there is none is
+/// a reason to skip a test; that there is one and it cannot be used is not.
+fn qemu() -> bool {
+    match highball_cosim::qemu::Qemu::locate() {
+        Ok(_) => true,
+        Err(e) if e.code == "no_emulator" && std::env::var_os("HIGHBALL_QEMU").is_none() => {
+            eprintln!("skipped, there being no QEMU to run it: {}", e.message);
+            false
+        }
+        Err(e) => panic!("there is a QEMU, and it cannot be used: {}", e.message),
+    }
+}
+
+/// A Raspberry Pi with an LED on GPIO17 and a switch from GPIO27 to ground,
+/// its firmware named from the repository's top.
+fn pi_board(elf: &str) -> Host {
+    let mut host = Host::default();
+    host.set_dir(Some(PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../.."
+    ))));
+    for request in [
+        json!({"cmd": "place", "kind": "raspberry_pi", "at": "G5", "firmware": {"elf": elf}}),
+        json!({"cmd": "place", "kind": "resistor", "a": "J10", "b": "J27", "ohms": 330}),
+        json!({"cmd": "place", "kind": "led", "anode": "I27", "cathode": "I29"}),
+        json!({"cmd": "place", "kind": "wire", "from": "J29", "to": "J9"}),
+        json!({"cmd": "place", "kind": "wire", "from": "I11", "to": "A27"}),
+        json!({"cmd": "place", "kind": "switch", "id": "SW1", "a": "B27", "b": "B29"}),
+        json!({"cmd": "place", "kind": "wire", "from": "A29", "to": "A11"}),
+        json!({"cmd": "watch", "target": "PI1.GPIO17", "name": "led"}),
+    ] {
+        ok(&mut host, request);
+    }
+    host
+}
+
+fn led_trace(host: &mut Host) -> Json {
+    ok(host, json!({"cmd": "trace"}))["probes"][0]["changes"].clone()
+}
+
+#[test]
+fn a_raspberry_pi_blinks_an_led_by_its_own_clock() {
+    if !qemu() {
+        return;
+    }
+    let mut host = pi_board("examples/firmware/pi/blink.elf");
+    assert_eq!(status(&mut host, "PI1"), "ready");
+    ok(&mut host, json!({"cmd": "step", "duration": "600ms"}));
+    assert_eq!(status(&mut host, "PI1"), "running");
+    assert_eq!(
+        console(&mut host, "PI1"),
+        "blink: LED on GPIO17, button to ground on GPIO27\r\nslow\r\n"
+    );
+    // Pulled down as a Pi's GPIO17 starts out; an output from the moment
+    // the program says so, and then on and off a quarter of a second each.
+    let changes = led_trace(&mut host);
+    let changes = changes.as_array().unwrap();
+    let levels: Vec<&str> = changes.iter().map(|c| c[1].as_str().unwrap()).collect();
+    assert_eq!(levels, ["L", "0", "1", "0", "1"]);
+    let times: Vec<u64> = changes.iter().map(|c| c[0].as_u64().unwrap()).collect();
+    for (a, b) in times[2..].iter().zip(&times[3..]) {
+        assert!((b - a).abs_diff(250_000_000_000) < 200_000, "{times:?}");
+    }
+    // It has a display, with nothing on it.
+    let frame = host.frame("PI1").unwrap().expect("a picture");
+    assert_eq!(
+        (frame.width, frame.height, frame.source.as_str()),
+        (640, 480, "PI1")
+    );
+    // And what is on the board is what it does: the switch makes it fast.
+    ok(
+        &mut host,
+        json!({"cmd": "set_switch", "id": "SW1", "closed": true}),
+    );
+    ok(&mut host, json!({"cmd": "step", "duration": "450ms"}));
+    assert!(console(&mut host, "PI1").ends_with("fast\r\n"));
+}
+
+#[test]
+fn a_raspberry_pi_is_the_same_every_time_however_time_is_cut() {
+    if !qemu() {
+        return;
+    }
+    let run = |steps: &[&str]| {
+        let mut host = pi_board("tests/firmware/pi/pulse.elf");
+        for step in steps {
+            ok(&mut host, json!({"cmd": "step", "duration": step}));
+        }
+        let state = part(&mut host, "PI1")["state"].clone();
+        (led_trace(&mut host), console(&mut host, "PI1"), state)
+    };
+    let whole = run(&["1ms"]);
+    // High for 300 us of its own time, and let go when it switched itself
+    // off: the watchdog takes ten of its ticks to do that.
+    let changes = whole.0.as_array().unwrap();
+    assert_eq!(changes.len(), 4, "{changes:?}");
+    assert_eq!(changes[2][1], "1");
+    assert_eq!(changes[3][1], "Z", "its pins go when it does");
+    let high = changes[3][0].as_u64().unwrap() - changes[2][0].as_u64().unwrap();
+    assert!((300_000_000..460_000_000).contains(&high), "{high} ps");
+    assert_eq!(whole.1, "pulse\r\n");
+    assert_eq!(whole.2["status"], "halted");
+    assert_eq!(whole.2["message"], "it has switched itself off");
+    assert_eq!(whole.2["exit_code"], 0);
+
+    assert_eq!(whole, run(&["1ms"]));
+    assert_eq!(whole, run(&["100us"; 10]));
+    assert_eq!(whole, run(&["3us", "301us", "2us", "694us"]));
+    assert_eq!(whole, run(&["299999999ps", "1ps", "700us"]));
+}
+
+#[test]
+fn a_raspberry_pi_reads_its_pins_at_the_same_moments_however_time_is_cut() {
+    if !qemu() {
+        return;
+    }
+    // The switch is closed and opened again at odd moments, and the
+    // program's GPIO17 says when it saw each. In between, time is cut one
+    // way or another: three stretches, of the same lengths every time.
+    let run = |stretches: [&[&str]; 3]| {
+        let mut host = pi_board("tests/firmware/pi/follow.elf");
+        for (n, steps) in stretches.iter().enumerate() {
+            for step in *steps {
+                ok(&mut host, json!({"cmd": "step", "duration": step}));
+            }
+            if n < 2 {
+                ok(
+                    &mut host,
+                    json!({"cmd": "set_switch", "id": "SW1", "closed": n == 0}),
+                );
+            }
+        }
+        led_trace(&mut host)
+    };
+    let whole = run([&["1234567ns"], &["2345678ns"], &["1ms"]]);
+    let changes: Vec<(u64, String)> = whole
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c[0].as_u64().unwrap(), c[1].as_str().unwrap().to_string()))
+        .collect();
+    let levels: Vec<&str> = changes.iter().map(|(_, level)| level.as_str()).collect();
+    assert_eq!(levels, ["L", "0", "1", "0", "1"], "{changes:?}");
+    // The Pi reads its pins a slice of its time at a stretch, 5 us: what
+    // the board did at 1.234567 ms it sees from 1.235 ms on, and what the
+    // board did at 3.580245 ms from 3.585 ms. (Its own pull-up, likewise:
+    // switched on in its first few instructions, read from 5 us.)
+    let slice = 5_000_000;
+    for (seen, done) in [
+        (changes[2].0, 40_000),
+        (changes[3].0, 1_234_567_000),
+        (changes[4].0, 3_580_245_000),
+    ] {
+        let from = u64::div_ceil(done, slice) * slice;
+        assert!(
+            (from..from + 100_000).contains(&seen),
+            "{seen} ps for {done} ps"
+        );
+    }
+
+    assert_eq!(whole, run([&["1234567ns"], &["2345678ns"], &["1ms"]]));
+    assert_eq!(
+        whole,
+        run([
+            &["1ms", "234567ns"],
+            &["345678ns", "1us", "1999us"],
+            &["500us"; 2]
+        ])
+    );
+    assert_eq!(
+        whole,
+        run([
+            &["1233ns", "1233334ns"],
+            &["1ps", "2345677999ps"],
+            &["1us"; 1000]
+        ])
+    );
+    assert_eq!(
+        whole,
+        run([
+            &["617283500ps", "617283500ps"],
+            &["2ms", "345678ns"],
+            &["999999999ps", "1ps"]
+        ])
+    );
+}
+
+#[test]
+fn what_is_typed_at_a_raspberry_pi_arrives_at_the_same_moments_however_time_is_cut() {
+    if !qemu() {
+        return;
+    }
+    // More than its serial port takes at once: the rest goes in as it is
+    // read, on the beat of the Pi's own clock.
+    let typed = "The quick brown fox jumps over the lazy dog, twice over and then some.";
+    let run = |before: &[&str], after: &[&str]| {
+        let mut host = pi_board("tests/firmware/pi/echo.elf");
+        for step in before {
+            ok(&mut host, json!({"cmd": "step", "duration": step}));
+        }
+        ok(
+            &mut host,
+            json!({"cmd": "type", "id": "PI1", "text": typed}),
+        );
+        for step in after {
+            ok(&mut host, json!({"cmd": "step", "duration": step}));
+        }
+        let state = part(&mut host, "PI1")["state"].clone();
+        (
+            led_trace(&mut host),
+            console(&mut host, "PI1"),
+            state["status"].clone(),
+        )
+    };
+    let whole = run(&["1ms"], &["9ms"]);
+    assert_eq!(whole.1, format!("echo\r\n{typed}\r\ndone\r\n"));
+    assert_eq!(whole.2, "halted");
+    // GPIO17 turned over once for every character, each at its moment.
+    let turns = whole.0.as_array().unwrap().len();
+    assert!(
+        turns >= typed.len(),
+        "{turns} changes for {} characters",
+        typed.len()
+    );
+
+    assert_eq!(whole, run(&["1ms"], &["9ms"]));
+    assert_eq!(whole, run(&["250us"; 4], &["10us"; 900]));
+    assert_eq!(whole, run(&["999us", "1us"], &["37us", "1463us", "7500us"]));
+    assert_eq!(whole, run(&["1ms"], &["1ps", "8999999999ps"]));
+}
+
+#[test]
+fn a_raspberry_pi_that_restarts_is_started_again_where_it_stopped() {
+    if !qemu() {
+        return;
+    }
+    let mut host = pi_board("tests/firmware/pi/again.elf");
+    let boot = |host: &mut Host| part(host, "PI1")["state"]["boot"].clone();
+    // Each start takes a little over a millisecond, and says "again".
+    ok(&mut host, json!({"cmd": "step", "duration": "1100us"}));
+    assert_eq!(
+        (boot(&mut host), console(&mut host, "PI1").as_str()),
+        (json!(1), "again\r\n")
+    );
+    ok(&mut host, json!({"cmd": "step", "duration": "600us"}));
+    assert_eq!(boot(&mut host), 2);
+    assert_eq!(status(&mut host, "PI1"), "running");
+    // Between two starts its pins were let go, and are a new Pi's pins from
+    // that moment: pulled down, as GPIO17 is to begin with. High, not, high.
+    let levels: Vec<String> = led_trace(&mut host)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c[1].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(&levels[..6], ["L", "0", "1", "L", "0", "1"], "{levels:?}");
+    // Until the board says otherwise: then it stays off.
+    ok(
+        &mut host,
+        json!({"cmd": "set_switch", "id": "SW1", "closed": true}),
+    );
+    ok(&mut host, json!({"cmd": "step", "duration": "5ms"}));
+    assert_eq!(status(&mut host, "PI1"), "halted");
+    assert!(console(&mut host, "PI1").ends_with("off\r\n"));
+    let again = boot(&mut host).as_u64().unwrap();
+    ok(&mut host, json!({"cmd": "step", "duration": "5ms"}));
+    assert_eq!(boot(&mut host), again, "and is not started a further time");
+}
+
+#[test]
+fn a_raspberry_pi_that_cannot_start_says_why() {
+    // With no QEMU named, and none built: nothing is run, and it says so.
+    let mut host = pi_board("examples/firmware/pi/no-such.elf");
+    ok(&mut host, json!({"cmd": "step", "duration": "1ms"}));
+    let state = part(&mut host, "PI1")["state"].clone();
+    assert_eq!(state["status"], "failed");
+    assert!(
+        state["message"].as_str().unwrap().contains("was not found"),
+        "{state}"
+    );
+    let diagnostics = ok(&mut host, json!({"cmd": "diagnostics"}));
+    assert_eq!(diagnostics[0]["code"], "emulator_failed");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("PI1 (Raspberry Pi) cannot run:")
+    );
+    // The board goes on without it, and its supply is there all the same.
+    assert_eq!(
+        ok(&mut host, json!({"cmd": "read", "target": "PI1.5V"}))["code"],
+        "1"
+    );
+}

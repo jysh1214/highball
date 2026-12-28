@@ -85,6 +85,10 @@ path is looked for first; a server knows that from its project file. `save`
 takes a `dir` too, the directory the file is going to: if that is not where
 the project lives, the firmware is named from there in what `save` returns.
 
+A [Raspberry Pi](raspberry-pi.md) is a computer in all of this: it is
+placed as kind `raspberry_pi`, and `flash` takes a `dtb` (the kernel's
+device tree) and an `sd` (the image of its card) for it besides.
+
 Computers run only where the session is held by a host that can start them:
 `highball serve` and the Python package both are. The core alone accepts the
 parts and `flash`, and leaves the processors stopped.

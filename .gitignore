@@ -11,3 +11,9 @@ __pycache__/
 /examples/firmware/linux/fw_jump.elf
 /examples/firmware/linux/Image
 /examples/firmware/linux/rootfs.cpio
+
+# Built by examples/firmware/pi/build.sh, likewise.
+/examples/firmware/pi/build/
+/examples/firmware/pi/Image
+/examples/firmware/pi/pi4.dtb
+/examples/firmware/pi/rootfs.cpio

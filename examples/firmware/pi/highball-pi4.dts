@@ -1,0 +1,18 @@
+// The Pi 4 as Linux has it, and the one thing a Pi's own firmware would
+// add before Linux starts: where the picture is. QEMU's Pi starts with a
+// frame buffer of 640 by 480, two bytes a pixel, a megabyte into the
+// memory that a real Pi sets aside for its graphics processor (the last
+// 64 MiB of the first gigabyte); Linux writes on it as it finds it.
+/dts-v1/;
+#include "bcm2711-rpi-4-b.dts"
+
+/ {
+	framebuffer@3c100000 {
+		compatible = "simple-framebuffer";
+		reg = <0x0 0x3c100000 0x96000>;
+		width = <640>;
+		height = <480>;
+		stride = <1280>;
+		format = "r5g6b5";
+	};
+};

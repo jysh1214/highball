@@ -14,6 +14,11 @@ simulator that is built along with it (a minute or a few, the first time;
 `HIGHBALL_BUILD_SPIKE=0` leaves it out). The Python API also needs
 [uv](https://docs.astral.sh/uv/).
 
+A second simulator is built too, QEMU, for the Raspberry Pi: several
+minutes more, the first time, where there is ninja, python3, pkg-config
+and the headers of glib and pixman. Where there is not, the build says so
+and goes on without it; `HIGHBALL_BUILD_QEMU=0` leaves it out.
+
 ```sh
 cargo run -p highball -- serve examples/nand_led.json
 ```
@@ -38,9 +43,20 @@ whose source is in [`third-party/`](third-party/README.md); see
 cargo run -p highball -- serve examples/computer_blink.json
 ```
 
+And a real one: a Raspberry Pi 4, by the forty pins of its header, that
+runs a Pi's own software, up to Raspberry Pi OS. It runs in
+[QEMU](https://www.qemu.org/), whose source is in `third-party/` as well,
+with one file of highball's added to it when it is built; see
+[A Raspberry Pi](docs/raspberry-pi.md).
+
+```sh
+cargo run -p highball -- serve examples/pi_blink.json
+```
+
 ## Docs
 
 [UI](docs/ui.md) · [Python API](docs/python.md) · [Computers](docs/computers.md) ·
+[Raspberry Pi](docs/raspberry-pi.md) ·
 [Simulation](docs/simulation.md) · [Protocol](docs/protocol.md) ·
 [Chip specs](docs/chip-specs.md) · [Project files](docs/project-files.md) ·
 [Architecture](docs/architecture.md)
@@ -56,7 +72,9 @@ The UI tests are skipped if Firefox is not installed. They start their own
 browser with a throw-away profile. The tests that run a computer use the
 Spike that was built with highball (or the one `HIGHBALL_SPIKE` names) and
 are skipped if there is none; the one that boots Linux is skipped until its
-files have been built.
+files have been built. The same goes for the Raspberry Pi: its tests take
+the QEMU that was built with highball (or the one `HIGHBALL_QEMU` names),
+and its Linux the files of `examples/firmware/pi/build.sh`.
 
 To work on the UI without rebuilding, serve it from the working tree:
 `cargo run -p highball -- serve --web-dir web`.

@@ -58,6 +58,7 @@ a chip body.
 | `led` | `anode`, `cathode`, `color`: red, green, yellow, blue, white, orange |
 | `seven_segment` | `at` (the hole of pin 1), `color` as for an LED. One digit, common cathode; sits like a 0.6" wide chip, e.g. with pin 1 in row H |
 | `computer` | `at` (the hole of pin 1), `firmware`: `elf`, `kernel`, `initrd`, `bootargs`, the files it boots from. Sits like a 0.6" wide chip. See [Computers](computers.md) |
+| `raspberry_pi` | `at` (the hole of pin 1), `firmware`: `elf`, or `kernel` with `dtb`, and `initrd`, `bootargs`, `sd`. Forty pins in two rows of twenty, 0.6" apart, numbered across the rows as a Pi numbers its header. See [A Raspberry Pi](raspberry-pi.md) |
 | `screen` | `at` (the hole of pin 1 of three in a row: `VCC`, `GND`, `IN`) |
 | `button` | `a`, `b`. Momentary: closed only while held |
 | `switch` | `a`, `b`, `closed`. A toggle; its position is saved |
@@ -92,6 +93,6 @@ the Python API's `save`, which names the firmware from there.)
 
 Ids are a letter followed by letters, digits or `_`. When a part is placed
 without one it gets the next free `U1`, `R1`, `LED1`, `DS1`, `SW1`, `PWR1`,
-`CPU1`, `SCR1` or `W1`.
+`CPU1`, `PI1`, `SCR1` or `W1`.
 
 An unknown key anywhere in the file is an error.

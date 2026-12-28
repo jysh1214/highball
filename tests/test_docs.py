@@ -27,7 +27,9 @@ def test_python_examples_run(tmp_path, monkeypatch):
             continue  # needs a running server; tests/test_server.py covers that
         if "linux" in code and machines.linux_missing():
             continue  # boots Linux, which has to be built first
-        if "flash(" in code and machines.missing():
+        if "raspberry_pi" in code and "step(" in code and machines.pi_missing():
+            continue  # runs a Raspberry Pi, which takes QEMU with highball's bridge
+        if "flash(" in code and "raspberry_pi" not in code and machines.missing():
             continue  # runs a computer, which takes Spike
         exec(compile(code, page, "exec"), {})
         ran += 1

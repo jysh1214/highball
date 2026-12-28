@@ -103,18 +103,27 @@ fn one_line<T: Serialize>(value: &T) -> String {
 #[serde(deny_unknown_fields)]
 pub struct Firmware {
     /// The program the processor starts in, an ELF file: a bare-metal
-    /// program, or the boot firmware (OpenSBI) that starts a kernel.
+    /// program, or (in the computer module) the boot firmware, OpenSBI,
+    /// that starts a kernel.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub elf: String,
-    /// A kernel image for the boot firmware to start.
+    /// A kernel image: for the module's boot firmware to start, or for a
+    /// Raspberry Pi to start in.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kernel: String,
+    /// The device tree the kernel is given. A Raspberry Pi's; the computer
+    /// module makes its own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dtb: String,
     /// The kernel's initial file system.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub initrd: String,
     /// The kernel's command line.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bootargs: String,
+    /// The image of an SD card, in a Raspberry Pi's slot.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sd: String,
 }
 
 impl Firmware {
@@ -123,20 +132,60 @@ impl Firmware {
         *self == Firmware::default()
     }
 
-    fn check(&self) -> Result<()> {
-        if self.elf.is_empty() && !self.is_blank() {
-            bail!(
-                "bad_part",
-                "firmware needs an \"elf\" to start in: a kernel, an initrd and boot arguments \
-                 are for the boot firmware to use"
-            );
-        }
-        for (what, text) in [
+    /// The names of the files it names, with what each is.
+    pub fn files(&self) -> [(&'static str, &str); 5] {
+        [
             ("elf", &self.elf),
             ("kernel", &self.kernel),
+            ("dtb", &self.dtb),
             ("initrd", &self.initrd),
-            ("bootargs", &self.bootargs),
-        ] {
+            ("sd", &self.sd),
+        ]
+    }
+
+    fn check(&self, computer: ComputerKind) -> Result<()> {
+        if self.is_blank() {
+            return Ok(());
+        }
+        match computer {
+            ComputerKind::Module => {
+                if self.elf.is_empty() {
+                    bail!(
+                        "bad_part",
+                        "firmware needs an \"elf\" to start in: a kernel, an initrd and boot \
+                         arguments are for the boot firmware to use"
+                    );
+                }
+                if !self.dtb.is_empty() || !self.sd.is_empty() {
+                    bail!(
+                        "bad_part",
+                        "the computer module makes its own device tree and has no card slot: \
+                         \"dtb\" and \"sd\" are for a Raspberry Pi"
+                    );
+                }
+            }
+            ComputerKind::Pi4 => match (self.elf.is_empty(), self.kernel.is_empty()) {
+                (true, true) => bail!(
+                    "bad_part",
+                    "a Raspberry Pi needs something to start in: a \"kernel\", or an \"elf\" \
+                     (a program with no system under it)"
+                ),
+                (false, false) => bail!(
+                    "bad_part",
+                    "a Raspberry Pi starts in a \"kernel\" or in an \"elf\", not in both"
+                ),
+                (true, false) if self.dtb.is_empty() => bail!(
+                    "bad_part",
+                    "a kernel on a Raspberry Pi needs the Pi's device tree: name it as \"dtb\""
+                ),
+                _ => {}
+            },
+        }
+        for (what, text) in self
+            .files()
+            .into_iter()
+            .chain([("bootargs", &*self.bootargs)])
+        {
             if text.chars().any(char::is_control) {
                 bail!(
                     "bad_part",
@@ -225,6 +274,14 @@ pub enum PartSpec {
         #[serde(default, skip_serializing_if = "Firmware::is_blank")]
         firmware: Firmware,
     },
+    /// A Raspberry Pi 4 Model B, by the forty pins of its header, brought
+    /// onto the board two rows wide. `at` is the hole of pin 1. The Pi
+    /// itself is beside the board, with a supply of its own.
+    RaspberryPi {
+        at: Hole,
+        #[serde(default, skip_serializing_if = "Firmware::is_blank")]
+        firmware: Firmware,
+    },
     /// A screen for a computer's video output. Its three pins stand in one
     /// row, `at` being the hole of pin 1; the panel itself hangs off the edge
     /// of the board.
@@ -260,16 +317,100 @@ pub const fn computer_gpio_pin(line: usize) -> usize {
     if line < 8 { line } else { line + 2 }
 }
 
+/// A Raspberry Pi's header, pin 1 first, numbered as the Pi numbers them:
+/// odd pins in one row, even pins in the other. A general-purpose pin is
+/// called by its GPIO number, which is not its pin number. The power and
+/// ground pins that there are several of have their pin number after the
+/// first: `GND` is pin 6, `GND_9` pin 9.
+pub const PI_PINS: [&str; 40] = [
+    "3V3", "5V", "GPIO2", "5V_4", "GPIO3", "GND", "GPIO4", "GPIO14", "GND_9", "GPIO15", "GPIO17",
+    "GPIO18", "GPIO27", "GND_14", "GPIO22", "GPIO23", "3V3_17", "GPIO24", "GPIO10", "GND_20",
+    "GPIO9", "GPIO25", "GPIO11", "GPIO8", "GND_25", "GPIO7", "GPIO0", "GPIO1", "GPIO5", "GND_30",
+    "GPIO6", "GPIO12", "GPIO13", "GND_34", "GPIO19", "GPIO16", "GPIO26", "GPIO20", "GND_39",
+    "GPIO21",
+];
+/// Row spacing of the Pi's pins on the board, in hole pitches (0.6").
+pub const PI_WIDTH: u8 = 6;
+/// Where `GPIO0` to `GPIO27` are in [`PI_PINS`].
+const PI_LINES: [usize; 28] = [
+    26, 27, 2, 4, 6, 28, 30, 25, 23, 20, 18, 22, 31, 32, 7, 9, 35, 10, 11, 34, 37, 39, 14, 15, 17,
+    21, 36, 12,
+];
+/// The pins of [`PI_PINS`] that the Pi's own supply holds high (3.3 V and
+/// 5 V), and those it holds at ground.
+pub const PI_HIGH: [usize; 4] = [0, 1, 3, 16];
+pub const PI_GROUND: [usize; 8] = [5, 8, 13, 19, 24, 29, 33, 38];
+
+/// The computers there are to put on a board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputerKind {
+    /// The computer module: 64-bit RISC-V, sixteen pins, powered from the
+    /// board.
+    Module,
+    /// A Raspberry Pi 4 Model B.
+    Pi4,
+}
+
+impl ComputerKind {
+    /// Its pins by name, pin 1 first.
+    pub fn pins(self) -> &'static [&'static str] {
+        match self {
+            ComputerKind::Module => &COMPUTER_PINS,
+            ComputerKind::Pi4 => &PI_PINS,
+        }
+    }
+
+    /// The row spacing of its pins, in hole pitches.
+    pub fn width(self) -> u8 {
+        match self {
+            ComputerKind::Module => COMPUTER_WIDTH,
+            ComputerKind::Pi4 => PI_WIDTH,
+        }
+    }
+
+    /// How many general-purpose pins it has.
+    pub fn lines(self) -> usize {
+        match self {
+            ComputerKind::Module => COMPUTER_GPIOS,
+            ComputerKind::Pi4 => PI_LINES.len(),
+        }
+    }
+
+    /// The place among its pins of general-purpose pin `line`: `GP0` or
+    /// `GPIO0` is line 0.
+    pub fn line_pin(self, line: usize) -> usize {
+        match self {
+            ComputerKind::Module => computer_gpio_pin(line),
+            ComputerKind::Pi4 => PI_LINES[line],
+        }
+    }
+
+    /// Whether its pins count across the two rows, as a header's do (1 and
+    /// 2 face each other), and not around them as a chip's.
+    pub fn counts_across(self) -> bool {
+        self == ComputerKind::Pi4
+    }
+
+    /// What it is called in a message.
+    pub fn noun(self) -> &'static str {
+        match self {
+            ComputerKind::Module => "computer",
+            ComputerKind::Pi4 => "Raspberry Pi",
+        }
+    }
+}
+
 /// Pin names of the screen, pin 1 first.
 pub const SCREEN_PINS: [&str; 3] = ["VCC", "GND", "IN"];
 /// The picture a screen shows, in pixels.
 pub const SCREEN_SIZE: (u32, u32) = (640, 480);
 
 /// The kinds accepted by `place`, in palette order.
-pub const KINDS: [&str; 10] = [
+pub const KINDS: [&str; 11] = [
     "power",
     "chip",
     "computer",
+    "raspberry_pi",
     "screen",
     "resistor",
     "led",
@@ -291,7 +432,28 @@ impl PartSpec {
             PartSpec::Chip { .. } => "chip",
             PartSpec::SevenSegment { .. } => "seven_segment",
             PartSpec::Computer { .. } => "computer",
+            PartSpec::RaspberryPi { .. } => "raspberry_pi",
             PartSpec::Screen { .. } => "screen",
+        }
+    }
+
+    /// If this is a computer of some kind: which, where pin 1 is, and what
+    /// it runs.
+    pub fn computer(&self) -> Option<(ComputerKind, Hole, &Firmware)> {
+        match self {
+            PartSpec::Computer { at, firmware } => Some((ComputerKind::Module, *at, firmware)),
+            PartSpec::RaspberryPi { at, firmware } => Some((ComputerKind::Pi4, *at, firmware)),
+            _ => None,
+        }
+    }
+
+    /// The firmware of a computer, to be changed.
+    pub fn firmware_mut(&mut self) -> Option<&mut Firmware> {
+        match self {
+            PartSpec::Computer { firmware, .. } | PartSpec::RaspberryPi { firmware, .. } => {
+                Some(firmware)
+            }
+            _ => None,
         }
     }
 
@@ -306,6 +468,7 @@ impl PartSpec {
             PartSpec::Chip { .. } => "U",
             PartSpec::SevenSegment { .. } => "DS",
             PartSpec::Computer { .. } => "CPU",
+            PartSpec::RaspberryPi { .. } => "PI",
             PartSpec::Screen { .. } => "SCR",
         }
     }
@@ -325,6 +488,7 @@ impl PartSpec {
             PartSpec::Chip { .. }
             | PartSpec::SevenSegment { .. }
             | PartSpec::Computer { .. }
+            | PartSpec::RaspberryPi { .. }
             | PartSpec::Screen { .. } => None,
         }
     }
@@ -356,7 +520,8 @@ impl PartSpec {
             PartSpec::Power { volts, .. } if !(volts.is_finite() && *volts > 0.0) => {
                 bail!("bad_part", "supply voltage must be positive, not {volts}")
             }
-            PartSpec::Computer { firmware, .. } => firmware.check(),
+            PartSpec::Computer { firmware, .. } => firmware.check(ComputerKind::Module),
+            PartSpec::RaspberryPi { firmware, .. } => firmware.check(ComputerKind::Pi4),
             _ => Ok(()),
         }
     }
@@ -427,17 +592,23 @@ impl Part {
                 blocked: footprint.blocked,
             });
         }
-        if let PartSpec::Computer { at, .. } = &self.spec {
-            let footprint = dip_footprint(board, *at, COMPUTER_PINS.len(), COMPUTER_WIDTH)?;
-            let pins = footprint
-                .pins
-                .into_iter()
-                .zip(COMPUTER_PINS)
+        if let Some((computer, at, _)) = self.spec.computer() {
+            let names = computer.pins();
+            let footprint = dip_footprint(board, at, names.len(), computer.width())?;
+            // A chip's pins count along one row and back along the other;
+            // a header's count across, the odd ones in the row of pin 1.
+            let hole = |i: usize| match computer.counts_across() {
+                true if i % 2 == 0 => footprint.pins[i / 2],
+                true => footprint.pins[names.len() - 1 - i / 2],
+                false => footprint.pins[i],
+            };
+            let pins = names
+                .iter()
                 .enumerate()
-                .map(|(i, (hole, name))| Pin {
+                .map(|(i, name)| Pin {
                     number: i + 1,
                     name: name.to_string(),
-                    hole,
+                    hole: hole(i),
                 })
                 .collect();
             return Ok(Placed {

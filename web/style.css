@@ -349,8 +349,11 @@ body[data-view="pcb"] #palette { opacity: 0.45; pointer-events: none; }
 /* And a computer to be double-clicked: in every mode a press on it is a
    press on it, not on a hole underneath. */
 #board[data-mode="wire"] .part.kind-computer,
-#board[data-mode="interact"] .part.kind-computer { pointer-events: auto; }
-#board[data-mode="interact"] .part.kind-computer { cursor: pointer; }
+#board[data-mode="interact"] .part.kind-computer,
+#board[data-mode="wire"] .part.kind-raspberry_pi,
+#board[data-mode="interact"] .part.kind-raspberry_pi { pointer-events: auto; }
+#board[data-mode="interact"] .part.kind-computer,
+#board[data-mode="interact"] .part.kind-raspberry_pi { cursor: pointer; }
 #board .screen-panel:hover .screen-frame { stroke: var(--accent); stroke-width: 2; }
 
 /* Interact mode: the circuit is live; nothing can be moved. */
@@ -370,7 +373,7 @@ body[data-view="pcb"] #palette { opacity: 0.45; pointer-events: none; }
 #pcb .pcb-hit { stroke: transparent; stroke-width: 9; pointer-events: stroke; }
 #pcb .layer-parts { pointer-events: none; }
 #pcb .pcb-part.kind-button, #pcb .pcb-part.kind-switch,
-#pcb .pcb-part.kind-screen, #pcb .pcb-part.kind-computer { pointer-events: auto; cursor: pointer; }
+#pcb .pcb-part.kind-screen, #pcb .pcb-part.kind-computer, #pcb .pcb-part.kind-raspberry_pi { pointer-events: auto; cursor: pointer; }
 #pcb .pcb-track.same-net { stroke: #ffd43b; }
 #pcb .pcb-pad.same-net { fill: #ffd43b; }
 /* A pad is found through its hole, too. */

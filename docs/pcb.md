@@ -50,6 +50,7 @@ everything else becomes a through-hole footprint on a 0.1" lattice:
 | `button`, `switch` | `SW-6mm` | Two legs 0.2" apart |
 | `power` | `terminal-2x5.08mm` | A two-way screw terminal; pad 1 is + |
 | `computer` | `DIP-20W` | A socket for the module, rows 0.6" apart |
+| `raspberry_pi` | `header-2x20` | The forty-pin header that a Pi's ribbon cable plugs into: two rows 0.1" apart, pin 1 square. The Pi itself is not on the board |
 | `screen` | `header-1x3` | Three pins for the screen's ribbon: the screen itself is not on the board |
 
 ## How it is laid out

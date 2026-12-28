@@ -34,6 +34,7 @@
 mod fdt;
 mod host;
 pub mod machine;
+pub mod qemu;
 pub mod spike;
 
 pub use host::{Advance, Frame, Host};

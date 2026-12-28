@@ -1,5 +1,6 @@
 //! The host: a session, plus a running machine for every computer on its
-//! board that has power and something to run.
+//! board that has power and something to run. A computer module's machine
+//! is a Spike; a Raspberry Pi's is a QEMU.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -8,22 +9,21 @@ use std::time::Instant;
 use highball_core::Session;
 use highball_core::error::{Error, Result};
 use highball_core::logic::{Signal, Value};
-use highball_core::project::{
-    COMPUTER_GPIOS, COMPUTER_PINS, COMPUTER_VIDEO, Firmware, PartSpec, SCREEN_SIZE,
-    computer_gpio_pin,
-};
+use highball_core::project::{COMPUTER_VIDEO, ComputerKind, Firmware, PartSpec, SCREEN_SIZE};
 use highball_core::session::{DEFAULT_MAX_EVENTS, DEFAULT_SETTLE, envelope};
-use highball_core::time::{Dur, Time, format_time};
+use highball_core::time::{Dur, NS, Time, format_time};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
 use crate::machine;
+use crate::qemu::{self, Qemu};
 use crate::spike::{Boot, Emulator, Pins, Ran, Spike, TICK, checksum};
 
 /// The longest a machine is let run without being asked how it is doing:
 /// 1 ms of its time. Shorter makes no difference to what happens, only to
 /// how soon a caller with a deadline gets its answer.
 const LEASE_TICKS: u64 = 10_000;
+const LEASE: Time = LEASE_TICKS * TICK;
 /// How much of what a machine has printed is kept.
 const CONSOLE_BYTES: usize = 4 << 20;
 
@@ -31,21 +31,32 @@ fn error(code: &'static str, message: impl Into<String>) -> Error {
     Error::new(code, message)
 }
 
+/// What runs a computer's processor.
+enum Engine {
+    Spike(Box<Emulator>),
+    Qemu(Box<qemu::Emulator>),
+}
+
 enum Running {
-    Up(Box<Emulator>),
-    /// Its program ended, or Spike did.
+    Up(Engine),
+    /// Its program ended, or it switched itself off, or what ran it went.
     Halted {
         code: Option<i32>,
         said: String,
     },
+    /// It asked to be started again, and will be when the board gets to
+    /// where it stopped.
+    Restarting,
     /// It could not be started.
     Failed(String),
 }
 
-/// The machine of one computer module.
+/// The machine of one computer.
 struct Machine {
-    /// What it was started with, and in which life of the module: when
-    /// either is no longer true of the board, the machine is over.
+    /// What it is the machine of, what it was started with, and in which
+    /// life of the computer: when the last two are no longer true of the
+    /// board, the machine is over.
+    kind: ComputerKind,
     firmware: Firmware,
     epoch: u64,
     running: Running,
@@ -55,9 +66,10 @@ struct Machine {
     /// this computer that was.
     since: Time,
     boot: u64,
-    /// What it has done to its pins that the board has yet to see. `None`
-    /// is its last act: letting go of all of them, as its program ends.
-    pending: VecDeque<(Time, Option<Pins>)>,
+    /// What it has done to its pins that the board has yet to see: what
+    /// each of them drives from then on. `None` is its last act: letting go
+    /// of all of them, as its program ends.
+    pending: VecDeque<(Time, Option<Vec<Signal>>)>,
     /// Everything it has printed, less `dropped` bytes from the start.
     console: Vec<u8>,
     dropped: u64,
@@ -91,6 +103,7 @@ pub struct Host {
     /// Where firmware files that the project names are looked for first.
     dir: Option<PathBuf>,
     spike: Option<Spike>,
+    qemu: Option<Qemu>,
     machines: BTreeMap<String, Machine>,
     /// How many times each computer has been started.
     boots: BTreeMap<String, u64>,
@@ -203,22 +216,78 @@ fn parse<T: serde::de::DeserializeOwned>(cmd: &str, mut request: Json) -> Result
     serde_json::from_value(request).map_err(|e| error("bad_request", format!("{cmd}: {e}")))
 }
 
-/// What the twenty pins of a module drive when its GPIO block is in the
-/// state `pins`. A running machine always sends a picture.
-fn signals(pins: Pins) -> Vec<Signal> {
-    let mut drive = vec![Signal::Z; COMPUTER_PINS.len()];
-    for line in 0..COMPUTER_GPIOS {
+/// What the pins of a computer drive when those of them that its processor
+/// works are in this state: bit `n` of each word is line `n`. A pin drives,
+/// or is pulled one way or the other, or is left alone.
+fn drive(kind: ComputerKind, drives: u32, high: u32, up: u32, down: u32) -> Vec<Signal> {
+    let mut drive = vec![Signal::Z; kind.pins().len()];
+    for line in 0..kind.lines() {
         let bit = |word: u32| word >> line & 1 == 1;
-        drive[computer_gpio_pin(line)] = if bit(pins.enabled) {
-            Signal::strong(Value::from_bool(bit(pins.value)))
-        } else if bit(pins.pulled) {
+        drive[kind.line_pin(line)] = if bit(drives) {
+            Signal::strong(Value::from_bool(bit(high)))
+        } else if bit(up) {
             Signal::weak(Value::One)
+        } else if bit(down) {
+            Signal::weak(Value::Zero)
         } else {
             Signal::Z
         };
     }
+    drive
+}
+
+/// What the twenty pins of a module drive when its GPIO block is in the
+/// state `pins`. A running machine always sends a picture.
+fn signals(pins: Pins) -> Vec<Signal> {
+    let mut drive = drive(
+        ComputerKind::Module,
+        pins.enabled,
+        pins.value,
+        pins.pulled,
+        0,
+    );
     drive[COMPUTER_VIDEO] = Signal::strong(Value::One);
     drive
+}
+
+/// What Linux on a Pi is told when the project says nothing: its console
+/// is the screen and the serial port on GPIO14 and GPIO15.
+fn qemu_bootargs() -> &'static str {
+    "console=tty0 console=ttyAMA0,115200"
+}
+
+/// A kernel command line as a Pi's kernel gets it here.
+///
+/// A Pi's own firmware reads `console=serial0`, which is how the command
+/// line on a Pi's SD card names the serial port on the header, as the port
+/// that is: here the full one, `ttyAMA0`. (The kernel itself knows no
+/// `serial0`, and would have no console there.) And one processor runs (see
+/// qemu.rs): Linux is not to wait for more.
+fn pi_bootargs(bootargs: &str) -> String {
+    let mut words: Vec<String> = bootargs
+        .split_whitespace()
+        .map(|word| match word.strip_prefix("console=serial0") {
+            Some(rest) if rest.is_empty() || rest.starts_with(',') => {
+                format!("console=ttyAMA0{rest}")
+            }
+            _ => word.to_string(),
+        })
+        .collect();
+    if !words.iter().any(|word| word.starts_with("maxcpus=")) {
+        words.push("maxcpus=1".to_string());
+    }
+    words.join(" ")
+}
+
+/// What the forty pins of a Pi's header drive.
+fn pi_signals(pins: qemu::Pins) -> Vec<Signal> {
+    drive(
+        ComputerKind::Pi4,
+        pins.drives,
+        pins.high,
+        pins.up,
+        pins.down,
+    )
 }
 
 /// How much of `bytes` can be shown as text without cutting a character in
@@ -268,6 +337,7 @@ impl Host {
             session,
             dir: None,
             spike: None,
+            qemu: None,
             machines: BTreeMap::new(),
             boots: BTreeMap::new(),
             changes: 0,
@@ -319,7 +389,54 @@ impl Host {
         ))
     }
 
-    fn boot(&mut self, firmware: &Firmware) -> Result<Emulator> {
+    /// Start what runs a computer of this kind with this firmware.
+    fn boot(&mut self, kind: ComputerKind, firmware: &Firmware) -> Result<Engine> {
+        Ok(match kind {
+            ComputerKind::Module => Engine::Spike(Box::new(self.boot_module(firmware)?)),
+            ComputerKind::Pi4 => Engine::Qemu(Box::new(self.boot_pi(firmware)?)),
+        })
+    }
+
+    fn boot_pi(&mut self, firmware: &Firmware) -> Result<qemu::Emulator> {
+        let optional = |name: &str| (!name.is_empty()).then(|| self.find(name)).transpose();
+        // A kernel with its device tree, or a program of the Pi's own.
+        let kernel = match firmware.kernel.is_empty() {
+            true => self.find(&firmware.elf)?,
+            false => self.find(&firmware.kernel)?,
+        };
+        let linux = !firmware.kernel.is_empty();
+        let dtb = if linux {
+            optional(&firmware.dtb)?
+        } else {
+            None
+        };
+        let initrd = if linux {
+            optional(&firmware.initrd)?
+        } else {
+            None
+        };
+        let sd = optional(&firmware.sd)?;
+        let bootargs = match firmware.bootargs.is_empty() {
+            true => pi_bootargs(qemu_bootargs()),
+            false => pi_bootargs(&firmware.bootargs),
+        };
+        let qemu = match &self.qemu {
+            Some(qemu) => qemu.clone(),
+            None => self.qemu.insert(Qemu::locate()?).clone(),
+        };
+        qemu::Emulator::start(
+            &qemu,
+            &qemu::Boot {
+                kernel,
+                dtb,
+                initrd,
+                bootargs,
+                sd,
+            },
+        )
+    }
+
+    fn boot_module(&mut self, firmware: &Firmware) -> Result<Emulator> {
         let elf = self.find(&firmware.elf)?;
         let optional = |name: &str| (!name.is_empty()).then(|| self.find(name)).transpose();
         let (kernel, initrd) = (optional(&firmware.kernel)?, optional(&firmware.initrd)?);
@@ -366,7 +483,12 @@ impl Host {
 
     /// Let go of every pin of a computer: its machine is no more.
     fn release(&mut self, id: &str) {
-        let released = vec![Signal::Z; COMPUTER_PINS.len()];
+        let pins = self
+            .session
+            .sim()
+            .computer_reads(id)
+            .map_or(0, |pins| pins.len());
+        let released = vec![Signal::Z; pins];
         self.session.sim_mut().set_computer_pins(id, &released);
     }
 
@@ -375,11 +497,21 @@ impl Host {
     /// computer that is on.
     fn current(&self, id: &str, machine: &Machine) -> bool {
         let part = self.session.project().find(id).filter(|part| part.id == id);
-        let Some(PartSpec::Computer { firmware, .. }) = part.map(|part| &part.spec) else {
+        let Some((kind, _, firmware)) = part.and_then(|part| part.spec.computer()) else {
             return false;
         };
+        // One that is to start again is over when the board has got to
+        // where it stopped, and has seen the last of its pins.
+        let now = self.session.sim().time();
+        if matches!(machine.running, Running::Restarting)
+            && machine.pending.is_empty()
+            && machine.clock <= now
+        {
+            return false;
+        }
         let state = self.session.sim().computer(id);
-        *firmware == machine.firmware
+        kind == machine.kind
+            && *firmware == machine.firmware
             && state.is_some_and(|state| state.on() && state.epoch == machine.epoch)
     }
 
@@ -403,39 +535,45 @@ impl Host {
         if !start {
             return;
         }
-        let waiting: Vec<(String, Firmware, u64)> = self
+        let waiting: Vec<(String, ComputerKind, Firmware, u64)> = self
             .session
             .project()
             .parts
             .iter()
-            .filter_map(|part| match &part.spec {
-                PartSpec::Computer { firmware, .. }
-                    if !firmware.is_blank() && !self.machines.contains_key(&part.id) =>
-                {
-                    let state = self.session.sim().computer(&part.id)?;
-                    state
-                        .on()
-                        .then(|| (part.id.clone(), firmware.clone(), state.epoch))
+            .filter_map(|part| {
+                let (kind, _, firmware) = part.spec.computer()?;
+                if firmware.is_blank() || self.machines.contains_key(&part.id) {
+                    return None;
                 }
-                _ => None,
+                let state = self.session.sim().computer(&part.id)?;
+                state
+                    .on()
+                    .then(|| (part.id.clone(), kind, firmware.clone(), state.epoch))
             })
             .collect();
         let now = self.session.sim().time();
-        for (id, firmware, epoch) in waiting {
-            let running = match self.boot(&firmware) {
-                Ok(emulator) => Running::Up(Box::new(emulator)),
+        for (id, kind, firmware, epoch) in waiting {
+            let mut running = match self.boot(kind, &firmware) {
+                Ok(engine) => Running::Up(engine),
                 Err(e) => Running::Failed(e.message),
             };
-            if matches!(running, Running::Up(_)) {
-                self.session
-                    .sim_mut()
-                    .set_computer_pins(&id, &signals(Pins::default()));
+            // What its pins are before it has run at all.
+            let first = match &mut running {
+                Running::Up(Engine::Spike(_)) => Some(signals(Pins::default())),
+                Running::Up(Engine::Qemu(emulator)) => {
+                    emulator.first().pop().map(|(_, pins)| pi_signals(pins))
+                }
+                _ => None,
+            };
+            if let Some(first) = first {
+                self.session.sim_mut().set_computer_pins(&id, &first);
             }
             let boot = self.boots.entry(id.clone()).or_insert(0);
             *boot += 1;
             self.machines.insert(
                 id,
                 Machine {
+                    kind,
                     firmware,
                     epoch,
                     running,
@@ -460,6 +598,7 @@ impl Host {
             .parts
             .iter()
             .any(|part| match &part.spec {
+                // (The module. A Raspberry Pi is not the board's to switch.)
                 PartSpec::Computer { firmware, .. } if !firmware.is_blank() => {
                     let machine = self.machines.get(&part.id);
                     !machine.is_some_and(|machine| matches!(machine.running, Running::Up(_)))
@@ -477,10 +616,7 @@ impl Host {
                 .is_some_and(|(time, _)| *time <= now)
             {
                 let (_, pins) = machine.pending.pop_front().expect("just seen");
-                let drive = match pins {
-                    Some(pins) => signals(pins),
-                    None => vec![Signal::Z; COMPUTER_PINS.len()],
-                };
+                let drive = pins.unwrap_or_else(|| vec![Signal::Z; machine.kind.pins().len()]);
                 self.session.sim_mut().set_computer_pins(id, &drive);
             }
         }
@@ -505,29 +641,74 @@ impl Host {
             }
         }
         let reads = self.session.sim().computer_reads(id).unwrap_or_default();
-        let mut inputs = 0u32;
-        for line in 0..COMPUTER_GPIOS {
-            if reads.get(computer_gpio_pin(line)) == Some(&Value::One) {
-                inputs |= 1 << line;
-            }
-        }
-
         let Some(machine) = self.machines.get_mut(id) else {
             return;
         };
-        let Running::Up(emulator) = &mut machine.running else {
-            return;
+        let kind = machine.kind;
+        let mut inputs = 0u32;
+        for line in 0..kind.lines() {
+            if reads.get(kind.line_pin(line)) == Some(&Value::One) {
+                inputs |= 1 << line;
+            }
+        }
+        let keep = |machine: &mut Machine| {
+            if machine.console.len() > CONSOLE_BYTES {
+                let excess = machine.console.len() - CONSOLE_BYTES / 2;
+                machine.console.drain(..excess);
+                machine.dropped += excess as u64;
+            }
+        };
+        let emulator = match &mut machine.running {
+            Running::Up(Engine::Spike(emulator)) => emulator,
+            Running::Up(Engine::Qemu(emulator)) => {
+                // A Pi keeps its own time, to the nanosecond, and says
+                // when each thing happened by it. It is run by whole slices
+                // of that time, counted from its start: to the end of the
+                // one the horizon is in, so that it reads its pins at the
+                // same moments wherever the board's steps happen to end.
+                let slice = emulator.slice().max(1);
+                let (done, most) = (emulator.time() / slice, (LEASE / NS / slice).max(1));
+                let wanted = horizon.saturating_sub(machine.since).div_ceil(NS);
+                let until = wanted.div_ceil(slice).clamp(done + 1, done + most) * slice;
+                let ran = emulator.run(until, inputs);
+                emulator.read_console(&mut machine.console);
+                let said = ran.over.map(|_| emulator.complaints());
+                keep(machine);
+                let at = |time: u64| machine.since + time * NS;
+                for (time, pins) in ran.changes {
+                    machine
+                        .pending
+                        .push_back((at(time), Some(pi_signals(pins))));
+                }
+                machine.clock = at(ran.time).max(machine.clock);
+                if let Some(over) = ran.over {
+                    // Its pins are let go where it stopped, after whatever
+                    // it last did to them.
+                    machine.pending.push_back((machine.clock, None));
+                    machine.running = match over {
+                        qemu::Over::Off => Running::Halted {
+                            code: Some(0),
+                            said: String::new(),
+                        },
+                        qemu::Over::Reboot => Running::Restarting,
+                        qemu::Over::Gone => Running::Halted {
+                            code: None,
+                            said: said.unwrap_or_default(),
+                        },
+                    };
+                    self.changes += 1;
+                }
+                return;
+            }
+            _ => return,
         };
         let slice = emulator.slice();
         let wanted = horizon.saturating_sub(machine.clock).div_ceil(TICK);
         let ticks = wanted.clamp(slice, LEASE_TICKS.max(slice)).div_ceil(slice) * slice;
         let ran = emulator.run(ticks, inputs);
         emulator.read_console(&mut machine.console);
-        if machine.console.len() > CONSOLE_BYTES {
-            let excess = machine.console.len() - CONSOLE_BYTES / 2;
-            machine.console.drain(..excess);
-            machine.dropped += excess as u64;
-        }
+        let said = matches!(ran, Ran::Exited { .. }).then(|| emulator.complaints());
+        keep(machine);
         // The pins moved during the last slice of a run: in this order, at
         // moments nobody knows. Spread them over it.
         let spread = |machine: &mut Machine, ticks: u64, pins: Vec<Pins>| {
@@ -536,15 +717,17 @@ impl Host {
             let count = pins.len() as u64;
             for (i, state) in pins.into_iter().enumerate() {
                 let at = start + (i as u64 + 1) * (end - start) / (count + 1);
-                machine.pending.push_back((at, Some(state)));
+                machine.pending.push_back((at, Some(signals(state))));
             }
             machine.clock = end;
         };
         match ran {
             Ran::Stopped { ticks, pins } => spread(machine, ticks, pins),
             Ran::Exited { code, ran } => {
-                let said = emulator.complaints();
-                machine.running = Running::Halted { code, said };
+                machine.running = Running::Halted {
+                    code,
+                    said: said.unwrap_or_default(),
+                };
                 match ran {
                     // It said how far it got: its pins are let go there,
                     // after whatever it last did to them.
@@ -598,7 +781,7 @@ impl Host {
                 if let Some((time, _)) = machine.pending.front() {
                     target = target.min(*time);
                 }
-                if matches!(machine.running, Running::Up(_)) {
+                if matches!(machine.running, Running::Up(_) | Running::Restarting) {
                     target = target.min(machine.clock);
                 }
             }
@@ -636,9 +819,7 @@ impl Host {
     /// is the session's own business.
     fn has_computers(&self) -> bool {
         let parts = &self.session.project().parts;
-        parts
-            .iter()
-            .any(|part| matches!(part.spec, PartSpec::Computer { .. }))
+        parts.iter().any(|part| part.spec.computer().is_some())
     }
 
     fn step(&mut self, duration: Time, max_events: Option<u64>) -> Result<Json> {
@@ -740,13 +921,15 @@ impl Host {
         let mut project = self.session.project().clone();
         if to != home && to.is_absolute() && home.is_absolute() {
             for part in &mut project.parts {
-                let PartSpec::Computer { firmware, .. } = &mut part.spec else {
+                let Some(firmware) = part.spec.firmware_mut() else {
                     continue;
                 };
                 for name in [
                     &mut firmware.elf,
                     &mut firmware.kernel,
+                    &mut firmware.dtb,
                     &mut firmware.initrd,
+                    &mut firmware.sd,
                 ] {
                     // Those it finds next to itself; a name that is found
                     // some other way is found that way from anywhere.
@@ -764,11 +947,11 @@ impl Host {
 
     fn computer(&self, id: &str) -> Result<(String, Firmware)> {
         let part = self.session.project().require(id)?;
-        match &part.spec {
-            PartSpec::Computer { firmware, .. } => Ok((part.id.clone(), firmware.clone())),
-            other => Err(error(
+        match part.spec.computer() {
+            Some((_, _, firmware)) => Ok((part.id.clone(), firmware.clone())),
+            None => Err(error(
                 "bad_target",
-                format!("{} is a {}, not a computer", part.id, other.kind()),
+                format!("{} is a {}, not a computer", part.id, part.spec.kind()),
             )),
         }
     }
@@ -782,9 +965,12 @@ impl Host {
             .is_some_and(|state| state.on());
         match self.machines.get(id).map(|machine| &machine.running) {
             _ if !on => ("off", None, None),
-            Some(Running::Up(_)) => ("running", None, None),
+            Some(Running::Up(_) | Running::Restarting) => ("running", None, None),
             Some(Running::Halted { code, said }) => {
+                let pi =
+                    self.machines.get(id).map(|machine| machine.kind) == Some(ComputerKind::Pi4);
                 let message = match code {
+                    Some(0) if pi => "it has switched itself off".to_string(),
                     Some(0) => "its program has ended".to_string(),
                     Some(code) => format!("its program ended with exit code {code}"),
                     None => "the simulator running it was stopped".to_string(),
@@ -806,25 +992,26 @@ impl Host {
     fn machine_diagnostics(&self) -> Vec<Json> {
         let mut found = Vec::new();
         for part in &self.session.project().parts {
-            let PartSpec::Computer { firmware, .. } = &part.spec else {
+            let Some((kind, _, firmware)) = part.spec.computer() else {
                 continue;
             };
             let id = &part.id;
+            let noun = kind.noun();
             let (severity, code, message) = match self.status(id, firmware) {
                 ("blank", ..) => (
                     "info",
                     "no_firmware",
-                    format!("{id} (computer) has nothing to run: flash a program into it"),
+                    format!("{id} ({noun}) has nothing to run: flash a program into it"),
                 ),
                 ("failed", Some(message), _) => (
                     "warning",
                     "emulator_failed",
-                    format!("{id} (computer) cannot run: {message}"),
+                    format!("{id} ({noun}) cannot run: {message}"),
                 ),
                 ("halted", Some(message), code) => (
                     if code == Some(0) { "info" } else { "warning" },
                     "halted",
-                    format!("{id} (computer) has stopped: {message}"),
+                    format!("{id} ({noun}) has stopped: {message}"),
                 ),
                 _ => continue,
             };
@@ -853,7 +1040,7 @@ impl Host {
         let mut state = self.session.state();
         if let Some(parts) = state["parts"].as_array_mut() {
             for part in parts {
-                if part["kind"] != "computer" {
+                if part["kind"] != "computer" && part["kind"] != "raspberry_pi" {
                     continue;
                 }
                 let id = part["id"].as_str().unwrap_or_default().to_string();
@@ -915,26 +1102,29 @@ impl Host {
     fn type_text(&mut self, id: &str, text: &str) -> Result<Json> {
         let (id, firmware) = self.computer(id)?;
         let (status, ..) = self.status(&id, &firmware);
-        let Some(Running::Up(emulator)) = self
+        match self
             .machines
             .get_mut(&id)
             .map(|machine| &mut machine.running)
-        else {
-            return Err(error(
-                "not_running",
-                format!("{id} is not running ({status}): there is nothing to type at"),
-            ));
-        };
-        emulator.type_bytes(text.as_bytes())?;
+        {
+            Some(Running::Up(Engine::Spike(emulator))) => emulator.type_bytes(text.as_bytes())?,
+            Some(Running::Up(Engine::Qemu(emulator))) => emulator.type_bytes(text.as_bytes()),
+            _ => {
+                return Err(error(
+                    "not_running",
+                    format!("{id} is not running ({status}): there is nothing to type at"),
+                ));
+            }
+        }
         Ok(json!({ "id": id, "bytes": text.len() }))
     }
 
     /// The picture on a screen, or straight out of a computer: `None` when
     /// there is none to be had (no power, no signal, nothing running).
-    pub fn frame(&self, id: &str) -> Result<Option<Frame>> {
+    pub fn frame(&mut self, id: &str) -> Result<Option<Frame>> {
         let part = self.session.project().require(id)?;
         let source = match &part.spec {
-            PartSpec::Computer { .. } => Some(part.id.clone()),
+            PartSpec::Computer { .. } | PartSpec::RaspberryPi { .. } => Some(part.id.clone()),
             PartSpec::Screen { .. } => {
                 let screen = self.session.sim().screen(&part.id);
                 screen.and_then(|(_, source)| source.map(str::to_string))
@@ -953,15 +1143,23 @@ impl Host {
         let Some(source) = source else {
             return Ok(None);
         };
-        let Some(Running::Up(emulator)) =
-            self.machines.get(&source).map(|machine| &machine.running)
-        else {
-            return Ok(None);
+        let engine = self
+            .machines
+            .get_mut(&source)
+            .map(|machine| &mut machine.running);
+        let (width, height, mut rgba) = match engine {
+            // The module's picture is the size of the module's screen.
+            Some(Running::Up(Engine::Spike(emulator))) => match emulator.frame()? {
+                Some(rgba) => (SCREEN_SIZE.0, SCREEN_SIZE.1, rgba),
+                None => return Ok(None),
+            },
+            // A Pi's is whatever size its system has made it.
+            Some(Running::Up(Engine::Qemu(emulator))) => match emulator.frame()? {
+                Some(picture) => picture,
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
         };
-        let Some(mut rgba) = emulator.frame()? else {
-            return Ok(None);
-        };
-        let (width, height) = SCREEN_SIZE;
         rgba.resize(width as usize * height as usize * 4, 0);
         // The fourth byte of a pixel means nothing to the machine.
         for pixel in rgba.chunks_exact_mut(4) {
@@ -976,7 +1174,7 @@ impl Host {
         }))
     }
 
-    fn screen(&self, id: &str, data: bool) -> Result<Json> {
+    fn screen(&mut self, id: &str, data: bool) -> Result<Json> {
         let id = self.session.project().require(id)?.id.clone();
         let (width, height) = SCREEN_SIZE;
         Ok(match self.frame(&id)? {
@@ -1153,13 +1351,55 @@ mod tests {
     }
 
     #[test]
+    fn a_pis_command_line_is_read_as_its_firmware_would_read_it() {
+        assert_eq!(
+            pi_bootargs("console=serial0,115200 console=tty1 root=PARTUUID=22d631a0-02 rootwait"),
+            "console=ttyAMA0,115200 console=tty1 root=PARTUUID=22d631a0-02 rootwait maxcpus=1"
+        );
+        assert_eq!(pi_bootargs("console=serial0"), "console=ttyAMA0 maxcpus=1");
+        // Only that: other names are the kernel's own, or somebody's business.
+        assert_eq!(
+            pi_bootargs("console=serial01 console=ttyAMA0,115200  quiet maxcpus=4"),
+            "console=serial01 console=ttyAMA0,115200 quiet maxcpus=4"
+        );
+        assert_eq!(
+            pi_bootargs(qemu_bootargs()),
+            "console=tty0 console=ttyAMA0,115200 maxcpus=1"
+        );
+    }
+
+    #[test]
+    fn a_pis_pins_become_signals_by_their_gpio_numbers() {
+        let drive = pi_signals(qemu::Pins {
+            drives: 1 << 17 | 1 << 4,
+            high: 1 << 17,
+            up: 1 << 27 | 1 << 2,
+            down: 1 << 22,
+        });
+        let pins = ComputerKind::Pi4.pins();
+        assert_eq!(drive.len(), 40);
+        let named = |name: &str| drive[pins.iter().position(|pin| *pin == name).unwrap()];
+        assert_eq!(named("GPIO17"), Signal::strong(Value::One));
+        assert_eq!(named("GPIO4"), Signal::strong(Value::Zero));
+        assert_eq!(named("GPIO27"), Signal::weak(Value::One));
+        assert_eq!(named("GPIO2"), Signal::weak(Value::One));
+        assert_eq!(named("GPIO22"), Signal::weak(Value::Zero));
+        assert_eq!(named("GPIO3"), Signal::Z);
+        // The supply pins are not among them: the board has those itself.
+        for name in ["3V3", "5V", "GND", "GND_39"] {
+            assert_eq!(named(name), Signal::Z);
+        }
+    }
+
+    #[test]
     fn pins_become_signals() {
         let drive = signals(Pins {
             enabled: 0b0101,
             value: 0b0001,
             pulled: 0b1000_0000_0000_0010,
         });
-        let named = |name: &str| drive[COMPUTER_PINS.iter().position(|pin| *pin == name).unwrap()];
+        let pins = ComputerKind::Module.pins();
+        let named = |name: &str| drive[pins.iter().position(|pin| *pin == name).unwrap()];
         assert_eq!(named("GP0"), Signal::strong(Value::One));
         assert_eq!(named("GP2"), Signal::strong(Value::Zero));
         assert_eq!(named("GP1"), Signal::weak(Value::One));

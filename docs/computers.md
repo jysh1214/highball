@@ -1,5 +1,9 @@
 # Computers
 
+(This page is about the computer module, which is highball's own. A
+[Raspberry Pi](raspberry-pi.md) is the other computer there is: a real
+one.)
+
 A **computer** is placed and wired like any other part: a module that sits
 across the centre channel, with sixteen pins to wire to LEDs, switches and
 chips. What is different is inside it. A 64-bit RISC-V processor runs whatever has been
@@ -421,7 +425,8 @@ Besides [the usual ones](simulation.md#diagnostics):
   colors or cursor movement. The screen is the place for those.
 - Anything on the pins but levels: no serial port on a pin, no SPI or I2C
   devices to talk to.
-- More than one processor core, other processors than RV64, other
-  simulators than Spike, other systems than Linux to run it all on.
+- More than one processor core, other processors than RV64 in this module
+  (a [Raspberry Pi](raspberry-pi.md) has an Arm one), other systems than
+  Linux to run it all on.
 - A device tree of your own, for the kernel to drive an LED or a button on
   a pin itself.

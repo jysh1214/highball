@@ -22,7 +22,7 @@ use serde_json::{Value as Json, json};
 use crate::chip::Library;
 use crate::error::Result;
 use crate::netlist::{Element, NetId, Netlist};
-use crate::project::{COMPUTER_PINS, COMPUTER_WIDTH, PartSpec, Project, SCREEN_PINS};
+use crate::project::{COMPUTER_PINS, COMPUTER_WIDTH, PI_PINS, PartSpec, Project, SCREEN_PINS};
 use footprint::{CELL_MM, Footprint, turn, turn_f};
 
 /// Width of a signal track, in millimetres.
@@ -121,6 +121,11 @@ impl Input {
                 PartSpec::Computer { .. } => Footprint::Dip {
                     pins: COMPUTER_PINS.len(),
                     width: COMPUTER_WIDTH,
+                },
+                // A Pi is beside the board: its ribbon plugs into a header
+                // of two rows.
+                PartSpec::RaspberryPi { .. } => Footprint::Header2 {
+                    pins: PI_PINS.len(),
                 },
                 PartSpec::Screen { .. } => Footprint::Header {
                     pins: SCREEN_PINS.len(),
