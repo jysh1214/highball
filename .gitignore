@@ -17,3 +17,6 @@ __pycache__/
 /examples/pi_linux/linux/Image
 /examples/pi_linux/linux/pi4.dtb
 /examples/pi_linux/linux/rootfs.cpio
+
+# Fetched by examples/pi_raspios/fetch.py: Raspberry Pi OS, gigabytes of it.
+/examples/pi_raspios/image/

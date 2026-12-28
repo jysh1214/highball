@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "board": "half",
+  "parts": [
+    {"id": "PI1", "kind": "raspberry_pi", "at": "G5", "firmware": {"kernel": "image/kernel8.img", "dtb": "image/bcm2711-rpi-4-b.dtb", "initrd": "image/initramfs8", "bootargs": "console=tty1 root=PARTUUID=22d631a0-02 rootfstype=ext4 fsck.repair=yes rootwait systemd.debug_shell=ttyAMA0 systemd.mask=userconfig.service systemd.mask=NetworkManager-wait-online.service", "sd": "image/raspios.img"}},
+    {"id": "R1", "kind": "resistor", "a": "J10", "b": "J27", "ohms": 330},
+    {"id": "LED1", "kind": "led", "anode": "I27", "cathode": "I29", "color": "green"},
+    {"id": "W1", "kind": "wire", "from": "J29", "to": "J9", "color": "black"},
+    {"id": "W2", "kind": "wire", "from": "I11", "to": "A27", "color": "green"},
+    {"id": "SW1", "kind": "switch", "a": "B27", "b": "B29"},
+    {"id": "W3", "kind": "wire", "from": "A29", "to": "A11", "color": "black"}
+  ]
+}

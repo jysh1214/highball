@@ -54,6 +54,8 @@ says what a program finds there.
 
 ## What is not here
 
-The Linux that two of the examples boot. It is built by a script in the
-example's own directory: [`linux_board/linux/build.sh`](../linux_board/)
-and [`pi_linux/linux/build.sh`](../pi_linux/).
+The operating systems that three of the examples boot. They are built or
+fetched by a script in the example's own directory:
+[`linux_board/linux/build.sh`](../linux_board/),
+[`pi_linux/linux/build.sh`](../pi_linux/) and
+[`pi_raspios/fetch.py`](../pi_raspios/).

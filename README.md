@@ -32,7 +32,7 @@ uv sync                                        # builds the Python package into 
 uv run python examples/nand_led/nand_led.py    # the same circuit, built and checked by a script
 ```
 
-That is the first of thirteen [examples](examples/README.md). Each is in a
+That is the first of fourteen [examples](examples/README.md). Each is in a
 directory of its own, with a page that says what it is, what has to be
 done before it runs, and what to try.
 
@@ -57,6 +57,11 @@ with one file of highball's added to it when it is built; see
 cargo run -p highball -- serve examples/pi_blink/pi_blink.json
 ```
 
+Raspberry Pi OS itself is one script away:
+[`examples/pi_raspios`](examples/pi_raspios/) fetches it and boots it, with
+a shell to type at and a Python program that waits for a switch on the
+breadboard.
+
 ## Docs
 
 [Examples](examples/README.md) ·
@@ -79,7 +84,9 @@ Spike that was built with highball (or the one `HIGHBALL_SPIKE` names) and
 are skipped if there is none; the one that boots Linux is skipped until its
 files have been built. The same goes for the Raspberry Pi: its tests take
 the QEMU that was built with highball (or the one `HIGHBALL_QEMU` names),
-and its Linux the files of `examples/pi_linux/linux/build.sh`.
+its Linux the files of `examples/pi_linux/linux/build.sh`, and Raspberry
+Pi OS what `examples/pi_raspios/fetch.py` fetches. (Where that has been
+fetched, booting it adds half a minute to the tests.)
 
 To work on the UI without rebuilding, serve it from the working tree:
 `cargo run -p highball -- serve --web-dir web`.

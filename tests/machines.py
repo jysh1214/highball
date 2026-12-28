@@ -9,7 +9,8 @@ missing, and say what is.
 A Raspberry Pi runs in QEMU, with highball's bridge built into it: the one
 built with highball from third-party/, unless that was left out (or could
 not be built) or HIGHBALL_QEMU names another. Its Linux is built, not kept
-(examples/pi_linux/linux/build.sh). The same goes for those.
+(examples/pi_linux/linux/build.sh), and Raspberry Pi OS is fetched
+(examples/pi_raspios/fetch.py). The same goes for those.
 
 Missing, not broken: where there is a Spike and computers do not run on it,
 the tests run, and fail.
@@ -29,6 +30,10 @@ EXAMPLES = ROOT / "examples"
 FIRMWARE = EXAMPLES / "firmware"
 LINUX = [EXAMPLES / "linux_board" / "linux" / name for name in ("fw_jump.elf", "Image", "rootfs.cpio")]
 PI_LINUX = [EXAMPLES / "pi_linux" / "linux" / name for name in ("Image", "pi4.dtb", "rootfs.cpio")]
+PI_OS = [
+    EXAMPLES / "pi_raspios" / "image" / name
+    for name in ("kernel8.img", "bcm2711-rpi-4-b.dtb", "initramfs8", "raspios.img", "fetched")
+]
 
 
 def script(name: str) -> pathlib.Path:
@@ -94,6 +99,14 @@ def pi_linux_missing() -> str | None:
     absent = [path.name for path in PI_LINUX if not path.exists()]
     if absent:
         return f"{', '.join(absent)} not built (run examples/pi_linux/linux/build.sh)"
+    return pi_missing()
+
+
+def pi_os_missing() -> str | None:
+    """Why Raspberry Pi OS cannot be booted here, or None if it can."""
+    absent = [path.name for path in PI_OS if not path.exists()]
+    if absent:
+        return f"{', '.join(absent)} not fetched (run examples/pi_raspios/fetch.py)"
     return pi_missing()
 
 

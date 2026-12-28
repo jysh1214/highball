@@ -87,7 +87,10 @@ COMPUTERS = {
     "linux_board": machines.linux_missing,
     "pi_blink": machines.pi_missing,
     "pi_linux": machines.pi_linux_missing,
+    "pi_raspios": machines.pi_os_missing,
 }
+# Raspberry Pi OS takes half a minute to get to a shell: once is enough.
+SLOW = {"pi_raspios"}
 
 
 @pytest.mark.parametrize(
@@ -123,6 +126,7 @@ EXAMPLES = [
     "linux_board",
     "pi_blink",
     "pi_linux",
+    "pi_raspios",
 ]
 
 
@@ -770,7 +774,7 @@ def test_firmware_that_does_not_fit_in_the_computer_is_refused(tmp_path):
         assert [d["code"] for d in s.diagnostics()] == ["emulator_failed", "no_signal"]
 
 
-@pytest.mark.parametrize("name", list(COMPUTERS))
+@pytest.mark.parametrize("name", [name for name in COMPUTERS if name not in SLOW])
 def test_a_computer_example_saved_somewhere_else_runs_all_the_same(name, tmp_path):
     reason = COMPUTERS[name]()
     if reason:

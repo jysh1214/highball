@@ -11,7 +11,8 @@ reads `GPIO27`, which has a switch to ground, `gp 27 up` turns on that
 pin's pull-up, and `gp 27 irq` has its edges counted in `/proc/interrupts`.
 
 This is a system built here, small, and at its prompt a tenth of a second
-after power on.
+after power on. [`pi_raspios`](../pi_raspios/) is the system a real Pi
+runs.
 
 ## What it takes
 

@@ -12,8 +12,9 @@ software reads.
 ![Linux on a Raspberry Pi on the breadboard, with its console](../assets/pi.png)
 
 ```sh
-highball serve examples/pi_blink/pi_blink.json     # a program that blinks an LED
-highball serve examples/pi_linux/pi_linux.json     # Linux (build its files first, see below)
+highball serve examples/pi_blink/pi_blink.json         # a program that blinks an LED
+highball serve examples/pi_linux/pi_linux.json         # Linux (build its files first, see below)
+highball serve examples/pi_raspios/pi_raspios.json     # Raspberry Pi OS (fetch it first, see below)
 ```
 
 Each of these [examples](../examples/README.md) has a page of its own that
@@ -237,9 +238,52 @@ On the running system:
 
 ### Raspberry Pi OS
 
-The system a real Pi runs, from the image as it is downloaded. Three files
-come off the image's first partition, which is where a Pi's firmware would
-find them; the image itself is the card.
+The system a real Pi runs, as it is downloaded. The
+[`pi_raspios`](../examples/pi_raspios/) example fetches it and boots it:
+
+```sh
+python3 examples/pi_raspios/fetch.py                  # once: 530 MB to download, 3 GB on the disk
+highball serve examples/pi_raspios/pi_raspios.json
+```
+
+![Raspberry Pi OS on the breadboard: its display, and a shell on its serial port](../assets/raspberry-pi-os.png)
+
+[`fetch.py`](../examples/pi_raspios/fetch.py) downloads the 64-bit Lite
+release of 24 December 2026 (Debian 13, kernel 6.18), checks it against
+the checksum published with it, and unpacks it: that is the SD card
+(`sd`). Three files are copied off the card's first partition, which is
+where a Pi's firmware would find them: the kernel (`kernel8.img`), its
+device tree (`bcm2711-rpi-4-b.dtb`) and its first file system
+(`initramfs8`). The project names those four, and a command line.
+
+Booted with the command line that the card itself has (`cmdline.txt`: a
+console on `serial0` and on the display, and the card's second partition
+for the system), it is at a login prompt on the serial port after 30
+seconds of its own time, which take a minute and a half. But a new
+Raspberry Pi OS has nobody to log in as. On its display, 800 × 480, it
+asks for a name for its first user, and waits for a keyboard, which this
+Pi has not got: what is typed goes to the serial port.
+
+So the example boots it otherwise: `console=tty1` alone for a console, and
+after the rest `systemd.debug_shell=ttyAMA0`, a root shell on the serial
+port, and two things masked that would wait, the question and the
+network. The shell is there 6 seconds after power on (half a minute of
+real time), and the system has finished starting after 23.
+
+At that shell, the system's own tools work the board. `pinctrl set 17 op
+dh` lights an LED on `GPIO17`, and `pinctrl lev 27` reads a switch. A
+Python program with gpiozero (`Button(27).wait_for_press()`,
+`LED(17).on()`) waits for the switch, and lights the LED when it closes.
+`poweroff` switches the Pi off, and it is `halted`.
+
+It is a first boot every time, since the card keeps nothing. The image
+with a desktop has not been tried: it wants the Pi's graphics processor,
+which QEMU does not have.
+
+For another release, change the lines at the top of `fetch.py` that name
+it; the script says what the new card's identifier is, which the command
+line has in it (`root=PARTUUID=...-02`). What the script does can
+be done by hand as well, with `xz` and with `mcopy` from mtools:
 
 ```sh
 xz -dk 2026-12-24-raspios-trixie-arm64-lite.img.xz
@@ -248,48 +292,7 @@ mcopy -i 2026-12-24-raspios-trixie-arm64-lite.img@@8388608 \
     ::kernel8.img ::bcm2711-rpi-4-b.dtb ::initramfs8 ::cmdline.txt .
 ```
 
-(`mcopy` is from mtools; 8388608 is 16384 sectors of 512 bytes.) Then, with
-what `cmdline.txt` says, as it is, for the command line:
-
-```python
-import highball as hb
-
-s = hb.Session()
-s.place("raspberry_pi", at="G5")
-s.flash(
-    "PI1",
-    kernel="kernel8.img",
-    dtb="bcm2711-rpi-4-b.dtb",
-    initrd="initramfs8",
-    sd="2026-12-24-raspios-trixie-arm64-lite.img",
-    bootargs="console=serial0,115200 console=tty1 root=PARTUUID=22d631a0-02 rootfstype=ext4 fsck.repair=yes rootwait resize",
-)
-```
-
-![Raspberry Pi OS on the breadboard: its display, and a shell on its serial port](../assets/raspberry-pi-os.png)
-
-That is the 64-bit Lite image of 24 December 2026 (Debian 13, kernel
-6.18), and what was seen of it here:
-
-- It boots to a login prompt on the serial port in 30 seconds of its own
-  time, which took a minute and a half. Its display, 800 × 480, shows the
-  kernel's messages and then the question a new Pi asks: a name for its
-  first user.
-- That question waits for a keyboard, and this Pi has none: what is typed
-  goes to the serial port, where there is nobody yet to log in as. A root
-  shell there instead is a matter of the command line: leave out
-  `console=serial0,115200`, and add `systemd.debug_shell=ttyAMA0
-  systemd.mask=userconfig.service`.
-- At that shell, the system's own tools work the board: `pinctrl set 17 op
-  dh` lights an LED on `GPIO17`, `gpioget` reads a switch, and a Python
-  program with gpiozero (`Button(27).wait_for_press()`, `LED(17).on()`)
-  waits for the switch and lights the LED when it closes.
-- `poweroff` switches the Pi off, and it is `halted`.
-- Nothing fails but waiting for a network: there is none.
-
-It is a first boot every time, since the card keeps nothing. The image
-with a desktop has not been tried: it wants the Pi's graphics processor,
-which QEMU does not have.
+(8388608 is 16384 sectors of 512 bytes.)
 
 ## The console and the display
 
@@ -336,9 +339,11 @@ names for a Pi:
 | `flash(id, elf)` | A program with nothing under it |
 | `flash(id, kernel=, dtb=, initrd=, bootargs=, sd=)` | A kernel, with its device tree and what else it starts from |
 
-[`pi_blink.py`](../examples/pi_blink/pi_blink.py) and
-[`pi_linux.py`](../examples/pi_linux/pi_linux.py) are the two examples as
-scripts; the second types at the shell and reads the board back from it.
+[`pi_blink.py`](../examples/pi_blink/pi_blink.py),
+[`pi_linux.py`](../examples/pi_linux/pi_linux.py) and
+[`pi_raspios.py`](../examples/pi_raspios/pi_raspios.py) are the three
+examples as scripts; the last two type at a shell and read the board back
+from it.
 
 The [protocol](protocol.md) commands are the same ones, with a Pi's fields:
 

@@ -21,13 +21,15 @@ takes to run, and what to try.
 | [`linux_board`](linux_board/) | Linux on the computer, with a shell and a screen | Build Linux: `linux_board/linux/build.sh` |
 | [`pi_blink`](pi_blink/) | A Raspberry Pi 4; a program blinks an LED | |
 | [`pi_linux`](pi_linux/) | Linux on the Raspberry Pi, built small | Build Linux: `pi_linux/linux/build.sh` |
+| [`pi_raspios`](pi_raspios/) | Raspberry Pi OS itself on the Raspberry Pi | Fetch it: `pi_raspios/fetch.py` |
 
 The first seven are circuits of chips, switches and LEDs, and take nothing
 but highball. The rest have a computer on the board, which runs in a
 simulator of its own: Spike for the RISC-V computer module, QEMU for the
-Raspberry Pi. Both are built along with highball. Two of them boot Linux,
-which is too big to keep in the repository: it is built once, by the
-script the table names, and each of their READMEs says what that takes.
+Raspberry Pi. Both are built along with highball. Three of them boot an
+operating system, which is too big to keep in the repository: it is built
+or fetched once, by the script the table names, and each of their READMEs
+says what that takes.
 
 ## Running an example
 

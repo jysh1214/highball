@@ -43,6 +43,7 @@ project to open in the browser, and a page that says what it takes to run.
 | [`linux_board`](../examples/linux_board/) | Linux works LEDs and a switch, with a shell to type at | Booting a kernel; waiting for the console; typing at it |
 | [`pi_blink`](../examples/pi_blink/) | A Raspberry Pi blinks an LED, faster while a button is held | A [Raspberry Pi](raspberry-pi.md); a program with nothing under it |
 | [`pi_linux`](../examples/pi_linux/) | Linux on a Raspberry Pi works an LED and reads a switch | A Pi's kernel and its pins: pulls, interrupts, its display |
+| [`pi_raspios`](../examples/pi_raspios/) | Raspberry Pi OS itself, with a Python program that waits for a switch | The system a real Pi runs; `pinctrl` and gpiozero on the board |
 
 ## Things worth knowing
 

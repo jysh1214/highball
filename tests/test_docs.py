@@ -95,7 +95,7 @@ def test_links_resolve():
 
 def test_every_example_says_what_it_is_and_how_to_run_it():
     index = (ROOT / "examples" / "README.md").read_text()
-    assert len(EXAMPLES) >= 13
+    assert len(EXAMPLES) >= 14
     for example in EXAMPLES:
         name = example.name
         assert (example / f"{name}.json").exists(), f"{name} has no saved project"
