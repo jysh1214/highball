@@ -1011,8 +1011,10 @@ impl Sim {
     /// Recompute every net at the current instant and note which chips need
     /// to look at their inputs again.
     fn resolve(&mut self) {
+        // More rounds than any board needs; a guard, not a limit in use.
+        const ROUNDS: usize = 8;
         let mut changed = false;
-        loop {
+        for round in 0.. {
             let mut resolution = self.resolution();
             for net in 0..self.signals.len() {
                 let signal = resolution.signal(net);
@@ -1027,12 +1029,14 @@ impl Sim {
                     }
                 }
             }
-            // A computer that went off has let go of its pins, so the nets
-            // are not what was just worked out: once more. It cannot come
-            // back on with pins still driven, so this ends.
-            let (moved, released) = self.refresh_computers();
+            // The nets say which computers have power, and that changes the
+            // nets in turn: a computer with power pulls its reset pin up,
+            // and one that went off has let go of its pins. So once more,
+            // until nothing moves. A computer cannot come back on with pins
+            // still driven, so this ends.
+            let moved = self.refresh_computers();
             changed |= moved;
-            if !released {
+            if !moved || round == ROUNDS {
                 changed |= self.refresh_screens(&mut resolution);
                 break;
             }
@@ -1049,11 +1053,10 @@ impl Sim {
         is_hard(signal) && signal.value == want
     }
 
-    /// See which computers have power and which are held in reset. Returns
-    /// whether any of that changed, and whether a computer that went off was
-    /// still driving a pin (which it no longer is).
-    fn refresh_computers(&mut self) -> (bool, bool) {
-        let (mut changed, mut released) = (false, false);
+    /// See which computers have power and which are held in reset; one that
+    /// went off lets go of its pins. Returns whether any of that changed.
+    fn refresh_computers(&mut self) -> bool {
+        let mut changed = false;
         for element in 0..self.runtime.len() {
             let Element::Computer { pins, .. } = &self.netlist.elements[element] else {
                 continue;
@@ -1073,13 +1076,10 @@ impl Sim {
             if was_on && !state.on() {
                 // Whatever was running is gone, and its pins with it.
                 state.epoch += 1;
-                if drive.iter().any(|signal| !signal.is_z()) {
-                    drive.fill(Signal::Z);
-                    released = true;
-                }
+                drive.fill(Signal::Z);
             }
         }
-        (changed, released)
+        changed
     }
 
     /// See which screens have power, and whose picture each one is given: a
@@ -1671,7 +1671,8 @@ impl Sim {
                         severity: Severity::Warning,
                         code: "led_overcurrent",
                         message: format!(
-                            "{id} has segments lit with no resistor anywhere in their path; a                              real display would burn out"
+                            "{id} has segments lit with no resistor anywhere in their path; a real \
+                             display would burn out"
                         ),
                         parts: vec![id.clone()],
                         nets: Vec::new(),

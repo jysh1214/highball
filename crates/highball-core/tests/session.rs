@@ -1515,6 +1515,66 @@ fn a_computer_without_power_or_in_reset_lets_go_of_its_pins() {
 }
 
 #[test]
+fn a_reset_pin_is_pulled_up_from_the_moment_there_is_power() {
+    // A board that is loaded is worked out once, with nothing after it to
+    // put a first guess right.
+    let mut built = computer_board();
+    let project = ok(&mut built, json!({"cmd": "save"}))["project"].clone();
+    let mut session = Session::default();
+    ok(&mut session, json!({"cmd": "load", "project": project}));
+    let reset = |session: &mut Session| {
+        ok(session, json!({"cmd": "read", "target": "CPU1.RST"}))["code"].clone()
+    };
+    assert_eq!(reset(&mut session), "H");
+    assert_eq!(part(&mut session, "CPU1")["state"]["on"], true);
+
+    // No power, no pull-up; and back again, with nothing else happening.
+    ok(
+        &mut session,
+        json!({"cmd": "set_switch", "id": "SW_PWR", "closed": false}),
+    );
+    assert_eq!(reset(&mut session), "Z");
+    ok(
+        &mut session,
+        json!({"cmd": "set_switch", "id": "SW_PWR", "closed": true}),
+    );
+    assert_eq!(reset(&mut session), "H");
+    ok(&mut session, json!({"cmd": "reset"}));
+    assert_eq!(reset(&mut session), "H");
+
+    // A resistor that pulls the pin down as the module pulls it up leaves
+    // it unknown, which is not low: the same before and after anything else
+    // happens on the board.
+    ok(
+        &mut session,
+        json!({"cmd": "place", "kind": "resistor", "a": "B4", "b": "T-9", "ohms": 10000}),
+    );
+    let mut loaded = Session::default();
+    let project = ok(&mut session, json!({"cmd": "save"}))["project"].clone();
+    ok(&mut loaded, json!({"cmd": "load", "project": project}));
+    let first = (
+        reset(&mut loaded),
+        part(&mut loaded, "CPU1")["state"].clone(),
+    );
+    ok(
+        &mut loaded,
+        json!({"cmd": "set_switch", "id": "SW_IN", "closed": true}),
+    );
+    assert_eq!(
+        (
+            reset(&mut loaded),
+            part(&mut loaded, "CPU1")["state"].clone()
+        ),
+        first
+    );
+    assert_eq!(first.0, "W");
+    assert_eq!(
+        first.1,
+        json!({"powered": true, "reset": false, "on": true})
+    );
+}
+
+#[test]
 fn a_screen_shows_the_computer_whose_video_reaches_it() {
     use highball_core::logic::{Signal, Value};
     let mut session = computer_board();
