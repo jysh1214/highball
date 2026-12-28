@@ -1,3 +1,6 @@
 # Source that is not ours: kept out of the language statistics, and out of
 # diffs in reviews.
 third-party/spike/** linguist-vendored
+third-party/qemu/** linguist-vendored
+third-party/dtc/** linguist-vendored
+third-party/python-wheels/** linguist-vendored
