@@ -49,4 +49,20 @@ mod tests {
         uf.union(4, 2);
         assert_eq!(uf.find(5), 1);
     }
+
+    #[test]
+    fn the_order_of_the_unions_does_not_matter() {
+        // A row of six, joined link by link from either end and from inside.
+        for links in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [2, 1, 3, 0, 4]] {
+            for member in 0..6 {
+                // Joined anew for every member: looking one up shortens the
+                // way for the others.
+                let mut uf = UnionFind::new(6);
+                for link in links {
+                    uf.union(link, link + 1);
+                }
+                assert_eq!(uf.find(member), 0, "member {member}, links {links:?}");
+            }
+        }
+    }
 }

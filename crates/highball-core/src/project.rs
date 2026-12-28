@@ -895,6 +895,21 @@ mod tests {
             .code
     }
 
+    /// The code of what is wrong with a board that has only this part on it.
+    fn refused(part: Json) -> Option<&'static str> {
+        let checked = project(json!([part])).validate(&Library::default());
+        checked.err().map(|e| e.code)
+    }
+
+    /// A chip of one's own: what goes into A comes out of Y.
+    fn buffer(name: &str, package: &str) -> ChipSpec {
+        crate::chip::parse_spec_toml(&format!(
+            "name = \"{name}\"\npackage = \"{package}\"\npins = [\"A\", \"NC\", \"NC\", \"Y\"]\n\
+             [[output]]\npin = \"Y\"\nexpr = \"A\"\n"
+        ))
+        .unwrap()
+    }
+
     #[test]
     fn parts_round_trip_through_tidy_json() {
         let cases = [
@@ -971,6 +986,22 @@ mod tests {
         assert_eq!(placed.pins[13].hole.to_string(), "E5");
         assert_eq!(placed.pins[6].name, "GND");
         assert_eq!(placed.pins[6].hole.to_string(), "F11");
+    }
+
+    #[test]
+    fn a_chip_in_a_wide_package_covers_the_rows_between_its_pins() {
+        let wide = BTreeMap::from([("BUF".to_string(), buffer("BUF", "DIP-4W"))]);
+        let placed = part(json!({"id": "U1", "kind": "chip", "chip": "BUF", "at": "H3"}))
+            .placed(BoardKind::Half, &Library::from_specs(&wide).unwrap())
+            .unwrap();
+        // 0.6" from row H, across the channel, is row D.
+        let pins: Vec<String> = placed.pins.iter().map(|p| p.hole.to_string()).collect();
+        assert_eq!(pins, ["H3", "H4", "D4", "D3"]);
+        let covered: BTreeSet<String> = placed.blocked.iter().map(Hole::to_string).collect();
+        assert_eq!(
+            covered,
+            BTreeSet::from(["E3", "E4", "F3", "F4", "G3", "G4"].map(String::from))
+        );
     }
 
     #[test]
@@ -1089,6 +1120,97 @@ mod tests {
     }
 
     #[test]
+    fn an_id_is_a_letter_and_then_letters_digits_or_underscores() {
+        let resistor = |id: &str| json!({"id": id, "kind": "resistor", "a": "A5", "b": "A9"});
+        // The last of these has 32 characters, as many as an id may have.
+        for good in ["R", "r1", "Pull_up", "DATA_BUS_TERMINATION_RESISTOR_03"] {
+            assert_eq!(refused(resistor(good)), None, "{good}");
+        }
+        for bad in ["", "_R1", "R-1", "R 1"] {
+            assert_eq!(refused(resistor(bad)), Some("bad_id"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_supply_has_a_positive_voltage() {
+        for (volts, expected) in [
+            (3.3, None),
+            (12.0, None),
+            (0.0, Some("bad_part")),
+            (-5.0, Some("bad_part")),
+        ] {
+            let supply =
+                json!({"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1", "volts": volts});
+            assert_eq!(refused(supply), expected, "{volts} V");
+        }
+    }
+
+    #[test]
+    fn a_display_comes_in_the_colors_that_an_led_comes_in() {
+        for (color, expected) in [
+            ("red", None),
+            ("green", None),
+            ("yellow", None),
+            ("blue", None),
+            ("white", None),
+            ("orange", None),
+            ("black", Some("bad_part")),
+            ("mauve", Some("bad_part")),
+        ] {
+            let led =
+                json!({"id": "L1", "kind": "led", "anode": "A1", "cathode": "A2", "color": color});
+            let display = json!({"id": "DS1", "kind": "seven_segment", "at": "H5", "color": color});
+            assert_eq!(refused(led), expected, "an LED in {color}");
+            assert_eq!(refused(display), expected, "a display in {color}");
+        }
+    }
+
+    #[test]
+    fn a_control_character_is_refused_in_every_text_of_a_firmware() {
+        let module = json!({"id": "CPU1", "kind": "computer", "at": "G3", "firmware": {
+            "elf": "fw_jump.elf", "kernel": "Image", "initrd": "rootfs.cpio", "bootargs": "quiet"
+        }});
+        let pi = json!({"id": "PI1", "kind": "raspberry_pi", "at": "G5", "firmware": {
+            "kernel": "Image", "dtb": "pi4.dtb", "initrd": "rootfs.cpio", "bootargs": "quiet", "sd": "card.img"
+        }});
+        let check = |computer: &Json| project(json!([computer])).validate(&Library::default());
+        for computer in [module, pi] {
+            assert!(check(&computer).is_ok(), "{computer}");
+            for field in computer["firmware"].as_object().unwrap().keys() {
+                let mut computer = computer.clone();
+                computer["firmware"][field] = json!("one\ntwo");
+                let Err(error) = check(&computer) else {
+                    panic!("a line break in {field} went unnoticed");
+                };
+                assert_eq!(error.code, "bad_part", "{field}");
+                // The message says which of them it is.
+                assert!(error.message.contains(field), "{field}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_project_is_of_this_schema_version_or_does_not_say() {
+        for (file, expected) in [
+            (json!({"parts": []}), None),
+            (json!({"schema_version": 1, "parts": []}), None),
+            (
+                json!({"schema_version": 2, "parts": []}),
+                Some("bad_project"),
+            ),
+            // An older one is not guessed at either.
+            (
+                json!({"schema_version": 0, "parts": []}),
+                Some("bad_project"),
+            ),
+        ] {
+            let p: Project = serde_json::from_value(file.clone()).unwrap();
+            let checked = p.validate(&Library::default());
+            assert_eq!(checked.err().map(|e| e.code), expected, "{file}");
+        }
+    }
+
+    #[test]
     fn errors_name_the_part() {
         let message = project(json!([{"id": "U7", "kind": "chip", "chip": "74HC00", "at": "A5"}]))
             .validate(&Library::default())
@@ -1133,6 +1255,16 @@ mod tests {
     }
 
     #[test]
+    fn file_text_with_several_custom_chips_reads_back() {
+        let mut p = project(json!([]));
+        for name in ["BUF1", "BUF2", "BUF3"] {
+            p.chips.insert(name.into(), buffer(name, "DIP-4"));
+        }
+        let text = p.to_file_text();
+        assert_eq!(serde_json::from_str::<Project>(&text).unwrap(), p, "{text}");
+    }
+
+    #[test]
     fn next_id_fills_gaps() {
         let p = project(json!([
             {"id": "R1", "kind": "resistor", "a": "A5", "b": "A9"},
@@ -1142,5 +1274,18 @@ mod tests {
         assert_eq!(p.next_id("W"), "W1");
         assert_eq!(p.find("r3").unwrap().id, "R3");
         assert_eq!(p.require("R9").unwrap_err().code, "unknown_part");
+    }
+
+    #[test]
+    fn ids_are_the_same_whatever_their_case() {
+        let p = project(json!([
+            {"id": "Lamp", "kind": "led", "anode": "A1", "cathode": "A2"},
+            {"id": "r1", "kind": "resistor", "a": "A5", "b": "A9"},
+        ]));
+        for id in ["Lamp", "lamp", "LAMP"] {
+            assert_eq!(p.require(id).unwrap().id, "Lamp");
+        }
+        // So "R1" is taken, and is not given out a second time.
+        assert_eq!(p.next_id("R"), "R2");
     }
 }

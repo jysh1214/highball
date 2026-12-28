@@ -914,6 +914,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_file_is_taken_for_a_spike() {
+        // A directory of that name is easily come by: the source of Spike
+        // is in one, and so is what is built of it.
+        let scratch = Scratch::new("choose");
+        let (source, bin) = (scratch.0.join("source"), scratch.0.join("bin"));
+        let (directory, program) = (source.join("spike"), bin.join("spike"));
+        fs::create_dir_all(&directory).unwrap();
+        fs::create_dir(&bin).unwrap();
+        File::create(&program).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([source, bin]).unwrap();
+
+        // Named by the user, it is an error like any other wrong name.
+        let e = choose(Some(directory.as_os_str()), Some(&program), &path).unwrap_err();
+        assert_eq!(e.code, "no_emulator");
+        // Come upon in the search, it is passed over: where the one built
+        // with highball ought to be, and on the PATH, as a shell does.
+        assert_eq!(choose(None, Some(&directory), &path).unwrap(), program);
+    }
+
+    #[test]
     fn a_plugin_is_taken_only_from_a_place_of_the_users_own() {
         let scratch = Scratch::new("cache");
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
@@ -961,6 +982,28 @@ mod tests {
         }
         // With no home to keep it in, it is still a place of the user's.
         assert!(format!("highball-cache-{}", user()).len() > "highball-cache-".len());
+    }
+
+    #[test]
+    fn others_lose_only_the_right_to_write_where_plugins_are_kept() {
+        let scratch = Scratch::new("rights");
+        for (before, after) in [
+            (0o775, 0o755),
+            (0o757, 0o755),
+            // What was closed to them is not opened on the way.
+            (0o770, 0o750),
+            // The mark on a directory that many share, as /tmp is, stays.
+            (0o1777, 0o1755),
+            // Nothing to take away.
+            (0o711, 0o711),
+        ] {
+            let dir = scratch.0.join(format!("{before:o}"));
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(before)).unwrap();
+            own_dir(&dir).unwrap();
+            let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+            assert!(mode == after, "{before:o} became {mode:o}, not {after:o}");
+        }
     }
 
     #[test]
@@ -1032,5 +1075,27 @@ mod tests {
         drop(lock);
         assert!(try_lock(&again), "and free when they are done");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_is_taken_is_passed_over_for_a_private_directory() {
+        // The names have the number of the process in them, and numbers come
+        // round again; in a container a process has the same one every time.
+        // So an earlier process can have left directories of these names.
+        let (dir, _lock) = private_dir().unwrap();
+        let dir = Scratch(dir);
+        let name = dir.0.file_name().unwrap().to_str().unwrap();
+        let (process, count) = name.rsplit_once('-').unwrap();
+        let count: u64 = count.parse().unwrap();
+        // A few of them, as other tests take names at the same time.
+        let taken: Vec<Scratch> = (count + 1..count + 20)
+            .map(|count| dir.0.with_file_name(format!("{process}-{count}")))
+            .filter(|dir| fs::create_dir(dir).is_ok())
+            .map(Scratch)
+            .collect();
+
+        let (new, _lock) = private_dir().unwrap();
+        let new = Scratch(new);
+        assert!(taken.iter().all(|taken| taken.0 != new.0));
     }
 }

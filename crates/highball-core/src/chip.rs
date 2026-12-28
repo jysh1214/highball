@@ -812,6 +812,10 @@ impl Library {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+
     use super::*;
 
     fn nand_spec() -> ChipSpec {
@@ -841,6 +845,12 @@ mod tests {
         .unwrap()
     }
 
+    /// What a spec's own test finds wrong with it, given these vectors.
+    fn failures(mut spec: ChipSpec, vectors: &[&str]) -> Vec<String> {
+        spec.tests[0].vectors = vectors.iter().map(|text| text.to_string()).collect();
+        Arc::new(ChipDef::compile(spec).unwrap()).run_tests()
+    }
+
     #[test]
     fn compiles_roles_and_delays() {
         let def = ChipDef::compile(nand_spec()).unwrap();
@@ -865,6 +875,28 @@ mod tests {
     }
 
     #[test]
+    fn an_output_has_its_own_delay_or_the_chips_or_ten_nanoseconds() {
+        let delay = |chip: Option<f64>, output: Option<f64>| {
+            let mut spec = nand_spec();
+            spec.delay_ns = chip;
+            spec.outputs[0].delay_ns = output;
+            ChipDef::compile(spec).unwrap().outputs[0].delay
+        };
+        assert_eq!(delay(Some(5.0), Some(30.0)), 30 * NS);
+        assert_eq!(delay(None, Some(30.0)), 30 * NS);
+        assert_eq!(delay(Some(5.0), None), 5 * NS);
+        assert_eq!(delay(None, None), 10 * NS);
+        // It is right to the picosecond, though in floating point 1000 times
+        // 32.2 is a little more than 32200, and 1000 times 32.3 a little less
+        // than 32300.
+        assert_eq!(delay(Some(32.2), None), 32_200);
+        assert_eq!(delay(Some(32.3), None), 32_300);
+        // Nothing happens in no time at all: it takes a picosecond at least.
+        assert_eq!(delay(Some(0.0), None), 1);
+        assert_eq!(delay(Some(5.0), Some(0.0)), 1);
+    }
+
+    #[test]
     fn own_tests_pass_and_catch_a_wrong_spec() {
         let good = Arc::new(ChipDef::compile(nand_spec()).unwrap());
         assert_eq!(good.run_tests(), Vec::<String>::new());
@@ -878,6 +910,150 @@ mod tests {
             failures[0],
             "truth table: vector 1 (\"000 1\"): Y is 0, expected 1"
         );
+    }
+
+    #[test]
+    fn an_expected_output_is_one_state_and_a_dash_is_any() {
+        // Every state that Y can be in, and OE_n, A and B that bring it about.
+        // It makes no difference if X and Z are written small.
+        for (inputs, state) in [
+            ("011", '0'),
+            ("000", '1'),
+            ("0Z1", 'X'),
+            ("0z1", 'X'),
+            ("111", 'Z'),
+        ] {
+            for expected in ['0', '1', 'X', 'x', 'Z', 'z', '-'] {
+                let vector = format!("{inputs} {expected}");
+                let found = failures(nand_spec(), &[&vector]);
+                let meant = expected.to_ascii_uppercase();
+                assert_eq!(
+                    found.is_empty(),
+                    meant == state || meant == '-',
+                    "whether {vector:?} passes while Y is {state}"
+                );
+                for failure in found {
+                    let told = format!("Y is {state}, expected {meant}");
+                    assert!(failure.ends_with(&told), "{failure}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_vector_is_made_of_levels_and_nothing_else() {
+        // An input can be 0, 1 or Z, and an expected output X or a dash as well.
+        // Anything else is a slip of whoever wrote it, and must not pass for a
+        // pin that is left alone or an output that does not matter.
+        let accepted = |vector: &str| {
+            let mut spec = nand_spec();
+            spec.tests[0].vectors = vec![vector.into()];
+            ChipDef::compile(spec).is_ok()
+        };
+        for c in '!'..='~' {
+            let (input, output) = (format!("00{c} 1"), format!("000 {c}"));
+            let valid = "01Zz".contains(c);
+            assert_eq!(accepted(&input), valid, "whether {input:?} is accepted");
+            let valid = "01ZzXx-".contains(c);
+            assert_eq!(accepted(&output), valid, "whether {output:?} is accepted");
+        }
+    }
+
+    #[test]
+    fn an_output_that_may_or_may_not_be_driving_is_unknown() {
+        // With an unknown enable it may be off, but it need not be.
+        let mut spec = nand_spec();
+        assert_eq!(
+            failures(spec.clone(), &["111 Z", "Z11 X", "Z00 X"]),
+            Vec::<String>::new()
+        );
+        // An open-drain output lets go for a 1; one that is unknown may just
+        // as well be pulling low.
+        spec.outputs[0].drive = DriveKind::OpenDrain;
+        assert_eq!(
+            failures(spec, &["011 0", "000 Z", "0Z0 Z", "0Z1 X"]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_z_in_a_vector_leaves_the_pin_to_the_chip() {
+        // One channel of a bus transceiver. DIR says which of its two sides
+        // the chip drives; the test drives the other, and only that. A small z
+        // is as good as a large one.
+        let spec = parse_spec_toml(
+            r#"
+            name = "XCVR1"
+            package = "DIP-8"
+            pins = ["DIR", "A", "B", "GND", "NC", "NC", "NC", "VCC"]
+
+            [power]
+            vcc = "VCC"
+            gnd = "GND"
+
+            [[output]]
+            pin = "B"
+            expr = "A"
+            enable = "DIR"
+
+            [[output]]
+            pin = "A"
+            expr = "B"
+            enable = "!DIR"
+
+            [[test]]
+            inputs = ["DIR", "A", "B"]
+            outputs = ["A", "B"]
+            vectors = ["10Z 00", "11z 11", "0Z0 00", "0z1 11"]
+            "#,
+        )
+        .unwrap();
+        let def = Arc::new(ChipDef::compile(spec).unwrap());
+        assert_eq!(def.run_tests(), Vec::<String>::new());
+        use PinRole::*;
+        assert_eq!(
+            def.roles,
+            [Input, Bidir, Bidir, Gnd, Unused, Unused, Unused, Vcc]
+        );
+    }
+
+    #[test]
+    fn a_test_waits_until_the_last_output_has_settled() {
+        // A delay line with three taps, each of which follows the pin of the
+        // one before it: the first after 1 ns, the last after 201.
+        let spec = parse_spec_toml(
+            r#"
+            name = "TAPS3"
+            package = "DIP-8"
+            pins = ["IN", "T1", "T2", "GND", "T3", "NC", "NC", "VCC"]
+            delay_ns = 100
+
+            [power]
+            vcc = "VCC"
+            gnd = "GND"
+
+            [[output]]
+            pin = "T1"
+            expr = "IN"
+            delay_ns = 1
+
+            [[output]]
+            pin = "T2"
+            expr = "T1"
+
+            [[output]]
+            pin = "T3"
+            expr = "T2"
+
+            [[test]]
+            inputs = ["IN"]
+            outputs = ["T1", "T2", "T3"]
+            vectors = ["0 000", "1 111", "0 000"]
+            "#,
+        )
+        .unwrap();
+        let def = Arc::new(ChipDef::compile(spec).unwrap());
+        assert_eq!(def.run_tests(), Vec::<String>::new());
     }
 
     #[test]
@@ -902,6 +1078,40 @@ mod tests {
         assert!(broken(&|s| s.spec_version = 99).contains("not supported"));
         assert!(broken(&|s| s.name = "my chip".into()).contains("letters"));
         assert!(broken(&|s| s.delay_ns = Some(-1.0)).contains("out of range"));
+    }
+
+    #[test]
+    fn part_numbers_are_letters_digits_dashes_and_underscores() {
+        // The name of a chip is one, and so is every one of its aliases.
+        let accepted = |name: &str, alias: &str| {
+            let mut spec = nand_spec();
+            spec.name = name.into();
+            spec.aliases = vec!["7400".into(), alias.into()];
+            ChipDef::compile(spec).is_ok()
+        };
+        for (text, valid) in [
+            ("AT28C64B-15PU", true),
+            ("my_nand", true),
+            ("my nand", false),
+            ("NAND/2", false),
+            ("", false),
+        ] {
+            assert_eq!(accepted(text, "74LS00"), valid, "{text:?} as the name");
+            assert_eq!(accepted("TEST00", text), valid, "{text:?} as an alias");
+        }
+    }
+
+    #[test]
+    fn whatever_a_pin_may_be_called_can_stand_in_an_expression() {
+        // Letters, digits and `_` in any order, as long as it is no number.
+        for name in ["a", "A1", "1A", "A_", "_A", "_1"] {
+            let mut spec = nand_spec();
+            spec.pins[0] = name.into();
+            spec.outputs[0].expr = format!("!({name} & B)");
+            spec.tests[0].inputs[1] = name.into();
+            let def = ChipDef::compile(spec).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(Arc::new(def).run_tests(), Vec::<String>::new(), "{name}");
+        }
     }
 
     fn counter_spec() -> ChipSpec {
@@ -983,6 +1193,9 @@ mod tests {
         assert!(
             broken(&|s| s.registers[1].clear = Some("b0".into())).contains("may only read pins")
         );
+        assert!(
+            broken(&|s| s.registers[1].preset = Some("b0".into())).contains("may only read pins")
+        );
         assert!(broken(&|s| s.registers[0].next = "nope".into()).contains("unknown pin"));
         assert!(broken(&|s| s.registers[0].clock = "VCC".into()).contains("reads power pin"));
         let text = "name = \"T\"\npackage = \"DIP-4\"\npins = [\"A\", \"B\", \"C\", \"D\"]\n\
@@ -996,9 +1209,165 @@ mod tests {
     }
 
     #[test]
+    fn wherever_a_spec_names_a_pin_it_has_to_be_one_that_will_do() {
+        // A spec with something in every place that can name a pin.
+        let mut spec = counter_spec();
+        spec.registers[0].preset = Some("0".into());
+        spec.outputs[0].enable = Some("1".into());
+        let good = serde_json::to_value(spec).unwrap();
+        let signals = [
+            "/register/0/clock",
+            "/register/0/next",
+            "/register/0/enable",
+            "/register/0/clear",
+            "/register/0/preset",
+            "/output/0/pin",
+            "/output/0/expr",
+            "/output/0/enable",
+            "/test/0/inputs/0",
+        ];
+        let refusal = |place: &str, name: &str| {
+            let mut spec = good.clone();
+            *spec.pointer_mut(place).unwrap() = name.into();
+            let Err(error) = ChipDef::compile(serde_json::from_value(spec).unwrap()) else {
+                panic!("{name} is accepted in {place}")
+            };
+            assert_eq!(error.code, "bad_spec");
+            assert!(error.message.contains("DIV4"), "{}", error.message);
+            error.message
+        };
+        // There can be several pins called NC, and nothing is connected to any
+        // of them: it is as if they had no name.
+        for place in signals
+            .into_iter()
+            .chain(["/test/0/outputs/0", "/power/vcc", "/power/gnd"])
+        {
+            for name in ["NC", "Q9"] {
+                let message = refusal(place, name);
+                assert!(message.contains(name), "{place}: {message}");
+            }
+        }
+        // The supply is no signal, and it takes two pins.
+        for place in signals.into_iter().chain(["/power/gnd"]) {
+            let message = refusal(place, "VCC");
+            assert!(message.contains("power"), "{place}: {message}");
+        }
+    }
+
+    #[test]
+    fn an_output_depends_on_the_pins_behind_any_number_of_registers() {
+        // A ring of three bits, each with a clock of its own. Whatever is wrong
+        // at one of these pins can come round to Q.
+        let spec = parse_spec_toml(
+            r#"
+            name = "RING3"
+            package = "DIP-8"
+            pins = ["D", "C1", "C2", "GND", "C3", "Q", "NC", "VCC"]
+
+            [power]
+            vcc = "VCC"
+            gnd = "GND"
+
+            [[register]]
+            name = "r1"
+            clock = "C1"
+            next = "r3 ^ D"
+
+            [[register]]
+            name = "r2"
+            clock = "C2"
+            next = "r1"
+
+            [[register]]
+            name = "r3"
+            clock = "C3"
+            next = "r2"
+
+            [[output]]
+            pin = "Q"
+            expr = "r3"
+            "#,
+        )
+        .unwrap();
+        let def = ChipDef::compile(spec).unwrap();
+        let reads = def.outputs[0].reads.iter().map(|&pin| def.pin_name(pin));
+        let expected = BTreeSet::from(["D", "C1", "C2", "C3"]);
+        assert_eq!(reads.collect::<BTreeSet<_>>(), expected);
+    }
+
+    #[test]
+    fn a_vector_has_one_character_for_each_pin_of_the_test() {
+        // Three inputs and two outputs. An output that is left out would not
+        // be compared with anything, and nobody would know.
+        for vector in ["01 00", "0100 00", "010 0", "010 000", "01000", "010 00 0"] {
+            let mut spec = counter_spec();
+            spec.tests[0].vectors = vec![vector.into()];
+            let Err(error) = ChipDef::compile(spec) else {
+                panic!("{vector:?} is accepted")
+            };
+            assert_eq!(error.code, "bad_spec");
+            let named = format!("vector {vector:?}");
+            assert!(error.message.contains(&named), "{}", error.message);
+        }
+    }
+
+    #[test]
     fn unknown_keys_are_errors_not_silently_ignored() {
         let text = "name = \"T\"\npackage = \"DIP-8\"\npins = []\ndelay = 5\n";
         assert_eq!(parse_spec_toml(text).unwrap_err().code, "bad_spec");
+    }
+
+    #[test]
+    fn a_misspelled_key_is_an_error_in_every_table() {
+        let good = serde_json::to_value(counter_spec()).unwrap();
+        for table in ["", "/power", "/register/0", "/output/0", "/test/0"] {
+            let mut spec = good.clone();
+            spec.pointer_mut(table).unwrap()["enabel"] = "EN".into();
+            let read = serde_json::from_value::<ChipSpec>(spec);
+            assert!(
+                read.is_err_and(|e| e.to_string().contains("unknown field `enabel`")),
+                "the key is let through in {table:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_spec_is_saved_with_all_that_is_in_it() {
+        // Every key there is. One that is not used is left out of a file, and
+        // that must not happen to any other.
+        let written = json!({
+            "spec_version": 1,
+            "name": "Latch-1b_OD",
+            "aliases": ["My_Latch", "LATCH-1"],
+            "title": "One bit, open drain",
+            "description": "Loads at the falling edge of CLK_n.",
+            "package": "DIP-14W",
+            "pins": ["D", "CLK_n", "EN", "SET", "CLR", "OE", "VSS",
+                     "Q_n", "NC", "NC", "NC", "NC", "NC", "VDD"],
+            "delay_ns": 7.5,
+            "power": {"vcc": "VDD", "gnd": "VSS"},
+            "register": [{"name": "bit", "clock": "!CLK_n", "next": "D",
+                          "enable": "EN", "clear": "CLR", "preset": "SET"}],
+            "output": [{"pin": "Q_n", "expr": "!bit", "enable": "OE",
+                        "drive": "open_drain", "delay_ns": 12.5}],
+            "test": [{"name": "set and clear",
+                      "inputs": ["D", "CLK_n", "EN", "SET", "CLR", "OE"],
+                      "outputs": ["Q_n"],
+                      "vectors": ["010001 X", "010101 0", "010011 Z", "010100 Z"]}],
+        });
+        let def = ChipDef::compile(serde_json::from_value(written.clone()).unwrap()).unwrap();
+        // A project keeps the specs of its own chips under their names, and
+        // reads them back when it is opened.
+        assert_eq!(def.name, "Latch-1b_OD");
+        let chips = BTreeMap::from([(def.name.clone(), def.spec.clone())]);
+        let saved = serde_json::to_value(chips).unwrap();
+        for (key, value) in written.as_object().unwrap() {
+            assert_eq!(saved["Latch-1b_OD"][key], *value, "{key}");
+        }
+        let library = Library::from_specs(&serde_json::from_value(saved).unwrap()).unwrap();
+        let opened = library.get("Latch-1b_OD").unwrap();
+        assert_eq!(opened.spec, def.spec);
+        assert_eq!(opened.run_tests(), Vec::<String>::new());
     }
 
     #[test]
@@ -1011,6 +1380,33 @@ mod tests {
             "DIP", "DIP-", "DIP-7", "DIP-2", "DIP-66", "SOIC-14", "DIP-+8", "DIP-1x",
         ] {
             assert!(parse_package(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_spec_names_every_pin_of_its_package_and_no_more() {
+        let spec = |package: &str, pins: usize| ChipSpec {
+            package: package.into(),
+            pins: vec!["NC".into(); pins],
+            power: None,
+            outputs: Vec::new(),
+            tests: Vec::new(),
+            ..nand_spec()
+        };
+        // The smallest package there is, and the largest.
+        for (package, pins) in [("DIP-4", 4), ("DIP-64W", 64)] {
+            let def = ChipDef::compile(spec(package, pins)).unwrap();
+            assert_eq!(def.pin_count, pins);
+            for wrong in [pins - 1, pins + 1] {
+                let Err(error) = ChipDef::compile(spec(package, wrong)) else {
+                    panic!("{package} is accepted with {wrong} pins")
+                };
+                assert!(
+                    error.message.contains(&format!("`pins` lists {wrong}")),
+                    "{}",
+                    error.message
+                );
+            }
         }
     }
 
@@ -1050,6 +1446,61 @@ mod tests {
         assert_eq!(library.get(" 74LS04 ").unwrap().name, "74HC04");
         assert!(library.get("74HC999").is_none());
         assert_eq!(library.require("nope").unwrap_err().code, "unknown_chip");
+    }
+
+    #[test]
+    fn aliases_are_found_in_any_case_too() {
+        let mut library = Library::default();
+        let mut spec = nand_spec();
+        spec.aliases = vec!["MyNand".into()];
+        library
+            .insert(Arc::new(ChipDef::compile(spec).unwrap()))
+            .unwrap();
+        for (typed, name) in [
+            ("74ls00", "74HC00"),
+            ("74Hct161", "74HC161"),
+            ("mynand", "TEST00"),
+            ("MYNAND", "TEST00"),
+        ] {
+            let found = library.get(typed).map(|def| def.name.as_str());
+            assert_eq!(found, Some(name), "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_chip_comes_before_another_that_has_its_name_as_an_alias() {
+        // The built-in 74HC00 can be called 7400 as well. A project can have a
+        // chip for which it is the other way round, and nobody could place one
+        // of the two if either were taken for the other.
+        let mut library = Library::default();
+        let mut spec = nand_spec();
+        spec.name = "7400".into();
+        spec.aliases = vec!["74HC00".into()];
+        library
+            .insert(Arc::new(ChipDef::compile(spec).unwrap()))
+            .unwrap();
+        assert_eq!(library.get("7400").unwrap().name, "7400");
+        assert_eq!(library.get("74HC00").unwrap().name, "74HC00");
+    }
+
+    #[test]
+    fn whoever_asks_for_an_unknown_chip_is_told_which_ones_there_are() {
+        let mut library = Library::default();
+        library
+            .insert(Arc::new(ChipDef::compile(nand_spec()).unwrap()))
+            .unwrap();
+        let error = library.require("74HC999").unwrap_err();
+        assert_eq!(error.code, "unknown_chip");
+        // The built-in ones and the project's own, each of them set off from the
+        // next, and the one that was asked for.
+        let told: Vec<&str> = error
+            .message
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .collect();
+        let builtin = BUILTIN_SPECS.iter().map(|&(name, _)| name);
+        for name in builtin.chain(["TEST00", "74HC999"]) {
+            assert!(told.contains(&name), "no {name} in: {}", error.message);
+        }
     }
 
     #[test]

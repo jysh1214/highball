@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import pathlib
+import re
 import runpy
 import shutil
 import signal
@@ -172,6 +173,67 @@ def test_the_clock_runs_until_paused(server):
     assert rejected.value.code == "bad_value"
 
 
+def test_a_server_started_paused_moves_time_only_when_asked(serve):
+    s = hb.attach(serve(None, "--paused"))
+    assert s.state()["running"] is False and s.time_ps == 0
+    s.step("1us")
+    assert s.time == "1us"
+
+
+def test_a_speed_that_is_not_a_positive_number_is_refused_and_starts_nothing(server):
+    url, _ = server
+    s = hb.attach(url)
+    s.pause()
+    before = s.state()
+    for speed in (0, -1, "fast"):
+        with pytest.raises(hb.HighballError) as rejected:
+            s.run(speed=speed)
+        assert rejected.value.code == "bad_value", speed
+        assert s.state() == before, speed
+
+
+def test_a_paused_clock_goes_on_at_the_speed_it_had(serve):
+    url = serve(None, "--paused")
+    s, page = hb.attach(url), WebSocket(url)
+    # The state is that of a session in the script's own process. Besides it
+    # says how the clock runs, and which file the project is in: here, none.
+    assert s.state() == {**hb.Session().state(), "running": False, "speed": 1, "file": None}
+    # On the page, a menu sets the speed. The button next to it only stops
+    # the clock and lets it go on.
+    for request, reply in [
+        ({"cmd": "run"}, {"running": True, "speed": 1}),
+        ({"cmd": "run", "speed": 1e-3}, {"running": True, "speed": 1e-3}),
+        ({"cmd": "pause"}, {"running": False}),
+        ({"cmd": "run"}, {"running": True, "speed": 1e-3}),
+    ]:
+        assert s.command(**request) == reply, request
+        # The state says the same from then on, and is sent to every page.
+        assert reply.items() <= s.state().items(), request
+        page.recv_until(lambda m: m.get("event") == "state" and reply.items() <= m["state"].items())
+
+
+def test_a_clock_that_has_fallen_far_behind_does_not_leap_ahead(serve):
+    url = serve(None, "--paused")
+    s, ui = hb.attach(url), WebSocket(url)
+    ui.sock.settimeout(60)  # the ticks here are long ones, and many times longer on a busy machine
+    # A gigahertz at a million times real time is more than any machine can
+    # follow: after a single tick, hours of simulated time are due.
+    s.clock("A5", freq="1GHz")
+    s.run(speed=1e6)
+    ui.recv_until(lambda m: m.get("event") == "state" and m["state"]["time_ps"] > 0)
+    # Back to real time, and then nothing is left on the board to hold it up.
+    s.run(speed=1)
+    s.undrive("A5")
+    stopped = ui.recv_until(lambda m: m.get("event") == "state" and not m["state"]["drivers"])
+    later = ui.recv_until(lambda m: m.get("event") == "time")
+    # A short lapse is made up for, a long one is time lost: a quarter of a
+    # second comes back, no more. To that come the ticks until the time was
+    # told. Every eighth one tells it, and none counts for more than a tenth
+    # of a second, however long it took.
+    seconds = (later["time_ps"] - stopped["state"]["time_ps"]) / 1e12
+    assert seconds < 2
+
+
 def test_a_running_board_reacts_by_itself(server):
     url, _ = server
     s = hb.attach(url)
@@ -199,6 +261,24 @@ def test_save_file_writes_the_project_back(server):
     assert hb.load(project).save() == s.save()
 
 
+def test_a_project_that_cannot_be_written_is_not_said_to_be_saved(serve, tmp_path):
+    project = tmp_path / "board.json"
+    s = hb.attach(serve(project, "--new"))
+    s.place("led", anode="A1", cathode="A2")
+    project.mkdir()  # nobody can write a file where a directory is, not even root
+    with pytest.raises(hb.HighballError) as refused:
+        s.command("save_file")
+    assert refused.value.code == "io_error" and str(project) in refused.value.message
+    # The server still has the board: once the directory is gone, there is the file.
+    project.rmdir()
+    s.command("save_file")
+    assert hb.load(project).save() == s.save()
+    # Nor is one that has no file to be written to.
+    with pytest.raises(hb.HighballError) as refused:
+        hb.attach(serve()).command("save_file")
+    assert refused.value.code == "no_file"
+
+
 def test_pages_from_elsewhere_cannot_drive_the_board(server):
     url, _ = server
     status, reply = post(url, {"cmd": "state"})
@@ -221,6 +301,41 @@ def test_pages_from_elsewhere_cannot_drive_the_board(server):
     assert status == 200
 
 
+def test_what_only_resembles_the_servers_own_address_is_refused(server, monkeypatch):
+    url, _ = server
+    port = url.rsplit(":", 1)[1]
+    for headers in (
+        # A name that ends, and one that begins, like one of the server's.
+        {"Host": f"evil-localhost:{port}"},
+        {"Host": f"localhost.evil.example:{port}"},
+        # What a browser says of a sandboxed frame, on whatever page it is.
+        {"Origin": "null"},
+        # Other servers on this machine. One that names no port is on port 80.
+        {"Origin": "http://127.0.0.1:1"},
+        {"Origin": "http://127.0.0.1"},
+        {"Host": "localhost"},
+    ):
+        assert post(url, {"cmd": "state"}, headers)[0] == 403, headers
+    # A script is told as well. (This address leads here, but is not one that
+    # the server has. Where there is a proxy, `no_proxy` is likely to except
+    # 127.0.0.1 from it, but not this one.)
+    monkeypatch.setenv("no_proxy", "*")
+    with pytest.raises(ConnectionError, match="HTTP 403"):
+        hb.attach(f"http://0.0.0.0:{port}")
+
+
+def test_the_server_answers_to_its_own_names_however_they_are_written(server):
+    url, _ = server
+    port = url.rsplit(":", 1)[1]
+    # Capitals make no difference in the name of a host (RFC 3986, section
+    # 3.2.2). A browser writes it small, but not everybody is a browser.
+    for name in ("127.0.0.1", "localhost", "LocalHost", "LOCALHOST"):
+        own = f"{name}:{port}"
+        for headers in ({"Host": own}, {"Host": own, "Origin": f"http://{own}"}):
+            status, reply = post(url, {"cmd": "state"}, headers)
+            assert status == 200 and reply["ok"] is True, headers
+
+
 def test_http_replies_are_always_envelopes(server):
     url, _ = server
     status, reply = post(url, {"cmd": "frobnicate"})
@@ -230,6 +345,70 @@ def test_http_replies_are_always_envelopes(server):
     with urllib.request.urlopen(request, timeout=5) as response:
         reply = json.loads(response.read())
     assert reply["error"]["code"] == "bad_request"
+
+
+def test_a_request_is_refused_alike_whichever_way_it_comes(serve):
+    # In a script's own process, over HTTP, and over the page's WebSocket:
+    # programs go by the code, so it is the same one.
+    url = serve(None, "--paused")
+    script, attached, page = hb.Session(), hb.attach(url), WebSocket(url)
+    for s in (script, attached):
+        s.place("led", anode="A1", cathode="A2")
+    before = script.state(), attached.state()
+
+    def refusals(request: dict) -> list[dict]:
+        """The error that each of the three gets for it: an empty one, if it is not refused."""
+        errors = []
+        for s in (script, attached):
+            try:
+                s.command(**request)
+                errors.append({})
+            except hb.HighballError as refused:
+                errors.append({"code": refused.code, "message": refused.message})
+        page.send(request)
+        return [*errors, page.recv_until(lambda m: "ok" in m).get("error", {})]
+
+    for code, requests in {
+        "unknown_command": [{"cmd": "frobnicate"}],
+        "hole_occupied": [{"cmd": "place", "kind": "led", "anode": "A1", "cathode": "A3"}],
+        "bad_request": [
+            {"cmd": None},
+            {"cmd": "step"},
+            # Python writes this as Infinity, and then the request is not JSON.
+            {"cmd": "step", "duration": float("inf")},
+            # No command that all three have takes an argument that it does not know.
+            *({"cmd": name, "no_such_argument": 1} for name in script.help()["commands"] if name not in ("place", "update")),
+        ],
+        # What these two take depends on the part.
+        "bad_part": [
+            {"cmd": "place", "kind": "led", "anode": "B1", "cathode": "B2", "no_such_argument": 1},
+            {"cmd": "update", "id": "LED1", "no_such_argument": 1},
+        ],
+    }.items():
+        for request in requests:
+            errors = refusals(request)
+            assert [error.get("code") for error in errors] == [code] * 3, request
+            # Many of these also lack an argument that the command needs, and
+            # the code for that is the same: it has to be the unknown one that
+            # they are refused for.
+            if "no_such_argument" in request:
+                assert all("no_such_argument" in error["message"] for error in errors), errors
+    assert (script.state(), attached.state()) == before
+
+
+def test_help_describes_the_commands_that_the_documentation_names(serve):
+    page = (ROOT / "docs" / "protocol.md").read_text()
+    rows = re.findall(r"^\| ([\w ]+) \| (`.*`) \|$", page, re.MULTILINE)
+    documented = {row: re.findall(r"`(\w+)`", names) for row, names in rows}
+    servers_own = documented.pop("Server only")
+    everywhere = [name for names in documented.values() for name in names]
+
+    script, server = hb.Session().help()["commands"], hb.attach(serve()).help()["commands"]
+    assert sorted(script) == sorted(everywhere)
+    assert sorted(server) == sorted(everywhere + servers_own)
+    # Each has a description of its own, and that of `run` says what it takes.
+    assert len(set(server.values())) == len(server)
+    assert "speed" in server["run"]
 
 
 def test_static_files(server):
@@ -243,6 +422,36 @@ def test_static_files(server):
         with pytest.raises(urllib.error.HTTPError) as not_found:
             urllib.request.urlopen(url + missing, timeout=5)
         assert not_found.value.code == 404
+
+
+def test_every_file_of_the_page_is_served_as_what_it_is(server):
+    url, _ = server
+    # A browser does not take a script or a style sheet that is said to be
+    # something else.
+    for suffix, kind in {".html": "text/html", ".css": "text/css", ".js": "text/javascript"}.items():
+        files = list((ROOT / "web").glob(f"*{suffix}"))
+        assert files, suffix
+        for file in files:
+            status, headers, body = get(f"{url}/{file.name}")
+            assert (status, headers["content-type"].split(";")[0]) == (200, kind), file.name
+            assert body == file.read_bytes(), file.name
+
+
+def test_the_page_is_served_from_the_directory_given_and_from_nowhere_else(serve, tmp_path):
+    index = tmp_path / "index.html"
+    index.write_text("<title>first try</title>")
+    url = serve(None, "--web-dir", str(tmp_path))
+    status, headers, body = get(url + "/")
+    assert status == 200 and body == b"<title>first try</title>"
+    assert headers["content-type"].startswith("text/html")
+    # An edit shows at once, which is what the option is for. (A browser is
+    # told to ask again before it shows what it has kept.)
+    index.write_text("<title>second try</title>")
+    assert get(url + "/")[2] == b"<title>second try</title>"
+    assert "no-cache" in headers["cache-control"]
+    # The copy in the binary does not stand in for a file that is missing.
+    status, _, body = get(url + "/app.js")
+    assert status == 404 and b"app.js" in body
 
 
 def test_websocket_pushes_every_change(server):
@@ -278,6 +487,100 @@ def test_websocket_pushes_every_change(server):
     tick = ui.recv_until(lambda m: m.get("event") == "time")
     assert tick["time_ps"] > 0
     ui.close()
+
+
+def test_a_change_of_speed_is_pushed(server):
+    url, _ = server
+    s, ui = hb.attach(url), WebSocket(url)
+    assert ui.recv()["state"]["speed"] == 1
+    # As in the page's speed menu: 1 ms, 1 us and 10 ns a second.
+    for speed in (1e-3, 1e-6, 1e-8):
+        s.run(speed=speed)
+        ui.recv_until(lambda m: m.get("event") == "state" and m["state"]["speed"] == speed)
+
+
+def test_what_becomes_of_a_computer_is_pushed(server):
+    url, _ = server
+    s, ui = hb.attach(url), WebSocket(url)
+    s.place("power", vcc="T+1", gnd="T-1")
+    s.place("computer", at="G3")
+    s.connect("CPU1.VCC", "T+")
+    s.connect("CPU1.GND", "T-")
+    s.flash("CPU1", "nowhere/prog.elf")
+
+    def computer_is(status):
+        return lambda m: m.get("event") == "state" and any(
+            part["id"] == "CPU1" and part["state"]["status"] == status for part in m["state"]["parts"]
+        )
+
+    # The computer starts as time moves, and here it cannot: the program is
+    # not there. That happens without a command, and without a change on any net.
+    ui.recv_until(computer_is("ready"))
+    ui.recv_until(computer_is("failed"))
+
+
+def test_the_time_is_told_while_it_moves_and_only_then(serve):
+    stopped = serve(None, "--paused")
+    s, ui = hb.attach(stopped), WebSocket(stopped)
+    assert ui.recv()["state"]["time_ps"] == 0
+    s.step("1us")
+    assert ui.recv() == {"event": "time", "time_ps": 1_000_000, "time": "1us"}
+
+    # Another server's clock creeps along at eight picoseconds a second: at
+    # no tick is a whole one due. It moves all the same, and the time is told
+    # a few times a second.
+    creeping = serve(None, "--paused")
+    other = WebSocket(creeping)
+    hb.attach(creeping).run(speed=8e-12)
+    told = [other.recv_until(lambda m: m.get("event") == "time")["time_ps"] for _ in range(2)]
+    assert 0 < told[0] < told[1]
+
+    # In all that while the stopped one has had nothing new to tell. The next
+    # that is heard of it is the next change.
+    s.place("led", anode="A1", cathode="A2")
+    assert ui.recv()["event"] == "state"
+
+
+def test_the_time_is_told_a_few_times_a_second(server):
+    url, _ = server
+    ui = WebSocket(url)
+    ui.sock.settimeout(60)
+    # That is less often than the clock ticks. This one keeps the pace of a
+    # real clock, so it shows in how far the board gets from one time that is
+    # told to the next. How busy this machine is makes no difference to that:
+    # a tick that comes late counts for a tenth of a second at most, however
+    # late it is.
+    first, second = (ui.recv_until(lambda m: m.get("event") == "time")["time_ps"] for _ in range(2))
+    assert 0.1 < (second - first) / 1e12 < 1
+
+
+def test_a_heartbeat_does_not_end_the_connection(server):
+    url, _ = server
+    ui = WebSocket(url)
+    # Clients that are not browsers send these to keep a connection open: a
+    # ping, or a pong that nobody has asked for (RFC 6455, section 5.5).
+    for opcode in (0x9, 0xA):
+        ui.sock.sendall(bytes([0x80 | opcode, 0x80, 0, 0, 0, 0]))  # no payload, and a mask of zeros
+        ui.send({"tag": opcode, "cmd": "read", "target": "A5"})
+        assert ui.recv_until(lambda m: m.get("tag") == opcode)["ok"] is True
+
+
+def test_a_client_that_falls_behind_is_brought_up_to_date(serve):
+    url = serve(None, "--paused")
+    s, ui = hb.attach(url), WebSocket(url)
+    # A long command line makes the state long: fifty thousand characters,
+    # sent with every change.
+    s.place("computer", at="G3", firmware={"elf": "fw_jump.elf", "bootargs": "x" * 50_000})
+    # The client does not read them. That is more than the connection holds,
+    # and then more changes than the server keeps for a client.
+    for n in range(150):
+        s.drive("A30", n % 2)
+    s.place("led", anode="J28", cathode="J29")
+    # When it reads on it has missed some of them, but it is still connected
+    # and gets to see the board as it is now.
+    state = ui.recv()["state"]
+    while not any(part["id"] == "LED1" for part in state["parts"]):
+        state = ui.recv()["state"]
 
 
 def test_ctrl_c_stops_the_server_even_with_a_page_open(serve):
@@ -317,6 +620,16 @@ def test_check_says_what_a_computer_has_to_say(binary, tmp_path):
         shutil.copy(machines.FIRMWARE / "blink.elf", tmp_path / "firmware" / "blink.elf")
         status, lines = check({"elf": "firmware/blink.elf"})
         assert (status, lines) == (0, [f"{tmp_path / 'board.json'}: 4 parts, 0 diagnostics, 0 errors"])
+
+
+@machines.needs_spike
+def test_check_finds_firmware_beside_the_project_wherever_it_is_run(binary, tmp_path):
+    # The example names its firmware from where it lives: ../firmware/blink.elf.
+    ran = subprocess.run(
+        [str(binary), "check", str(machines.project("computer_blink"))],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+    )
+    assert ran.stdout.strip().endswith(" parts, 0 diagnostics, 0 errors"), ran.stdout
 
 
 def test_a_missing_project_file_is_an_error_not_an_empty_board(binary, tmp_path):
@@ -364,6 +677,37 @@ def test_check_command(binary, tmp_path):
     assert missing.returncode == 1 and "nope.json" in missing.stderr
 
 
+def test_check_says_whether_the_board_settles(binary, tmp_path):
+    def check(session: hb.Session, *flags: str) -> str:
+        project = tmp_path / "board.json"
+        session.save(project)
+        return subprocess.run([str(binary), "check", str(project), *flags], capture_output=True, text=True).stdout
+
+    # A gate whose output is one of its own inputs. The other one is held low
+    # until a second gate has pulled it up: from then on the first oscillates.
+    ring = hb.Session()
+    ring.place("power", vcc="T+1", gnd="T-1")
+    ring.place("74HC00", at="F10")
+    ring.place("resistor", a="J11", b="T-9", ohms=10000)
+    for a, b in [
+        ("U1.VCC", "T+"), ("U1.GND", "T-"), ("U1.1Y", "U1.1A"),
+        ("U1.2A", "T-"), ("U1.2B", "T-"), ("U1.2Y", "U1.1B"),
+    ]:
+        ring.connect(a, b)
+    said = check(ring)
+    assert any(line.startswith("warning: ") and line.endswith("[not_settled]") for line in said.splitlines()), said
+    report = json.loads(check(ring, "--json"))
+    assert report["settled"] is False
+    assert "error" not in [d["severity"] for d in report["diagnostics"]]
+
+    # Errors are another matter: this board has one, and comes to rest.
+    short = hb.Session()
+    short.place("power", vcc="T+1", gnd="T-1")
+    short.wire("T+5", "T-5")
+    report = json.loads(check(short, "--json"))
+    assert report["settled"] is True and report["diagnostics"][0]["severity"] == "error"
+
+
 def test_chip_command(binary, tmp_path):
     spec = ROOT / "crates" / "highball-core" / "chips" / "74HC138.toml"
     good = subprocess.run([str(binary), "chip", str(spec)], capture_output=True, text=True)
@@ -376,6 +720,15 @@ def test_chip_command(binary, tmp_path):
     bad = subprocess.run([str(binary), "chip", str(wrong)], capture_output=True, text=True)
     assert bad.returncode == 1
     assert "FAIL" in bad.stdout and "Y7_n is 0, expected 1" in bad.stdout
+
+
+def test_chip_lists_the_pins_by_their_numbers(binary):
+    spec = ROOT / "crates" / "highball-core" / "chips" / "74HC00.toml"
+    ran = subprocess.run([str(binary), "chip", str(spec)], capture_output=True, text=True)
+    # The pinout of any 7400, from pin 1 on.
+    pinout = ["1A", "1B", "1Y", "2A", "2B", "2Y", "GND", "3Y", "3A", "3B", "4Y", "4A", "4B", "VCC"]
+    listed = [line.split()[:2] for line in ran.stdout.splitlines() if line.startswith(" ")]
+    assert listed == [[str(number), name] for number, name in enumerate(pinout, 1)]
 
 
 def get(url: str, headers: dict | None = None) -> tuple[int, dict, bytes]:

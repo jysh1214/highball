@@ -715,7 +715,11 @@ pub(crate) fn audit(problem: &Problem, routing: &Routing) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::pcb::footprint::{CELL_MM, LARGE_PAD, PAD};
+    use crate::pcb::{CLEARANCE_MM, VIA_MM};
 
     fn pad(x: i32, y: i32, net: Option<usize>) -> PadSite {
         PadSite {
@@ -753,6 +757,59 @@ mod tests {
         routing
     }
 
+    /// The board in a picture, turned and mirrored in all eight ways: the
+    /// search tries directions in a fixed order, and what holds for a board
+    /// must not depend on that. A digit is a pad of that net and `#` a pad
+    /// that joins nothing; the frame is the edge of the board, where no track
+    /// may run. Pads are numbered as they are read, from the top left.
+    fn every_way_round(picture: &str) -> Vec<Problem> {
+        let rows: Vec<&str> = picture.lines().map(str::trim).collect();
+        let mut pads = Vec::new();
+        for (y, row) in rows.iter().enumerate() {
+            for (x, mark) in row.chars().enumerate() {
+                let net = mark.to_digit(10).map(|net| net as usize);
+                if net.is_some() || mark == '#' {
+                    pads.push(pad(x as i32, y as i32, net));
+                }
+            }
+        }
+        let drawn = problem(rows[0].len() as i32 - 1, rows.len() as i32 - 1, pads);
+        (0..8)
+            .map(|way| {
+                let mut turned = drawn.clone();
+                if way & 4 != 0 {
+                    std::mem::swap(&mut turned.cols, &mut turned.rows);
+                }
+                for pad in &mut turned.pads {
+                    if way & 4 != 0 {
+                        std::mem::swap(&mut pad.x, &mut pad.y);
+                    }
+                    if way & 2 != 0 {
+                        pad.x = turned.cols - pad.x;
+                    }
+                    if way & 1 != 0 {
+                        pad.y = turned.rows - pad.y;
+                    }
+                }
+                turned
+            })
+            .collect()
+    }
+
+    /// How many steps of track each net has.
+    fn steps(routing: &Routing) -> Vec<usize> {
+        let routes = routing.routes.iter();
+        routes.map(|route| route.edges.len()).collect()
+    }
+
+    /// What the copper of a net costs, corners aside. Worked out here, because
+    /// `Router::weight` is what the router itself goes by when it tidies up.
+    fn price(route: &Route) -> u32 {
+        let top = route.edges.iter().filter(|edge| edge.layer == TOP).count() as u32;
+        let vias = route.vias.len() as u32;
+        STEP * route.edges.len() as u32 + TOP_EXTRA * top + VIA * vias
+    }
+
     #[test]
     fn two_pads_are_joined_by_the_straight_line_between_them() {
         let problem = problem(12, 8, vec![pad(2, 4, Some(0)), pad(10, 4, Some(0))]);
@@ -783,6 +840,23 @@ mod tests {
         // 12 steps along the top row and 8 down to the fourth pad.
         assert_eq!(routing.routes[0].edges.len(), 20);
         assert!(routing.unrouted.is_empty());
+    }
+
+    #[test]
+    fn a_pad_is_joined_to_the_nearest_copper_of_its_net() {
+        // The free point at (4, 2) is next to three pads of net 1. It is
+        // three steps from the fourth, and one more to each of the others.
+        for problem in every_way_round(
+            "+-----+
+             |.101.|
+             |....1|
+             |0..1.|
+             +-----+",
+        ) {
+            let routing = routed(&problem);
+            assert_eq!(routing.unrouted, []);
+            assert_eq!(steps(&routing), [4, 6]);
+        }
     }
 
     #[test]
@@ -818,6 +892,85 @@ mod tests {
             routing.routes[0].edges.len() + routing.routes[1].edges.len(),
             16
         );
+    }
+
+    #[test]
+    fn a_track_has_no_needless_corner_and_no_needless_via() {
+        // The two nets have to cross, and there is a side of the board for
+        // each. A track with a single corner would run over a pad of the
+        // other net, so it takes two. Long as the way is, to stay on the
+        // component side all along is cheaper than a via.
+        for problem in every_way_round(
+            "+-----------------------+
+             |.0...................1.|
+             |.......................|
+             |.......................|
+             |.......................|
+             |.1...................0.|
+             +-----------------------+",
+        ) {
+            let routing = routed(&problem);
+            assert_eq!(routing.unrouted, []);
+            assert_eq!(steps(&routing), [24, 24]);
+            for route in &routing.routes {
+                assert!(route.vias.is_empty());
+                // Where a step across meets one up or down.
+                let ends = |across: bool| -> BTreeSet<u32> {
+                    let edges = route.edges.iter();
+                    edges
+                        .filter(|edge| (edge.b - edge.a == 1) == across)
+                        .flat_map(|edge| [edge.a, edge.b])
+                        .collect()
+                };
+                assert_eq!(ends(true).intersection(&ends(false)).count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn three_nets_that_all_cross_each_other_need_one_via() {
+        // Going round the edge, the pads come in the order 1 2 0 1 2 0, so
+        // every net has to cross both others. The board has two sides only:
+        // one of the nets has to change over, and none has to leave its
+        // shortest way for that.
+        for problem in every_way_round(
+            "+-----+
+             |1#.#2|
+             |.....|
+             |0...0|
+             |.....|
+             |2#.#1|
+             +-----+",
+        ) {
+            let routing = routed(&problem);
+            assert_eq!(routing.unrouted, []);
+            assert_eq!(steps(&routing), [4, 8, 8]);
+            let vias = routing.routes.iter().map(|route| route.vias.len());
+            assert_eq!(vias.sum::<usize>(), 1);
+        }
+    }
+
+    #[test]
+    fn a_net_changes_sides_at_a_pad_of_its_own_without_a_via() {
+        // Any two of these nets are in each other's way if they run on the same
+        // side of the board, so one of the three has to be on both. Net 1 can
+        // have that for nothing: its pad in the corner joins the two sides.
+        for problem in every_way_round(
+            "+---+
+             |0..|
+             |1..|
+             |.2.|
+             |0..|
+             |1..|
+             |.21|
+             +---+",
+        ) {
+            let routing = routed(&problem);
+            assert_eq!(routing.unrouted, []);
+            for (net, route) in routing.routes.iter().enumerate() {
+                assert!(route.vias.is_empty(), "net {net} has a via");
+            }
+        }
     }
 
     #[test]
@@ -869,6 +1022,32 @@ mod tests {
     }
 
     #[test]
+    fn every_pad_out_of_reach_leaves_one_connection_open() {
+        // Two pads of net 0, numbers 1 and 11 on the board, are shut in by
+        // the edge and by pads that join nothing. All the others are joined,
+        // and each of the two is reported once, with the pad nearest to it.
+        for problem in every_way_round(
+            "+---------------+
+             |.#0#..........0|
+             |..#..0..0......|
+             |............#..|
+             |....1...1..#0#.|
+             +---------------+",
+        ) {
+            let routing = routed(&problem);
+            // Neither the order of the list matters nor which end is named first.
+            let mut open: Vec<_> = routing
+                .unrouted
+                .iter()
+                .map(|&(net, a, b)| (net, a.min(b), a.max(b)))
+                .collect();
+            open.sort();
+            assert_eq!(open, [(0, 1, 5), (0, 3, 11)]);
+            assert_eq!(steps(&routing), [10, 4]);
+        }
+    }
+
+    #[test]
     fn other_nets_keep_clear_of_a_large_pad() {
         // The large pad sits right on the straight line of net 0.
         let mut pads = vec![pad(2, 6, Some(0)), pad(14, 6, Some(0))];
@@ -896,6 +1075,30 @@ mod tests {
     }
 
     #[test]
+    fn a_via_fits_where_its_copper_is_clear_of_another_nets_pad() {
+        for (size, large) in [(PAD, false), (LARGE_PAD, true)] {
+            let mut pads = vec![pad(4, 4, Some(0))];
+            pads[0].large = large;
+            let grid = Grid::new(&problem(8, 8, pads));
+            for x in 1..8 {
+                for y in 1..8 {
+                    let apart = f64::from(x - 4).hypot(f64::from(y - 4)) * CELL_MM;
+                    let gap = apart - (size.diameter + VIA_MM) / 2.0;
+                    assert_eq!(
+                        grid.via_fits(1, grid.point(x, y) as usize),
+                        gap >= CLEARANCE_MM,
+                        "a via at ({x}, {y}), {gap:.3} mm from a pad of {} mm at (4, 4)",
+                        size.diameter
+                    );
+                }
+            }
+        }
+        // A pad of its own net may be right beside it.
+        let grid = Grid::new(&problem(8, 8, vec![pad(4, 4, Some(0))]));
+        assert!(grid.via_fits(0, grid.point(5, 4) as usize));
+    }
+
+    #[test]
     fn a_crowded_board_is_untangled() {
         // Eight nets between two columns of pads, in opposite orders: every
         // one of them crosses every other.
@@ -909,5 +1112,197 @@ mod tests {
         assert!(routing.unrouted.is_empty(), "{:?}", routing.unrouted);
         let again = route(&problem);
         assert_eq!(again.routes, routing.routes, "routing is deterministic");
+    }
+
+    #[test]
+    fn a_net_leaves_the_way_that_another_one_needs() {
+        // Net 0 has to cross both others, so these share the other side of
+        // the board. There is room for them only if net 1 takes the upper of
+        // the two free rows and net 2 the lower one, though for either of
+        // them the way by the other row is as short and has a corner less.
+        for problem in every_way_round(
+            "+----+
+             |.10.|
+             |2...|
+             |...1|
+             |.02.|
+             +----+",
+        ) {
+            let routing = routed(&problem);
+            assert_eq!(routing.unrouted, []);
+            assert_eq!(steps(&routing), [4, 4, 4]);
+        }
+    }
+
+    #[test]
+    fn every_net_ends_up_on_the_best_way_that_is_left() {
+        // The nets are in each other's way here. Whatever they settle on, none
+        // is to be left with something worse than it could have: taken off the
+        // finished board and routed again, with the copper of the others in the
+        // way, it must not come out cheaper.
+        for picture in [
+            "+------+
+             |....0.|
+             |......|
+             |1.....|
+             |.0....|
+             |....1.|
+             |.....0|
+             +------+",
+            // Net 1 has a via at first, until there is a way without one.
+            "+--------+
+             |........|
+             |..0#...2|
+             |1.....1.|
+             |....20..|
+             +--------+",
+            // Net 1 goes round the others at first, on the component side, and
+            // a short cut with a via is a little better than that.
+            "+------+
+             |1.0...|
+             |......|
+             |2...2.|
+             |......|
+             |0.....|
+             |1.....|
+             +------+",
+        ] {
+            for problem in every_way_round(picture) {
+                let routing = routed(&problem);
+                assert_eq!(routing.unrouted, []);
+                for net in 0..problem.nets.len() {
+                    let mut router = Router::new(&problem);
+                    router.run();
+                    router.rip_up(net);
+                    let solid = Mode {
+                        sharing: 0,
+                        solid: true,
+                        history: false,
+                    };
+                    router.route(net, solid);
+                    let settled = price(&routing.routes[net]);
+                    let again = price(&router.routes[net]);
+                    assert!(
+                        settled <= again,
+                        "net {net} was left with a way that costs {settled}, where one for {again} was free"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_router_knows_where_the_copper_of_every_net_is() {
+        // It goes by its own notes of what is taken. In the tidying up, each of
+        // these boards has a net for which nothing as good is found as what it
+        // had, so that the old way is put back. On the second board that net
+        // has a pad that it cannot reach.
+        for picture in [
+            "+-------+
+             |.2.3..0|
+             |0.....1|
+             |1.2...3|
+             +-------+",
+            "+-------+
+             |.....02|
+             |...02.0|
+             |.....1.|
+             |...2...|
+             |......2|
+             |1......|
+             +-------+",
+        ] {
+            for problem in every_way_round(picture) {
+                let mut router = Router::new(&problem);
+                router.run();
+                let mut users = vec![0; router.users.len()];
+                for (net, route) in router.routes.iter().enumerate() {
+                    let missed = &router.missed[net];
+                    let open = missing(&router.grid, &problem, net, route);
+                    assert_eq!(missed.len(), open.len(), "net {net} misses {missed:?}");
+
+                    // Track has copper on the side that it is on; vias, and the
+                    // pads that were reached, have it on both.
+                    let mut copper: BTreeSet<usize> = BTreeSet::new();
+                    for edge in &route.edges {
+                        copper.extend([edge.a, edge.b].map(|point| router.slot(edge.layer, point)));
+                    }
+                    let reached = problem.nets[net].iter().filter(|pad| !missed.contains(pad));
+                    let holes = reached.map(|&pad| router.pad_point(pad));
+                    for point in holes.chain(route.vias.iter().copied()) {
+                        copper.extend([TOP, BOTTOM].map(|layer| router.slot(layer, point)));
+                    }
+
+                    let copper = Vec::from_iter(copper);
+                    let flagged = (0..users.len()).filter(|&slot| router.mine[net][slot]);
+                    assert_eq!(Vec::from_iter(flagged), copper, "flagged for net {net}");
+                    let listed = router.claimed[net].iter().map(|&slot| slot as usize);
+                    let mut listed = Vec::from_iter(listed);
+                    listed.sort();
+                    assert_eq!(listed, copper, "listed for net {net}");
+                    for slot in copper {
+                        users[slot] += 1;
+                    }
+                }
+                assert_eq!(router.users, users, "how many nets are where");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_too_narrow_for_all_leaves_only_one_net_behind() {
+        // Three nets want through a gap in a wall of pads that has room for
+        // one track on either side of the board. One of them has to stay
+        // behind; everything else can be joined.
+        for (open, picture) in [
+            // The two that get through have a side of the board each. In both
+            // halves another net has to cross the two of them, by a via.
+            (
+                1,
+                "+-----------+
+                 |0.3..#..4.0|
+                 |.....#.....|
+                 |1.........1|
+                 |.....#.....|
+                 |2.3..#..4.2|
+                 +-----------+",
+            ),
+            // Two such walls, which have nothing to do with each other.
+            (
+                2,
+                "+-----------+
+                 |.0...#...0.|
+                 |.....#.....|
+                 |.1.......1.|
+                 |.....#.....|
+                 |.2...#...2.|
+                 |###########|
+                 |.3...#...3.|
+                 |.....#.....|
+                 |.4.......4.|
+                 |.....#.....|
+                 |.5...#...5.|
+                 +-----------+",
+            ),
+            // Net 0 has two pads on the near side of the wall. They are
+            // joined to each other whichever net stays behind.
+            (
+                1,
+                "+------+
+                 |0.....|
+                 |...1..|
+                 |..20..|
+                 |......|
+                 |###.##|
+                 |....02|
+                 |1.....|
+                 +------+",
+            ),
+        ] {
+            for problem in every_way_round(picture) {
+                let routing = routed(&problem);
+                assert_eq!(routing.unrouted.len(), open, "{:?}", routing.unrouted);
+            }
+        }
     }
 }

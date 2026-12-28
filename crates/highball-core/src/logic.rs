@@ -206,6 +206,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_operand_matters_only_if_it_could_change_the_result() {
+        // A row for each left operand, with a result for each right one: both
+        // go through 0, 1 and X.
+        let table = |operation: fn(Value, Value) -> Value| {
+            [Zero, One, X].map(|a| {
+                let row = [Zero, One, X].map(|b| operation(a, b).as_char());
+                row.iter().collect::<String>()
+            })
+        };
+        assert_eq!(table(Value::and), ["000", "01X", "0XX"], "and");
+        assert_eq!(table(Value::or), ["01X", "111", "X1X"], "or");
+        assert_eq!(table(Value::xor), ["01X", "10X", "XXX"], "xor");
+    }
+
+    #[test]
+    fn an_undriven_signal_has_no_value_of_its_own() {
+        // So any two nets that nothing drives compare equal.
+        for value in [Zero, One, X] {
+            assert_eq!(Signal::new(value, Strength::HighZ), Signal::Z);
+            assert_eq!(Signal::new(value, Strength::Weak), Signal::weak(value));
+        }
+    }
+
+    #[test]
     fn strongest_source_wins() {
         let pull_down = Signal::weak(Zero);
         let output = Signal::strong(One);

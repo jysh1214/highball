@@ -259,6 +259,49 @@ mod tests {
     }
 
     #[test]
+    fn a_two_row_header_counts_across_its_rows() {
+        // As on a Raspberry Pi: 1 and 2 face each other, 3 and 4 come next,
+        // and 39 and 40 are at the far end.
+        let header = Footprint::Header2 { pins: 40 };
+        assert_eq!(header.name(), "header-2x20");
+        let pads = header.pads();
+        assert_eq!(pads.len(), 40);
+        let (one, two) = (pads[0], pads[1]);
+        assert_eq!((two.0 - one.0, (two.1 - one.1).abs()), (0, 2));
+        for (index, &pad) in pads.iter().enumerate() {
+            let row = if index % 2 == 0 { one } else { two };
+            let along = 2 * (index as i32 / 2);
+            assert_eq!(pad, (row.0 + along, row.1), "pin {}", index + 1);
+        }
+    }
+
+    #[test]
+    fn outline_and_courtyard_are_centred_on_the_pads() {
+        // These parts are all symmetrical: as much of the case, and as much
+        // of the room it needs, is beyond the last pin as beyond the first.
+        for footprint in ALL {
+            let pads = footprint.pads();
+            let twice_the_middle = |along: fn(&(i32, i32)) -> i32| {
+                pads.iter().map(along).min().unwrap() + pads.iter().map(along).max().unwrap()
+            };
+            let middle = (twice_the_middle(|pad| pad.0), twice_the_middle(|pad| pad.1));
+            let yard = footprint.courtyard();
+            assert_eq!(
+                (yard.x0 + yard.x1, yard.y0 + yard.y1),
+                middle,
+                "{footprint:?}: {yard:?}"
+            );
+            let [x0, y0, x1, y1] = footprint.body();
+            assert!(
+                (x0 + x1 - middle.0 as f64).abs() < 1e-9
+                    && (y0 + y1 - middle.1 as f64).abs() < 1e-9,
+                "{footprint:?}: the outline {:?} is off centre",
+                footprint.body()
+            );
+        }
+    }
+
+    #[test]
     fn pads_stay_on_the_even_lattice_and_inside_the_courtyard_at_every_turn() {
         for footprint in ALL {
             let pads = footprint.pads();

@@ -690,6 +690,26 @@ mod tests {
     }
 
     #[test]
+    fn a_bluetooth_chip_that_says_nothing_of_its_status_is_in_use() {
+        // A node without a status is one that is in use, and Linux's own
+        // tree for the Pi 4 has the chip like that.
+        let mut tree = Tree::read(&stock()).unwrap();
+        let bluetooth = "soc/serial@7e201000/bluetooth";
+        let node = tree.root.at_mut(bluetooth).unwrap();
+        node.properties.retain(|(name, _)| name != "status");
+        let ours = as_firmware_would(&tree.write()).unwrap().unwrap();
+        let tree = Tree::read(&ours).unwrap();
+        assert_eq!(
+            tree.root.at(bluetooth).unwrap().text("status"),
+            Some("disabled")
+        );
+        assert_eq!(
+            tree.root.at("aliases").unwrap().text("serial0"),
+            Some("/soc/serial@7e201000")
+        );
+    }
+
+    #[test]
     fn the_users_qemu_comes_before_the_one_built_here() {
         let dir = std::env::temp_dir().join(format!("highball-test-qemu-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -720,5 +740,16 @@ mod tests {
             );
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_file_is_taken_for_a_qemu() {
+        // There is always a directory to be had, and a program: this one.
+        let (directory, program) = (std::env::temp_dir(), std::env::current_exe().unwrap());
+        assert_eq!(choose(None, Some(&program)).unwrap(), program);
+        for (named, bundled) in [(Some(&directory), &program), (None, &directory)] {
+            let e = choose(named.map(|name| name.as_os_str()), Some(bundled)).unwrap_err();
+            assert_eq!(e.code, "no_emulator");
+        }
     }
 }

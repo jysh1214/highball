@@ -1351,6 +1351,83 @@ mod tests {
     }
 
     #[test]
+    fn the_way_to_a_file_goes_up_to_where_the_two_paths_part_and_down_from_there() {
+        for (from, to, expected) in [
+            ("/home/a/board", "/home/a/board/fw.elf", "fw.elf"),
+            ("/home/a", "/home/a/board/fw.elf", "board/fw.elf"),
+            ("/home/a/board/old", "/home/a/fw.elf", "../../fw.elf"),
+            ("/", "/home/a/fw.elf", "home/a/fw.elf"),
+            // Where they have parted they have parted: directories further
+            // down that have the same name are not the same ones.
+            ("/b/pi", "/a/pi/fw.elf", "../../a/pi/fw.elf"),
+            // Nor is a directory whose name only begins the same.
+            ("/home/fw", "/home/fw-old/fw.elf", "../fw-old/fw.elf"),
+            // It is the places that count, not how they are written.
+            ("/home/./a/x/..", "/home/b/../a/fw.elf", "fw.elf"),
+        ] {
+            let way = way(Path::new(from), Path::new(to));
+            assert_eq!(way, Path::new(expected), "from {from} to {to}");
+        }
+    }
+
+    #[test]
+    fn firmware_is_looked_for_beside_the_project_and_then_in_the_current_directory() {
+        // Tests are run in the directory of their crate, where there is a
+        // file of this name. One project has a file of its own beside it,
+        // the other a directory that is called that.
+        let name = "Cargo.toml";
+        let current = Path::new(name).canonicalize().unwrap();
+        let scratch =
+            std::env::temp_dir().join(format!("highball-test-find-{}", std::process::id()));
+        let (project, other) = (scratch.join("project"), scratch.join("other"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(name), "").unwrap();
+        std::fs::create_dir_all(other.join(name)).unwrap();
+
+        let mut host = Host::default();
+        let mut found = |dir: Option<&Path>| {
+            let told = host.execute(json!({"cmd": "dir", "path": dir}));
+            (told.err().map(|e| e.code), host.find(name).ok())
+        };
+        let beside = project.join(name).canonicalize().unwrap();
+        let with_file = found(Some(&project));
+        let within_a_file = found(Some(&beside));
+        let nowhere = found(None);
+        let with_dir = found(Some(&other));
+        std::fs::remove_dir_all(&scratch).unwrap();
+        let (beside, current) = (Some(beside), Some(current));
+        assert_eq!(with_file, (None, beside.clone()));
+        // Nothing lives in a file: the project stays where it was.
+        assert_eq!(within_a_file, (Some("bad_value"), beside));
+        assert_eq!(nowhere, (None, current.clone()));
+        assert_eq!(with_dir, (None, current), "a directory is no firmware");
+    }
+
+    #[test]
+    fn an_argument_that_a_command_does_not_have_is_refused_by_name() {
+        // Passed over, one that is misspelled would do nothing, and nobody
+        // would be told why.
+        let mut host = Host::default();
+        for (mut request, unknown) in [
+            (json!({"cmd": "step", "duration": "1ms"}), "max_event"),
+            (json!({"cmd": "settle"}), "within"),
+            (json!({"cmd": "save"}), "path"),
+            (json!({"cmd": "dir"}), "dir"),
+            (json!({"cmd": "console", "id": "CPU1"}), "form"),
+            (json!({"cmd": "type", "id": "CPU1", "text": "x"}), "enter"),
+            (json!({"cmd": "screen", "id": "CPU1"}), "date"),
+        ] {
+            request[unknown] = json!(1);
+            let refused = host.execute(request.clone()).unwrap_err();
+            assert_eq!(refused.code, "bad_request", "{request}: {refused}");
+            assert!(
+                refused.message.contains(&format!("`{unknown}`")),
+                "{request}: {refused}"
+            );
+        }
+    }
+
+    #[test]
     fn a_pis_command_line_is_read_as_its_firmware_would_read_it() {
         assert_eq!(
             pi_bootargs("console=serial0,115200 console=tty1 root=PARTUUID=22d631a0-02 rootwait"),

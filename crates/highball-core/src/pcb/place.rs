@@ -546,6 +546,50 @@ mod tests {
             .collect()
     }
 
+    fn placement(x: i32, y: i32, turns: u8) -> Placement {
+        Placement { x, y, turns }
+    }
+
+    /// Resistors, each of them joined to the next.
+    fn chain(count: usize) -> Input {
+        Input {
+            parts: (0..count)
+                .map(|i| {
+                    let nets = [i.checked_sub(1), (i + 1 < count).then_some(i)];
+                    part(&format!("R{i}"), Footprint::Resistor, &nets)
+                })
+                .collect(),
+            nets: (1..count)
+                .map(|i| Net {
+                    pads: vec![(i - 1, 1), (i, 0)],
+                    power: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// What an arrangement costs, worked out from where its pads and
+    /// courtyards are. Every net has to be one of two pads.
+    fn cost(input: &Input, placed: &Placed) -> f64 {
+        let pad = |(part, pad): (usize, usize)| {
+            let at = placed.at[part];
+            let (dx, dy) = turn(input.parts[part].footprint.pads()[pad], at.turns);
+            (at.x + dx, at.y + dy)
+        };
+        let mut wire = 0;
+        for net in &input.nets {
+            assert_eq!(net.pads.len(), 2);
+            let (a, b) = (pad(net.pads[0]), pad(net.pads[1]));
+            wire += (a.0 - b.0).abs() + (a.1 - b.1).abs();
+        }
+        let yards = yards(input, placed);
+        let width = yards.iter().map(|yard| yard.x1).max().unwrap()
+            - yards.iter().map(|yard| yard.x0).min().unwrap();
+        let height = yards.iter().map(|yard| yard.y1).max().unwrap()
+            - yards.iter().map(|yard| yard.y0).min().unwrap();
+        wire as f64 + BOX_WEIGHT * (width + height) as f64
+    }
+
     #[test]
     fn parts_do_not_overlap_and_stay_on_the_board_and_the_lattice() {
         let input = sample();
@@ -573,6 +617,36 @@ mod tests {
     }
 
     #[test]
+    fn the_board_ends_right_outside_the_outermost_parts() {
+        let chip = Input {
+            parts: vec![part(
+                "U1",
+                Footprint::Dip { pins: 14, width: 3 },
+                &[None; 14],
+            )],
+            nets: Vec::new(),
+        };
+        // Extra room between the parts is no reason for a wider edge.
+        for (input, gap) in [(&chip, 0), (&sample(), 0), (&sample(), 1), (&sample(), 2)] {
+            let placed = place(input, gap, 0);
+            let yards = yards(input, &placed);
+            let left = yards.iter().map(|yard| yard.x0).min().unwrap();
+            let top = yards.iter().map(|yard| yard.y0).min().unwrap();
+            let right = yards.iter().map(|yard| yard.x1).max().unwrap();
+            let bottom = yards.iter().map(|yard| yard.y1).max().unwrap();
+            assert_eq!((placed.cols - right, placed.rows - bottom), (EDGE, EDGE));
+            // On the other two sides it can take one cell more to keep the
+            // pads on the lattice.
+            for side in [left, top] {
+                assert!(
+                    side == EDGE || side == EDGE + 1,
+                    "{side} cells are left empty with a gap of {gap}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_same_seed_gives_the_same_board() {
         let input = sample();
         let (a, b) = (place(&input, 0, 3), place(&input, 0, 3));
@@ -594,6 +668,163 @@ mod tests {
         assert!(apart(pad(0, 2), pad(1, 0)) <= 8, "{:?}", placed.at);
         assert!(apart(pad(1, 1), pad(2, 0)) <= 8, "{:?}", placed.at);
         assert!(apart(pad(0, 6), pad(2, 1)) <= 10, "{:?}", placed.at);
+    }
+
+    #[test]
+    fn two_parts_are_arranged_about_as_well_as_can_be() {
+        let two = |a: Footprint, b: Footprint, joined: &[(usize, usize)]| {
+            let nets_a: Vec<Option<usize>> = (0..a.pads().len())
+                .map(|pad| joined.iter().position(|pair| pair.0 == pad))
+                .collect();
+            let nets_b: Vec<Option<usize>> = (0..b.pads().len())
+                .map(|pad| joined.iter().position(|pair| pair.1 == pad))
+                .collect();
+            Input {
+                parts: vec![part("A", a, &nets_a), part("B", b, &nets_b)],
+                nets: joined
+                    .iter()
+                    .map(|&(a, b)| Net {
+                        pads: vec![(0, a), (1, b)],
+                        power: false,
+                    })
+                    .collect(),
+            }
+        };
+        // Only the wish for a small board keeps two parts together that
+        // nothing joins.
+        let strangers = two(Footprint::Resistor, Footprint::Resistor, &[]);
+        // Pin 10 is at a corner of the display, and the way round to it can
+        // lead over arrangements that are worse.
+        let display_and_resistor = two(Footprint::Display, Footprint::Resistor, &[(9, 0)]);
+        // The outputs a to g of a 74LS48, and the segments that they light.
+        let decoder_and_display = two(
+            Footprint::Dip { pins: 16, width: 3 },
+            Footprint::Display,
+            &[(12, 6), (11, 5), (10, 3), (9, 1), (8, 0), (14, 8), (13, 9)],
+        );
+        for input in [strangers, display_and_resistor, decoder_and_display] {
+            // With two parts everything can be tried: the first stays where
+            // it is, and the second goes all the way round it.
+            let mut best = f64::INFINITY;
+            for &turns_a in input.parts[0].footprint.turns() {
+                for &turns_b in input.parts[1].footprint.turns() {
+                    for x in (-40..=40).step_by(2) {
+                        for y in (-40..=40).step_by(2) {
+                            let tried = Placed {
+                                at: vec![placement(0, 0, turns_a), placement(x, y, turns_b)],
+                                cols: 0,
+                                rows: 0,
+                            };
+                            let yards = yards(&input, &tried);
+                            if !yards[0].overlaps(&yards[1]) {
+                                best = best.min(cost(&input, &tried));
+                            }
+                        }
+                    }
+                }
+            }
+            // The search has as many goes at it as for a real board.
+            let found = (0..8)
+                .map(|seed| cost(&input, &place(&input, 0, seed)))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                found <= 1.1 * best,
+                "{:?} and {:?}: found {found}, but there is {best}",
+                input.parts[0].footprint,
+                input.parts[1].footprint
+            );
+        }
+    }
+
+    #[test]
+    fn the_search_starts_with_the_parts_close_together_but_not_on_each_other() {
+        // A move does not put a part on another one or off the lattice. That
+        // is of use only if none of them is there to begin with.
+        let kinds = [
+            Footprint::Dip { pins: 14, width: 3 },
+            Footprint::Dip { pins: 28, width: 6 },
+            Footprint::Display,
+            Footprint::Resistor,
+            Footprint::Led,
+            Footprint::Switch,
+            Footprint::Terminal,
+            Footprint::Header { pins: 3 },
+            Footprint::Header2 { pins: 40 },
+        ];
+        let parts = (0..4 * kinds.len()).map(|i| part(&format!("P{i}"), kinds[i / 4], &[]));
+        let input = Input {
+            parts: parts.collect(),
+            nets: Vec::new(),
+        };
+        for gap in [0, 1, 2] {
+            let board = Board::new(&input, gap);
+            let yards: Vec<Rect> = (0..board.at.len()).map(|part| board.yard(part)).collect();
+            for (index, yard) in yards.iter().enumerate() {
+                for other in &yards[index + 1..] {
+                    assert!(!yard.overlaps(other), "{yard:?} is on {other:?}");
+                }
+            }
+            for at in &board.at {
+                assert!(at.x % 2 == 0 && at.y % 2 == 0, "{at:?} is off the lattice");
+            }
+
+            // A box that they all fit in is no smaller than their courtyards
+            // together, so that its width and height come to at least twice
+            // the root of that area.
+            let area: i32 = yards
+                .iter()
+                .map(|yard| (yard.x1 - yard.x0) * (yard.y1 - yard.y0))
+                .sum();
+            let least = 2.0 * f64::from(area).sqrt();
+            assert!(
+                f64::from(board.spread) < 2.0 * least,
+                "width and height come to {}, where {least:.0} is the least there can be",
+                board.spread
+            );
+        }
+    }
+
+    #[test]
+    fn the_descent_goes_on_until_no_small_change_helps() {
+        for input in [sample(), chain(8)] {
+            let mut board = Board::new(&input, 0);
+            let mut rng = Rng::new(0);
+            board.descend(&mut rng);
+            // Each part by itself, at every turn it can have and a step to every
+            // side: at a temperature of 0 only an improvement would be made.
+            for part in 0..board.at.len() {
+                for &turns in board.shapes[part].turns {
+                    let turned = board.centred(part, turns, board.centre2(part));
+                    for (dx, dy) in [(0, 0), (2, 0), (0, 2), (-2, 0), (0, -2)] {
+                        let next = placement(turned.x + dx, turned.y + dy, turns);
+                        let change = board.attempt(&[(part, next)], 0.0, &mut rng);
+                        assert_eq!(change, None, "part {part} is better off at {next:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_chain_is_folded_into_a_small_board() {
+        let count = 32;
+        let input = chain(count);
+        // Nothing can beat this: the leads of two parts are at least two
+        // cells apart, and a box is no smaller than the courtyards in it, of
+        // 10 by 2 cells each, which makes its width and height together at
+        // least twice the root of their area.
+        let area = (20 * count) as f64;
+        let bound = 2.0 * (count - 1) as f64 + BOX_WEIGHT * 2.0 * area.sqrt();
+        // The search is to find something good, not the best there is, and
+        // once in a while it is out of luck. But it has eight goes at a board,
+        // and one of them should come to less than twice that.
+        let found = (0..8)
+            .map(|seed| cost(&input, &place(&input, 0, seed)))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            found < 2.0 * bound,
+            "found {found}, where {bound:.0} is the least there can be"
+        );
     }
 
     #[test]
@@ -649,5 +880,77 @@ mod tests {
             },
         ];
         assert_eq!(board.span(0), 10 + 14);
+    }
+
+    #[test]
+    fn a_part_slides_turns_on_the_spot_or_changes_places_with_another() {
+        let input = sample();
+        let mut board = Board::new(&input, 0);
+        // Far to the right, so that no part is as far down as it is across, and
+        // taking the one for the other shows.
+        for at in &mut board.at {
+            at.x += 60;
+        }
+        // From the middle of one courtyard to the middle of another.
+        let apart = |a: Rect, b: Rect| {
+            let (dx, dy) = (a.x0 + a.x1 - b.x0 - b.x1, a.y0 + a.y1 - b.y0 - b.y1);
+            dx.abs().max(dy.abs()) as f64 / 2.0
+        };
+        let mut rng = Rng::new(0);
+        let (mut slides, mut turns, mut swaps) = (0, 0, 0);
+        for _ in 0..500 {
+            let changes = board.propose(6, &mut rng);
+            // Each part that is to move: from where to where.
+            let moves: Vec<(Rect, Rect)> = changes
+                .iter()
+                .map(|&(part, to)| (board.yard(part), board.yard_at(part, to)))
+                .collect();
+            match (&changes[..], &moves[..]) {
+                (&[(part, to)], &[(from, onto)]) if to.turns == board.at[part].turns => {
+                    slides += 1;
+                    assert!(apart(from, onto) <= 6.0, "{from:?} to {onto:?}");
+                }
+                // Up to two cells are for getting back onto the lattice, and
+                // two more for a nudge.
+                (&[_], &[(from, onto)]) => {
+                    turns += 1;
+                    assert!(apart(from, onto) <= 4.0, "{from:?} to {onto:?}");
+                }
+                (&[_, _], &[(from_a, onto_a), (from_b, onto_b)]) => {
+                    swaps += 1;
+                    assert!(apart(from_b, onto_a) <= 2.0, "{from_b:?} to {onto_a:?}");
+                    assert!(apart(from_a, onto_b) <= 2.0, "{from_a:?} to {onto_b:?}");
+                }
+                _ => panic!("{changes:?}"),
+            }
+        }
+        assert!(slides > 0 && turns > 0 && swaps > 0);
+    }
+
+    #[test]
+    fn a_refused_change_leaves_no_trace_and_a_made_one_is_accounted_for() {
+        let input = sample();
+        let mut board = Board::new(&input, 0);
+        let mut rng = Rng::new(0);
+        let (mut made, mut refused) = (0, 0);
+        for _ in 0..500 {
+            let (at, cost) = (board.at.clone(), board.cost());
+            let changes = board.propose(10, &mut rng);
+            match board.attempt(&changes, 10.0, &mut rng) {
+                Some(change) => {
+                    made += 1;
+                    assert!((board.cost() - cost - change).abs() < 1e-9);
+                }
+                None => {
+                    refused += 1;
+                    assert_eq!((&board.at, board.cost()), (&at, cost));
+                }
+            }
+            // The sums that are kept up to date are what measuring everything
+            // again gives.
+            let wire: i32 = (0..input.nets.len()).map(|net| board.span(net)).sum();
+            assert_eq!((board.wire, board.spread), (wire, board.measure_spread()));
+        }
+        assert!(made > 0 && refused > 0);
     }
 }

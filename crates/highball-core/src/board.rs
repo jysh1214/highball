@@ -446,6 +446,8 @@ pub fn layout(board: BoardKind) -> Json {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use super::*;
 
     fn hole(text: &str) -> Hole {
@@ -599,6 +601,20 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_dip_turned_around_in_its_place_covers_the_same_holes() {
+        // Pin 1 is then at the other end of the other row: D6, not H3.
+        let [one_way, turned] = ["H3", "D6"].map(|pin1| {
+            let fp = dip_footprint(BoardKind::Half, hole(pin1), 8, 6).unwrap();
+            [fp.pins, fp.blocked].map(|holes| {
+                let mut names: Vec<String> = holes.iter().map(Hole::to_string).collect();
+                names.sort();
+                names
+            })
+        });
+        assert_eq!(turned, one_way);
+    }
+
+    #[test]
     fn dip_placement_errors() {
         let b = BoardKind::Half;
         // Not straddling the channel.
@@ -630,6 +646,125 @@ mod tests {
             dip_footprint(b, hole("F40"), 14, 3).unwrap_err().code,
             "bad_hole"
         );
+    }
+
+    #[test]
+    fn a_dip_goes_in_every_row_from_which_it_reaches_across_the_channel() {
+        // Rows E and F are 0.3" apart and all others 0.1": a narrow package fits
+        // only there, and a wide one always covers three rows of holes.
+        for (width, expected) in [
+            (3, vec!["E to F", "F to E"]),
+            (
+                6,
+                vec![
+                    "B to F over CDE",
+                    "C to G over DEF",
+                    "D to H over EFG",
+                    "E to I over FGH",
+                    "F to B over CDE",
+                    "G to C over DEF",
+                    "H to D over EFG",
+                    "I to E over FGH",
+                ],
+            ),
+        ] {
+            let rows = |holes: &[Hole]| {
+                let letters = holes.iter().map(|hole| hole.to_string().remove(0));
+                String::from_iter(BTreeSet::from_iter(letters))
+            };
+            let mut places = Vec::new();
+            for row in ROW_LETTERS {
+                let pin1 = hole(&format!("{row}10"));
+                let Ok(fp) = dip_footprint(BoardKind::Half, pin1, 8, width) else {
+                    continue;
+                };
+                let mut place = format!("{row} to {}", rows(&fp.pins[4..]));
+                if !fp.blocked.is_empty() {
+                    place += &format!(" over {}", rows(&fp.blocked));
+                }
+                places.push(place);
+            }
+            assert_eq!(places, expected, "for a package {width} tenths wide");
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_hole_as_the_board_does() {
+        let told = |refusal: Error, code: &str, name: &str| {
+            assert_eq!(refusal.code, code, "{name}: {}", refusal.message);
+            assert!(
+                refusal.message.contains(name),
+                "{name}: {}",
+                refusal.message
+            );
+        };
+        // Holes that are not there, whatever was to go into them.
+        for (board, names) in [
+            (BoardKind::Half, ["A31", "J63", "T+26", "B-50"]),
+            (BoardKind::Full, ["A64", "J99", "T+51", "B-51"]),
+        ] {
+            for name in names {
+                let hole = hole(name);
+                told(board.check(hole).unwrap_err(), "bad_hole", name);
+                let dip = dip_footprint(board, hole, 14, 3);
+                told(dip.unwrap_err(), "bad_hole", name);
+                let header = header_footprint(board, hole, 3);
+                told(header.unwrap_err(), "bad_hole", name);
+            }
+        }
+        // Holes that are there, but in which a chip or a row of pins cannot go:
+        // on a rail, not across the channel, too near the end of the board.
+        for name in ["T+7", "B-1", "C5", "G5", "F25", "E6"] {
+            let refusal = dip_footprint(BoardKind::Half, hole(name), 14, 3).unwrap_err();
+            told(refusal, "bad_placement", name);
+        }
+        for name in ["T-7", "B+25", "A29", "J30"] {
+            let refusal = header_footprint(BoardKind::Half, hole(name), 3).unwrap_err();
+            told(refusal, "bad_placement", name);
+        }
+    }
+
+    #[test]
+    fn a_layout_has_everything_that_a_board_is_drawn_from() {
+        for (board, name, cols, rail_holes) in [
+            (BoardKind::Half, "half", 30, 25),
+            (BoardKind::Full, "full", 63, 50),
+        ] {
+            let mut layout = layout(board);
+            // Ten holes in every column, and four rails.
+            let holes = layout["holes"].as_array().unwrap();
+            assert_eq!(holes.len(), 10 * cols + 4 * rail_holes);
+            let mut members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for entry in holes {
+                let id = entry["id"].as_str().unwrap();
+                let (x, y) = hole(id).pos(board);
+                let strip = hole(id).strip().label();
+                assert_eq!(*entry, json!({"id": id, "x": x, "y": y, "strip": strip}));
+                members.entry(strip).or_default().insert(id.to_string());
+            }
+            // A strip lists the holes that are on it.
+            for strip in layout["strips"].as_array().unwrap() {
+                let id = strip["id"].as_str().unwrap();
+                let listed = serde_json::from_value(strip["holes"].clone()).unwrap();
+                assert_eq!(members.remove(id), Some(listed), "{id}");
+            }
+            assert!(members.is_empty(), "no such strips: {members:?}");
+
+            // Around all of it are the first and the last column, and the rails
+            // at the top and the bottom.
+            layout
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| key != "holes" && key != "strips");
+            let expected = json!({
+                "board": name,
+                "cols": cols,
+                "rail_holes": rail_holes,
+                "rows": "ABCDEFGHIJ",
+                "extent": {"x_min": 0, "x_max": cols - 1, "y_min": 0, "y_max": 17},
+            });
+            assert_eq!(layout, expected);
+        }
     }
 
     #[test]

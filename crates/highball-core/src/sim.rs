@@ -1852,6 +1852,23 @@ mod tests {
     }
 
     #[test]
+    fn an_led_is_lit_only_between_a_1_and_a_0() {
+        let levels = [Some(Value::Zero), Some(Value::One), Some(Value::X), None];
+        for anode in levels {
+            for cathode in levels {
+                let mut sim = circuit(2, vec![led("LED1", 0, 1)]);
+                sim.drive_levels(&[("anode", 0, anode), ("cathode", 1, cathode)]);
+                let (lit, _) = sim.led("LED1").unwrap();
+                assert_eq!(
+                    lit,
+                    anode == Some(Value::One) && cathode == Some(Value::Zero),
+                    "anode {anode:?}, cathode {cathode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn weak_levels_pass_through_chains_but_not_through_driven_nets() {
         // VCC --R1-- n2 --R2-- n3 : both read weak 1.
         let mut sim = circuit(
@@ -1890,6 +1907,39 @@ mod tests {
         assert_eq!(diagnostics[0].severity, Severity::Warning);
         assert_eq!(diagnostics[0].parts, ["R1", "R2"]);
         assert_eq!(diagnostics[0].nets, ["n2"]);
+    }
+
+    #[test]
+    fn a_divider_takes_in_the_nets_between_its_resistors_and_no_others() {
+        // VCC --R1-- n2 --R2-- n3 --R3-- GND, and R4 pulls n4 up to the same
+        // rail. It makes no difference which way round a resistor is put in.
+        for turned in [false, true] {
+            let between = |id, a, b| {
+                if turned {
+                    resistor(id, b, a)
+                } else {
+                    resistor(id, a, b)
+                }
+            };
+            let sim = circuit(
+                5,
+                vec![
+                    power(VCC, GND),
+                    between("R1", VCC, 2),
+                    between("R2", 2, 3),
+                    between("R3", 3, GND),
+                    between("R4", VCC, 4),
+                ],
+            );
+            assert_eq!(sim.signal(2), Signal::weak(Value::X));
+            assert_eq!(sim.signal(3), Signal::weak(Value::X));
+            assert_eq!(sim.signal(4), Signal::weak(Value::One));
+            let diagnostics = sim.diagnostics();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].code, "divider");
+            assert_eq!(diagnostics[0].nets, ["n2", "n3"]);
+            assert_eq!(diagnostics[0].parts, ["R1", "R2", "R3"]);
+        }
     }
 
     #[test]
@@ -1964,6 +2014,43 @@ mod tests {
         );
         assert_eq!(sim.time(), 18 * NS);
         assert_eq!(sim.signal(4), Signal::strong(Value::One));
+    }
+
+    #[test]
+    fn each_output_has_a_delay_of_its_own() {
+        let spec = parse_spec_toml(
+            r#"
+            name = "BUF2"
+            package = "DIP-4"
+            pins = ["A", "NC", "SLOW", "FAST"]
+            delay_ns = 50
+
+            [[output]]
+            pin = "SLOW"
+            expr = "A"
+
+            [[output]]
+            pin = "FAST"
+            expr = "A"
+            delay_ns = 9
+            "#,
+        )
+        .unwrap();
+        let mut sim = circuit(
+            4,
+            vec![Element::Chip {
+                id: "U1".into(),
+                def: Arc::new(ChipDef::compile(spec).unwrap()),
+                nets: vec![0, 1, 2, 3],
+            }],
+        );
+        sim.add_probe("slow", "slow", 2);
+        sim.add_probe("fast", "fast", 3);
+        sim.drive_level("a", 0, Value::One);
+        sim.run_until(100 * NS, u64::MAX);
+        let high_from = |time: Time| [(0, Signal::Z), (time, Signal::strong(Value::One))];
+        assert_eq!(sim.probes()[0].changes, high_from(50 * NS));
+        assert_eq!(sim.probes()[1].changes, high_from(9 * NS));
     }
 
     #[test]
@@ -2111,6 +2198,121 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_come_most_severe_first() {
+        // In the order of the parts, the note that U1 has gates to spare
+        // would come before the warning that U2 has no power.
+        let mut sim = circuit(
+            29,
+            vec![
+                power(VCC, GND),
+                chip(
+                    "U1",
+                    "74HC00",
+                    vec![2, 3, 4, 5, 6, 7, GND, 8, 9, 10, 11, 12, 13, VCC],
+                ),
+                chip("U2", "74HC00", (14..28).collect()),
+            ],
+        );
+        sim.drive_level("a", 28, Value::One);
+        sim.drive_level("b", 28, Value::Zero);
+        let found: Vec<(Severity, &str)> = sim
+            .diagnostics()
+            .iter()
+            .map(|d| (d.severity, d.code))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (Severity::Error, "contention"),
+                (Severity::Warning, "unpowered"),
+                (Severity::Info, "unused_input"),
+            ]
+        );
+    }
+
+    /// Put a chip spec through its own test vectors, which say in a line or
+    /// two what a register does. Returns the ones that went wrong.
+    fn run_vectors(spec: &str) -> Vec<String> {
+        let spec = parse_spec_toml(spec).unwrap();
+        Arc::new(ChipDef::compile(spec).unwrap()).run_tests()
+    }
+
+    #[test]
+    fn an_enable_counts_as_it_was_before_the_clock_edge() {
+        let failures = run_vectors(
+            r#"
+            name = "DFFE"
+            package = "DIP-4"
+            pins = ["EN", "D", "CLK", "Q"]
+
+            [[register]]
+            name = "ff"
+            clock = "CLK"
+            next = "D"
+            enable = "EN"
+
+            [[output]]
+            pin = "Q"
+            expr = "ff"
+
+            [[test]]
+            inputs = ["EN", "D", "CLK"]
+            outputs = ["Q"]
+            vectors = [
+                "100 X", "101 0", # enabled: the edge loads D
+                "010 0", "111 0", # EN comes together with the edge: too late
+                "110 0", "011 1", # EN goes together with the edge: in time
+            ]
+            "#,
+        );
+        assert_eq!(failures, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_unknown_input_spoils_a_register_only_if_it_could_change_it() {
+        // A Z lets go of a pin, and what the chip reads there is anybody's
+        // guess.
+        let failures = run_vectors(
+            r#"
+            name = "DFF"
+            package = "DIP-6"
+            pins = ["CLR", "PRE", "D", "CLK", "NC", "Q"]
+
+            [[register]]
+            name = "ff"
+            clock = "CLK"
+            next = "D"
+            clear = "CLR"
+            preset = "PRE"
+
+            [[output]]
+            pin = "Q"
+            expr = "ff"
+
+            [[test]]
+            name = "the clock"
+            inputs = ["CLR", "PRE", "D", "CLK"]
+            outputs = ["Q"]
+            vectors = [
+                "1000 0", "0000 0", "000Z 0", # an edge would load a 0 over a 0
+                "1010 0", "0010 0", "001Z X", # an edge would load a 1
+                "101Z 0", "0011 X",           # high now: since when?
+            ]
+
+            [[test]]
+            name = "clear and preset"
+            inputs = ["CLR", "PRE", "D", "CLK"]
+            outputs = ["Q"]
+            vectors = [
+                "1000 0", "0000 0", "Z000 0", "0Z00 X",
+                "0100 1", "0000 1", "0Z00 1", "Z000 X",
+            ]
+            "#,
+        );
+        assert_eq!(failures, Vec::<String>::new());
+    }
+
+    #[test]
     fn clock_driver_toggles_on_schedule() {
         let mut sim = circuit(3, vec![]);
         sim.drive_clock("clk", 2, 10 * NS, 4 * NS);
@@ -2206,6 +2408,30 @@ mod tests {
     }
 
     #[test]
+    fn settle_has_an_event_budget_as_well() {
+        // While the button is held, the output of gate 1 is its own input 1B:
+        // a ring oscillator again, gated by 1A.
+        let mut sim = nand_circuit(vec![button("LOOP", 4, 3)]);
+        sim.set_switch("LOOP", true);
+        sim.drive_level("enable", 2, Value::Zero);
+        assert!(sim.settle(sim.time() + 100 * NS, 100).complete);
+
+        let start = sim.time();
+        sim.drive_level("enable", 2, Value::One);
+        let outcome = sim.settle(start + 1_000_000 * NS, 100);
+        assert_eq!(
+            outcome,
+            Outcome {
+                events: 100,
+                complete: false
+            }
+        );
+        // It stopped at the last of them, long before its deadline.
+        assert_eq!(sim.time(), start + 100 * 9 * NS);
+        assert!(sim.pending_outputs() > 0);
+    }
+
+    #[test]
     fn rebuild_keeps_time_state_and_attachments() {
         let mut sim = nand_circuit(vec![button("SW1", VCC, 3)]);
         sim.drive_level("a", 2, Value::One);
@@ -2254,6 +2480,50 @@ mod tests {
         );
         assert_eq!(sim.drivers().map(|(key, _)| key).collect::<Vec<_>>(), ["a"]);
         assert_eq!(sim.signal(14), Signal::Z);
+    }
+
+    #[test]
+    fn whatever_a_front_end_shows_counts_as_a_change() {
+        // All of this is to be seen on the board, though every net stays at
+        // the level that it has.
+        type Action = fn(&mut Sim);
+        let actions: [(&str, Action); 7] = [
+            ("a driver is clipped on", |sim| {
+                sim.drive_level("vcc", VCC, Value::One)
+            }),
+            ("a clock is clipped on, and starts low", |sim| {
+                sim.drive_clock("gnd", GND, 10 * NS, 5 * NS)
+            }),
+            ("several drivers are set at once", |sim| {
+                sim.drive_levels(&[("vcc", VCC, None), ("gnd", GND, Some(Value::Zero))])
+            }),
+            ("a driver is taken off", |sim| {
+                assert!(sim.remove_driver("gnd"))
+            }),
+            ("a button is pressed", |sim| {
+                assert!(sim.set_switch("SW1", true))
+            }),
+            ("a net is watched", |sim| {
+                assert!(sim.add_probe("n2", "n2", 2))
+            }),
+            ("a net is no longer watched", |sim| {
+                assert!(sim.remove_probe("n2"))
+            }),
+        ];
+        let mut sim = circuit(4, vec![power(VCC, GND), button("SW1", 2, 3)]);
+        let levels = |sim: &Sim| (0..4).map(|net| sim.signal(net)).collect::<Vec<_>>();
+        let before = levels(&sim);
+        for (what, action) in actions {
+            let count = sim.changes();
+            action(&mut sim);
+            assert_ne!(sim.changes(), count, "{what}");
+            assert_eq!(levels(&sim), before, "{what}");
+        }
+        // Time that merely passes does not count: a server tells its clients the
+        // time by itself, without sending them the whole state again.
+        let count = sim.changes();
+        sim.run_until(1000 * NS, u64::MAX);
+        assert_eq!(sim.changes(), count);
     }
 
     #[test]

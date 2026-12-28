@@ -226,8 +226,12 @@ pub fn device_tree(bootargs: &str, initrd: Option<(u64, u64)>, screen: (u32, u32
 
 #[cfg(test)]
 mod tests {
+    use highball_core::time::SEC;
+
     use super::*;
     use crate::fdt::tests::read;
+    use crate::fdt::{Node, Tree};
+    use crate::spike::TICK;
 
     #[test]
     fn the_device_tree_names_every_device_where_it_is() {
@@ -264,6 +268,155 @@ mod tests {
         );
     }
 
+    /// The device tree of a computer whose kernel was flashed without a
+    /// command line, to look things up in.
+    fn tree() -> Tree {
+        Tree::read(&device_tree(DEFAULT_BOOTARGS, None, (640, 480))).unwrap()
+    }
+
+    /// The numbers that a property is made of: none, if it is not there.
+    fn numbers(node: &Node, property: &str) -> Vec<u32> {
+        let cells = node.get(property).unwrap_or_default().chunks(4);
+        cells
+            .map(|cell| u32::from_be_bytes(cell.try_into().unwrap()))
+            .collect()
+    }
+
+    /// Every node there is inside this one, each with the node that it is in.
+    fn inside(node: &Node) -> Vec<(&Node, &Node)> {
+        let children = node.children.iter();
+        children
+            .flat_map(|child| [vec![(child, node)], inside(child)].concat())
+            .collect()
+    }
+
+    /// One of the things that are there more than once, if there are any.
+    fn twice<T: Ord>(mut things: Vec<T>) -> Option<T> {
+        things.sort();
+        let at = things.windows(2).position(|pair| pair[0] == pair[1])?;
+        Some(things.remove(at))
+    }
+
+    #[test]
+    fn the_device_tree_keeps_the_rules_that_hold_for_every_device_tree() {
+        // They are the Devicetree Specification's, and Spike, the firmware
+        // and the kernel each find their way about the tree by them.
+        let initrd = Some(initrd_range(0x1000));
+        let blob = device_tree(DEFAULT_BOOTARGS, initrd, (640, 480));
+        let root = Tree::read(&blob).unwrap().root;
+        let nodes = inside(&root);
+        for required in ["#address-cells", "#size-cells", "model", "compatible"] {
+            assert!(root.get(required).is_some(), "the root has no {required}");
+        }
+        // The console is a node named by its whole path, or by an alias for
+        // that. (After a colon there may be more, such as the speed to use.)
+        let console = root.at("chosen").unwrap().text("stdout-path").unwrap();
+        let console = console.split(':').next().unwrap();
+        let path = if console.starts_with('/') {
+            Some(console)
+        } else {
+            root.at("aliases").and_then(|aliases| aliases.text(console))
+        };
+        let node = path.and_then(|path| root.at(path));
+        assert!(node.is_some(), "there is no {console}");
+
+        // A name is there once among the properties of a node, and once
+        // among the nodes in it; and a handle is the handle of one node.
+        for node in nodes.iter().map(|(node, _)| *node).chain([&root]) {
+            let properties = node.properties.iter().map(|(name, _)| name);
+            assert_eq!(twice(properties.collect()), None, "in {:?}", node.name);
+            let children = node.children.iter().map(|child| &child.name);
+            assert_eq!(twice(children.collect()), None, "in {:?}", node.name);
+        }
+        let handles = nodes.iter().flat_map(|(node, _)| numbers(node, "phandle"));
+        assert_eq!(twice(handles.collect()), None, "among the handles");
+
+        for (node, parent) in nodes {
+            // A node that is somewhere is called by where: by the first of
+            // its addresses, each of which has a size to it. How many
+            // numbers they are made of is for the node around it to say.
+            let name = &node.name;
+            let called = name.split_once('@').map(|(_, address)| address);
+            let reg = numbers(node, "reg");
+            if reg.is_empty() {
+                assert_eq!(called, None, "{name} says nothing of where it is");
+                continue;
+            }
+            let cells = ["#address-cells", "#size-cells"];
+            let [address, size] = cells.map(|cells| numbers(parent, cells)[0] as usize);
+            assert_eq!(reg.len() % (address + size), 0, "{name} is at {reg:x?}");
+            let first = reg[..address].iter();
+            let first = first.fold(0, |high, &low| high << 32 | low as u64);
+            assert_eq!(called, Some(format!("{first:x}").as_str()));
+            // Further in than the root, it is an address of the processor's
+            // only if the node around it has `ranges`. (The address of a
+            // processor has no size: it is a number, and not in memory.)
+            let mapped = parent.name.is_empty() || parent.get("ranges").is_some();
+            assert!(mapped || size == 0, "there is no way to {name}");
+        }
+    }
+
+    #[test]
+    fn a_second_of_the_timer_is_a_second_of_the_board() {
+        // The kernel has no other clock than the ticks of the timer, and
+        // only the tree to tell it how many of them make a second.
+        let hertz = numbers(tree().root.at("cpus").unwrap(), "timebase-frequency");
+        assert_eq!(hertz, [(SEC / TICK) as u32]);
+    }
+
+    #[test]
+    fn the_interrupt_controller_is_said_to_have_every_interrupt_there_is() {
+        // Spike builds the controller by what the tree says of it, and an
+        // interrupt that is not in it reaches nobody. They count from one.
+        let tree = tree();
+        let soc = tree.root.at("soc").unwrap();
+        let plic = soc.child("plic@c000000").unwrap();
+        let there = 1..=numbers(plic, "riscv,ndev")[0];
+        let wired: Vec<u32> = soc
+            .children
+            .iter()
+            .filter(|device| numbers(device, "interrupt-parent") == numbers(plic, "phandle"))
+            .flat_map(|device| numbers(device, "interrupts"))
+            .collect();
+        // The serial port's, and one for each pin, at the least.
+        assert!(wired.len() > COMPUTER_GPIOS, "{wired:?}");
+        for interrupt in wired {
+            assert!(
+                there.contains(&interrupt),
+                "{interrupt} is not in {there:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_kernel_is_told_that_a_pixel_has_red_in_its_lowest_byte() {
+        // The format of a simple frame buffer names the parts of a pixel
+        // from the top down, each with its number of bits. A pixel is
+        // 0x00BBGGRR, by the memory map in docs/computers.md.
+        let tree = tree();
+        let screen = tree.root.at("soc/framebuffer@50000000").unwrap();
+        let from_the_top = screen.text("format").unwrap();
+        let from_the_top: Vec<char> = from_the_top.chars().filter(|c| *c != '8').collect();
+        assert_eq!(from_the_top, ['x', 'b', 'g', 'r']);
+    }
+
+    #[test]
+    fn a_kernel_without_a_command_line_has_its_console_on_the_serial_port() {
+        // Linux prints on every console that it is told of. The last one is
+        // the one its programs get, and what is typed is typed there.
+        let tree = tree();
+        let bootargs = tree.root.at("chosen").unwrap().text("bootargs").unwrap();
+        let consoles: Vec<&str> = bootargs
+            .split(' ')
+            .filter_map(|word| word.strip_prefix("console="))
+            .collect();
+        assert!(
+            consoles.contains(&"tty0"),
+            "nothing on the screen: {bootargs}"
+        );
+        assert_eq!(consoles.last(), Some(&"ttyS0"), "{bootargs}");
+    }
+
     #[test]
     fn what_does_not_fit_in_memory_is_refused() {
         const MIB: u64 = 1 << 20;
@@ -296,5 +449,26 @@ mod tests {
             refused(None, Some(0)),
             "the initial file system is an empty file"
         );
+    }
+
+    #[test]
+    fn a_kernel_and_a_file_system_fill_memory_to_the_byte() {
+        const MIB: u64 = 1 << 20;
+        // Spike puts a kernel 2 MiB up, and leaves out one that comes to
+        // the very end of memory.
+        let room = (RAM_MIB - 2) * MIB;
+        assert_eq!(fit(Some(room - 1), None), Ok(None));
+        assert!(fit(Some(room), None).is_err());
+
+        // A file system ends a page below the top, and may begin right
+        // where the kernel ends, but not a byte before that.
+        let room = room - 0x1000;
+        for kernel in [3 * MIB, 100 * MIB, room - 1] {
+            let end = RAM_BASE + 2 * MIB + kernel;
+            let (start, _) = fit(Some(kernel), Some(room - kernel)).unwrap().unwrap();
+            assert_eq!(start, end);
+            let refused = fit(Some(kernel), Some(room - kernel + 1)).unwrap_err();
+            assert!(refused.contains("with the kernel"), "{refused}");
+        }
     }
 }

@@ -1,15 +1,18 @@
 """The Python API, in-process: the same scenario the Rust tests run, but
 driven the way a script or an agent would drive it."""
 
+import concurrent.futures
 import doctest
 import json
 import os
 import pathlib
 import random
 import runpy
+import socket
 import subprocess
 import sys
 import time
+import zlib
 
 import pytest
 
@@ -369,6 +372,13 @@ def test_save_and_load_files(demo, tmp_path):
     assert other.netlist() == demo.netlist()
 
 
+def test_a_saved_file_has_a_line_for_every_part(demo, tmp_path):
+    path = tmp_path / "board.json"
+    parts = demo.save(path)["parts"]
+    lines = [line.strip(" ,") for line in path.read_text().splitlines()]
+    assert [json.loads(line) for line in lines if line.startswith('{"id"')] == parts
+
+
 def test_the_checked_in_example_project_is_current(demo):
     saved = json.loads(machines.project("nand_led").read_text())
     assert saved == demo.save(), "re-run: nand_led.py --save examples/nand_led/nand_led.json"
@@ -388,6 +398,22 @@ def test_editing(demo):
     with pytest.raises(hb.HighballError):
         demo.part("W7")
     assert demo.place("led", anode="A1", cathode="A2", id="POWER_LED") == "POWER_LED"
+
+
+def test_either_end_of_a_wire_can_be_moved():
+    s = hb.Session()
+    s.wire("A1", "A9", "blue")
+    s.update("W1", from_="B1")  # without the underscore it is a word of Python's own
+    s.update("W1", to="B9")
+    assert s.save()["parts"] == [{"id": "W1", "kind": "wire", "from": "B1", "to": "B9", "color": "blue"}]
+
+
+def test_a_part_is_found_however_its_id_is_written():
+    s = hb.Session()
+    s.place("led", id="Status", anode="A1", cathode="A2")
+    for id in ("Status", "status", "STATUS"):
+        s.update(id, color="green")  # the commands do not mind, so looking at the part should not either
+        assert s.part(id)["id"] == "Status" and not s.lit(id)
 
 
 def test_dry_runs_check_without_changing_anything(demo):
@@ -429,6 +455,14 @@ def test_custom_chip_from_a_toml_file(tmp_path):
     assert 'vector 2 ("01 0"): Y is 1, expected 0' in rejected.value.message
 
 
+def test_a_spec_that_leaves_things_out_is_refused_whatever_its_length():
+    # A single line could be the name of a file, but there is none of that name.
+    for text in ('name = "MYAND"', 'name = "MYAND"\npackage = "DIP-8"\n'):
+        with pytest.raises(hb.HighballError) as rejected:
+            hb.Session().define_chip(text)
+        assert rejected.value.code == "bad_spec"
+
+
 def test_waveforms(demo, tmp_path):
     assert demo.watch("U1.1Y", "y") == "y"
     demo.drive("U1.1B", 1)
@@ -451,6 +485,16 @@ def test_waveforms(demo, tmp_path):
     assert (driver["kind"], driver["period"], driver["high"]) == ("clock", "40ns", "10ns")
     demo.reset()
     assert demo.time == "0s" and demo.state()["drivers"] == []
+
+
+def test_a_waveform_file_holds_the_last_recording_and_no_more(demo, tmp_path):
+    path = tmp_path / "trace.vcd"
+    demo.watch("U1.1Y")
+    demo.step("10ns")
+    demo.vcd(path)
+    demo.reset()  # what is written next is shorter
+    text = demo.vcd(path)
+    assert path.read_text() == text
 
 
 def test_oscillation_raises():
@@ -492,6 +536,30 @@ def test_clock_controls_need_a_server(demo):
         with pytest.raises(hb.HighballError) as rejected:
             call()
         assert rejected.value.code == "not_attached"
+
+
+def test_attach_takes_the_address_as_the_browser_does(serve):
+    s = hb.attach(serve() + "/")  # `highball serve` prints it like this for the browser
+    assert s.place("led", anode="A1", cathode="A2") == "LED1"
+
+
+def test_attach_fails_at_once_if_no_server_is_running():
+    with socket.socket() as held:  # a port that is ours, so that nothing else can listen there
+        held.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{held.getsockname()[1]}"
+        with pytest.raises(ConnectionError) as failed:
+            hb.attach(url)
+    assert url in str(failed.value)
+
+
+def test_attach_gives_up_on_a_server_that_never_answers():
+    # It lets anyone connect and says nothing. (Closing it at the end lets go
+    # of a caller that is still waiting.)
+    with concurrent.futures.ThreadPoolExecutor() as pool, socket.create_server(("127.0.0.1", 0)) as mute:
+        attaching = pool.submit(hb.attach, f"http://127.0.0.1:{mute.getsockname()[1]}", timeout=0.1)
+        done, _ = concurrent.futures.wait([attaching], timeout=10)
+        assert done, "attach() should have given up long ago"
+    assert isinstance(attaching.exception(), (ConnectionError, TimeoutError))
 
 
 def test_docstring_examples():
@@ -631,6 +699,26 @@ def test_the_picture_on_a_screen_can_be_saved(tmp_path):
     assert rows[1:4] == bytes([255, 255, 255]) and rows[1 + 120 * 3 : 4 + 120 * 3] == bytes([255, 255, 0])
 
 
+def test_a_picture_is_a_png_file_down_to_its_checksums():
+    red, green, blue, white, gray, black = "ff0000", "00ff00", "0000ff", "ffffff", "808080", "000000"
+    rgba = bytes.fromhex("ff".join([red, green, blue, white, gray, black]) + "ff")
+    data = hb.Picture(3, 2, rgba, "CPU1", "0").png()
+    # A signature, and then chunks: a length, a type, that much data, and a
+    # checksum of the type and the data. A viewer refuses a file in which
+    # one of them is wrong.
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    rest, chunks = data[8:], []
+    while rest:
+        end = 8 + int.from_bytes(rest[:4], "big")
+        assert int.from_bytes(rest[end : end + 4], "big") == zlib.crc32(rest[4:end]), rest[4:8]
+        chunks.append((rest[4:8], rest[8:end]))
+        rest = rest[end + 4 :]
+    assert [kind for kind, _ in chunks] == [b"IHDR", b"IDAT", b"IEND"]
+    # Three by two pixels, eight bits each of red, green and blue; every row behind a 0, for "not filtered".
+    assert chunks[0][1] == bytes.fromhex("00000003 00000002 08 02 00 00 00")
+    assert zlib.decompress(chunks[1][1]) == bytes.fromhex("00" + red + green + blue + "00" + white + gray + black)
+
+
 @machines.needs_spike
 def test_typing_at_a_computer():
     s = computer("shell.elf")
@@ -683,6 +771,16 @@ def test_typing_at_a_computer():
     with pytest.raises(hb.HighballError) as refused:
         s.type("LED1", "on\r")
     assert refused.value.code == "bad_target"
+
+
+@machines.needs_spike
+def test_expect_reads_on_however_the_id_is_written():
+    s = computer("shell.elf")
+    s.expect("cpu1", "> ", within="5ms", every="100us")
+    for id, command, answer in (("CPU1", "on 0", "GP0 drives 1"), ("cpu1", "off 0", "GP0 drives 0")):
+        s.type(id, f"{command}\r")
+        # The prompt after the command, not the one before it: the command is done.
+        assert s.expect(id, "> ", within="5ms", every="100us").endswith(f"> {command}\n{answer}\n> ")
 
 
 @machines.needs_spike
@@ -845,6 +943,96 @@ def test_a_project_is_saved_where_it_lives_or_as_a_copy_for_elsewhere(tmp_path, 
         state = loaded.part("CPU1")["state"]
         assert "was not found" not in (state.get("message") or ""), state
         assert state["status"] != "failed" or machines.missing() is not None
+
+
+def test_a_copy_saved_under_a_bare_name_names_the_firmware_from_there(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "examples" / "firmware").mkdir(parents=True)
+    (tmp_path / "examples" / "firmware" / "blink.elf").touch()  # it has to be there, but is never run
+    s = computer()
+    s.flash("CPU1", "firmware/blink.elf")
+    s.save("examples/board.json")  # here it lives from now on,
+    s.save("copy.json")  # and this is a copy one directory up
+    copy = json.loads((tmp_path / "copy.json").read_text())
+    computers = [part for part in copy["parts"] if part["kind"] == "computer"]
+    assert [part["firmware"] for part in computers] == [{"elf": "examples/firmware/blink.elf"}]
+
+
+@pytest.fixture
+def started_from(workshop, tmp_path, monkeypatch):
+    """Tells which of several files of the same name a computer is started with.
+
+    There is a firmware/prog.elf in each of three directories: "home", "here"
+    and "extra". `started_from(s)` starts the computer of a session, and says
+    from which of them. The Spike here only tells what it was called with,
+    and that gets into the message of a computer that does not start.
+    """
+    program(workshop.spike, 'echo "called with $*" >&2', "exit 1")
+    monkeypatch.delenv("HIGHBALL_FIRMWARE", raising=False)
+    files = {name: tmp_path / name / "firmware" / "prog.elf" for name in ("home", "here", "extra")}
+    for file in files.values():
+        file.parent.mkdir(parents=True)
+        file.touch()
+
+    def started_from(s: hb.Session) -> list[str]:
+        s.reset()
+        s.step("1us")
+        _, _, arguments = s.part("CPU1")["state"]["message"].partition("called with ")
+        return [name for name, file in files.items() if str(file) in arguments]
+
+    return started_from
+
+
+def test_a_project_lives_beside_its_file_wherever_the_script_goes(started_from, serve, tmp_path, monkeypatch):
+    home, here = tmp_path / "home", tmp_path / "here"
+
+    def flashed() -> hb.Session:
+        s = computer()
+        s.flash("CPU1", "firmware/prog.elf")
+        return s
+
+    (home / "board.json").write_text(json.dumps(flashed().save()))
+    for start, file in [
+        (tmp_path, "home/board.json"),
+        (home, "board.json"),
+        (here, pathlib.Path("..", "home", "board.json")),
+        (here, home / "board.json"),
+    ]:
+        monkeypatch.chdir(start)
+        loaded, saved, told = hb.load(file), flashed(), flashed()
+        saved.save(file)
+        told.set_dir(pathlib.Path(file).parent)
+        served = hb.attach(serve(file, "--paused"))
+        # The script goes on somewhere else, and leaves a copy there. The
+        # project stays where it is.
+        monkeypatch.chdir(here)
+        for how, s in {"loaded": loaded, "saved": saved, "told": told, "served": served}.items():
+            s.save("copy.json")
+            assert started_from(s) == ["home"], (how, file)
+
+    # It does not move to the place of a project that is refused either. Once
+    # its place is forgotten, that is wherever the script is.
+    s = hb.load(home / "board.json")
+    (here / "refused.json").write_text('{"schema_version": 1, "board": "round", "parts": []}')
+    with pytest.raises(hb.HighballError):
+        s.load("refused.json")
+    assert started_from(s) == ["home"]
+    s.set_dir(None)
+    monkeypatch.chdir(tmp_path / "extra")
+    assert started_from(s) == ["extra"]
+
+
+def test_firmware_is_looked_for_beside_the_project_then_here_then_where_the_variable_says(
+    started_from, tmp_path, monkeypatch
+):
+    s = computer()
+    s.flash("CPU1", "firmware/prog.elf")
+    s.set_dir(tmp_path / "home")
+    monkeypatch.chdir(tmp_path / "here")
+    monkeypatch.setenv("HIGHBALL_FIRMWARE", str(tmp_path / "extra"))
+    for name in ("home", "here", "extra"):
+        assert started_from(s) == [name]
+        (tmp_path / name / "firmware" / "prog.elf").unlink()
 
 
 def raspberry_pi(firmware: dict | None = None) -> hb.Session:
@@ -1027,6 +1215,287 @@ def test_a_spike_of_the_users_own_is_used_in_preference(tmp_path):
     assert called.read_text() == "called\n"
     # The piece that joins Spike to the board was built for that Spike, where it was told to keep it.
     assert [path.suffix for path in sorted((tmp_path / "cache").iterdir())] == [".cc", ".so"]
+
+
+@pytest.mark.parametrize(
+    "variable, part, board",
+    [
+        ("HIGHBALL_SPIKE", "CPU1", lambda: computer("hello.elf")),
+        ("HIGHBALL_QEMU", "PI1", lambda: raspberry_pi({"elf": "firmware/pi/blink.elf"})),
+    ],
+    ids=["spike", "qemu"],
+)
+def test_a_variable_set_to_nothing_names_no_simulator(monkeypatch, variable, part, board):
+    # `HIGHBALL_SPIKE= highball serve` is how to do without one's own for once.
+    def state() -> dict:
+        s = board()
+        s.step("1ms")
+        return s.part(part)["state"]
+
+    monkeypatch.delenv(variable, raising=False)
+    not_set = state()
+    monkeypatch.setenv(variable, "")
+    assert state() == not_set
+
+
+@machines.needs_spike
+def test_a_computer_runs_where_there_is_no_runtime_directory(tmp_path, monkeypatch):
+    # The directory goes when its user logs out, and a server that was left
+    # running has the variable still. The one for temporary files will do.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "gone"))
+    s = computer("hello.elf")
+    s.step("1ms")
+    assert s.part("CPU1")["state"]["message"] == "its program has ended"
+    assert s.console("CPU1") == "hello from the breadboard\n"
+
+
+def program(path: pathlib.Path, *lines: str) -> pathlib.Path:
+    """A shell script, in the place of a real program."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.statvfs(path.parent).f_flag & os.ST_NOEXEC:
+        pytest.skip(f"no program can be run from {path.parent}")
+    path.write_text("\n".join(["#!/bin/sh", *lines, ""]))
+    path.chmod(0o755)
+    return path
+
+
+class Workshop:
+    """A Spike and a C++ compiler that only look like it, to see what is done around them.
+
+    Before a computer first runs, the piece that joins Spike to the board is
+    compiled: the plugin. This compiler makes an empty file of it, which its
+    group may write to, and keeps what it was called with. The Spike ends as
+    soon as it is started, so no computer gets any further than that.
+    """
+
+    def __init__(self, directory: pathlib.Path):
+        self.spike = program(directory / "prefix" / "bin" / "spike", "exit 1")
+        self.include = directory / "prefix" / "include"
+        (self.include / "riscv").mkdir(parents=True)
+        (self.include / "riscv" / "abstract_device.h").touch()
+        self.cache = directory / "cache"
+        self.calls = directory / "calls"
+        self.calls.touch()
+        self.compiler = program(
+            directory / "c++",
+            f'echo "$*" >> "{self.calls}"',
+            'while [ "$1" != -o ]; do shift || exit; done',
+            ': > "$2" && chmod 775 "$2"',
+        )
+
+    def compiled(self) -> list[str]:
+        """What the compiler was called with, a line for every time."""
+        return self.calls.read_text().splitlines()
+
+    def start(self, elf: str | pathlib.Path = "hello.elf") -> dict:
+        """The state of a computer that was to start in this Spike."""
+        s = computer(elf)
+        s.step("1us")
+        return s.part("CPU1")["state"]
+
+
+@pytest.fixture
+def workshop(tmp_path, monkeypatch) -> Workshop:
+    workshop = Workshop(tmp_path)
+    monkeypatch.setenv("HIGHBALL_SPIKE", str(workshop.spike))
+    monkeypatch.delenv("HIGHBALL_SPIKE_INCLUDE", raising=False)
+    monkeypatch.setenv("HIGHBALL_CACHE", str(workshop.cache))
+    monkeypatch.setenv("CXX", str(workshop.compiler))
+    return workshop
+
+
+@pytest.mark.parametrize(
+    "environment, place",
+    [
+        ({"HIGHBALL_CACHE": "own", "XDG_CACHE_HOME": "xdg", "HOME": "home"}, "own"),
+        ({"XDG_CACHE_HOME": "xdg", "HOME": "home"}, "xdg/highball"),
+        ({"HOME": "home"}, "home/.cache/highball"),
+        # Set to nothing is as good as not set.
+        ({"HIGHBALL_CACHE": "", "XDG_CACHE_HOME": "", "HOME": "home"}, "home/.cache/highball"),
+        # A service or a container may have no home. What one process keeps
+        # is still there for the next one of the same user.
+        ({"HOME": "", "TMPDIR": "tmp"}, f"tmp/highball-cache-{os.geteuid()}"),
+    ],
+    ids=["said", "xdg", "home", "empty", "homeless"],
+)
+def test_the_plugin_is_kept_where_the_environment_says(workshop, tmp_path, monkeypatch, environment, place):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tmp").mkdir()
+    for variable in ("HIGHBALL_CACHE", "XDG_CACHE_HOME", "HOME"):
+        monkeypatch.delenv(variable, raising=False)
+    for variable, value in environment.items():
+        monkeypatch.setenv(variable, str(tmp_path / value) if value else "")
+    workshop.start()
+    assert [plugin.parent for plugin in tmp_path.rglob("*.so")] == [tmp_path / place]
+
+
+def test_the_plugin_is_compiled_once_for_each_spike(workshop):
+    workshop.start()
+    workshop.start()
+    assert len(workshop.compiled()) == 1
+    # Another Spike, built since and put where the first one was.
+    program(workshop.spike, "# This one is newer.", "exit 1")
+    workshop.start()
+    workshop.start()
+    assert len(workshop.compiled()) == 2
+
+
+def test_a_plugin_that_others_can_have_changed_is_compiled_again(workshop):
+    # It is code, and run as the user: so it has to be the user's own.
+    workshop.start()
+    [plugin] = workshop.cache.glob("*.so")
+    plugin.write_text("somebody else's")
+    plugin.chmod(0o775)
+    workshop.start()
+    assert len(workshop.compiled()) == 2 and plugin.read_text() == ""
+
+
+@pytest.mark.skipif(os.stat("/").st_uid == os.geteuid(), reason="/ is the user's own (root's, or in a container)")
+def test_no_plugin_is_kept_in_a_directory_of_somebody_elses(workshop, monkeypatch):
+    monkeypatch.setenv("HIGHBALL_CACHE", "/")
+    state = workshop.start()
+    assert state["status"] == "failed" and "belongs to another user" in state["message"]
+    assert workshop.compiled() == []
+
+
+def test_the_headers_are_next_to_the_spike_that_a_link_leads_to(workshop, tmp_path, monkeypatch):
+    # As package managers do it: a directory for all of Spike, and a link to
+    # the program from where programs are.
+    link = tmp_path / "bin" / "spike"
+    link.parent.mkdir()
+    link.symlink_to("../prefix/bin/spike")
+    monkeypatch.setenv("HIGHBALL_SPIKE", str(link))
+    state = workshop.start()
+    assert "headers were not found" not in state["message"]
+    assert str(workshop.include.resolve()) in workshop.compiled()[0]
+
+
+@pytest.fixture
+def runtime(tmp_path_factory, monkeypatch) -> pathlib.Path:
+    """An empty directory for what computers keep in files while they run.
+
+    Not in tmp_path, whose own name is long: one of those files is a socket,
+    and the path to a socket has to be shorter than 108 characters.
+    """
+    directory = tmp_path_factory.mktemp("run")
+    if "," in str(directory):
+        pytest.skip(f"a simulator takes its options apart at commas, and there is one in {directory}")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(directory))
+    return directory
+
+
+@pytest.mark.parametrize(
+    "spike, elf, why",
+    [
+        # Spike takes its options apart at commas.
+        ("exit 1", "a,b.elf", "a,b.elf: its name has a comma in it"),
+        # With what it said itself, if it said anything.
+        ("exit 1", "hello.elf", "Spike would not start (exit status: 1)"),
+        ("echo 'no such option' >&2; exit 1", "hello.elf", "Spike would not start (exit status: 1):\nno such option"),
+        # However it ends, no computer runs in it.
+        ("exit 0", "hello.elf", "Spike would not start (exit status: 0)"),
+        ("kill -KILL $$", "hello.elf", "Spike would not start (signal: 9"),
+    ],
+    ids=["comma", "silent", "outspoken", "satisfied", "killed"],
+)
+def test_a_computer_that_does_not_start_says_why_and_leaves_no_files(workshop, runtime, tmp_path, spike, elf, why):
+    program(workshop.spike, spike)
+    (tmp_path / elf).write_bytes((machines.FIRMWARE / "hello.elf").read_bytes())
+    state = workshop.start(tmp_path / elf)
+    assert state["status"] == "failed" and why in state["message"]
+    assert list(runtime.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "qemu, firmware, why",
+    [
+        ("exit 1", {"kernel": "blink.elf", "dtb": "blink.c"}, "blink.c is not a device tree to start a Pi with"),
+        ("exit 1", {"elf": "blink.elf"}, "QEMU would not start (exit status: 1)"),
+        ("exit 0", {"elf": "blink.elf"}, "QEMU would not start (exit status: 0)"),
+        # What a QEMU as it is released says to highball's bridge.
+        (
+            "echo \"'highball-bridge' is not a valid device model name\" >&2; exit 1",
+            {"elf": "blink.elf"},
+            "third-party/build-qemu.sh",
+        ),
+    ],
+    ids=["tree", "silent", "satisfied", "released"],
+)
+def test_a_raspberry_pi_that_does_not_start_says_why_and_leaves_no_files(
+    runtime, tmp_path, monkeypatch, qemu, firmware, why
+):
+    monkeypatch.setenv("HIGHBALL_QEMU", str(program(tmp_path / "qemu", qemu)))
+    s = raspberry_pi({field: f"firmware/pi/{name}" for field, name in firmware.items()})
+    s.step("1us")
+    state = s.part("PI1")["state"]
+    assert state["status"] == "failed" and why in state["message"]
+    assert list(runtime.iterdir()) == []
+
+
+# As much of a QEMU as it takes: it makes a file for the console, finds the
+# board, and says that it has run as far as it was told to. But its bridge is
+# of version 1, which is older than this highball.
+OLDER_QEMU = r"""
+import re, socket, sys
+
+options = "\n".join(sys.argv)
+open(re.search("path=([^\n,]+)", options)[1], "w").close()
+board = socket.socket(socket.AF_UNIX)
+board.connect(re.search("socket=([^\n,]+)", options)[1])
+board.sendall(b"hello 1 5000\nt 0 16\n")
+for line in board.makefile():
+    board.sendall(f"t {line.split()[1]} 16\n".encode())
+"""
+
+
+def test_a_qemu_with_the_bridge_of_an_older_highball_is_refused(runtime, tmp_path, monkeypatch):
+    (tmp_path / "qemu.py").write_text(OLDER_QEMU)
+    qemu = program(tmp_path / "qemu", f'exec "{sys.executable}" "{tmp_path}/qemu.py" "$@"')
+    monkeypatch.setenv("HIGHBALL_QEMU", str(qemu))
+    s = raspberry_pi({"elf": "firmware/pi/blink.elf"})
+    s.step("1us")
+    state = s.part("PI1")["state"]
+    assert state["status"] == "failed" and "build it again with third-party/build-qemu.sh" in state["message"]
+
+
+# Either simulator, up to where it has found the board. There it gives up, as
+# the plugin in Spike does where it may not confine the program: it says why
+# and hangs up. A greeting may have come before that.
+QUITTER = r"""
+import re, socket, sys
+
+greeting, options = sys.argv[1], "\n".join(sys.argv[2:])
+for console in re.findall("path=([^\n,]+)", options):  # QEMU makes this file, and Spike is given one
+    open(console, "w").close()
+print("starting", "cannot confine the simulator", sep="\n", file=sys.stderr, flush=True)
+board = socket.socket(socket.AF_UNIX)
+board.connect(re.search("(?:highball_gpio,|socket=)([^\n,]+)", options)[1])
+board.sendall(greeting.encode())
+board.shutdown(socket.SHUT_WR)
+board.recv(1)  # until the board has hung up as well
+"""
+
+
+@pytest.mark.parametrize(
+    "part, board, greeting",
+    [
+        ("CPU1", lambda: computer("hello.elf"), ""),
+        ("PI1", lambda: raspberry_pi({"elf": "firmware/pi/blink.elf"}), ""),
+        ("PI1", lambda: raspberry_pi({"elf": "firmware/pi/blink.elf"}), "hello 2 5000\n"),
+    ],
+    ids=["spike", "qemu", "qemu-after-its-greeting"],
+)
+def test_a_simulator_that_gives_up_as_it_starts_is_quoted_and_leaves_no_files(
+    workshop, runtime, tmp_path, monkeypatch, part, board, greeting
+):
+    (tmp_path / "quitter.py").write_text(QUITTER)
+    program(workshop.spike, f'exec "{sys.executable}" "{tmp_path}/quitter.py" "{greeting}" "$@"')
+    monkeypatch.setenv("HIGHBALL_QEMU", str(workshop.spike))  # it will do for either
+    s = board()
+    s.step("1us")
+    state = s.part(part)["state"]
+    assert state["status"] == "failed" and "cannot confine the simulator" in state["message"]
+    assert list(runtime.iterdir()) == []
 
 
 @pytest.mark.parametrize("printed, shown", console_text.CASES)

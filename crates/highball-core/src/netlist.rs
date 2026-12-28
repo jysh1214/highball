@@ -405,6 +405,28 @@ mod tests {
     }
 
     #[test]
+    fn a_raspberry_pi_brings_supply_nets_and_numbered_pins() {
+        let (_, netlist) = compile(json!([{"id": "PI1", "kind": "raspberry_pi", "at": "G5"}]));
+        let Element::Computer { kind, pins, .. } = &netlist.elements[0] else {
+            panic!()
+        };
+        for (i, name) in kind.pins().iter().enumerate() {
+            let net = &netlist.nets[pins[i]];
+            // There are several nets of each kind, told apart by a number.
+            let expected = if name.starts_with("3V3") || name.starts_with("5V") {
+                "VCC"
+            } else if name.starts_with("GND") {
+                "GND"
+            } else {
+                "N"
+            };
+            let base = net.name.trim_end_matches(|c: char| c.is_ascii_digit());
+            assert_eq!(base, expected, "the net of {name}");
+            assert_eq!(net.pins[0].label(), format!("PI1.{} ({name})", i + 1));
+        }
+    }
+
+    #[test]
     fn chip_pins_map_to_nets_in_pin_order() {
         let (project, netlist) =
             compile(json!([{"id": "U1", "kind": "chip", "chip": "74HC00", "at": "F5"}]));

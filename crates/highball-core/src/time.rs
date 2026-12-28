@@ -171,6 +171,16 @@ mod tests {
     }
 
     #[test]
+    fn microseconds_are_written_with_a_u_or_either_mu() {
+        // The micro sign and the Greek letter look the same, and which of
+        // the two a keyboard gives is up to the keyboard.
+        for unit in ["us", "\u{b5}s", "\u{3bc}s"] {
+            let time = parse_time(&format!("5{unit}"));
+            assert_eq!(time.unwrap(), 5 * US, "{}", unit.escape_unicode());
+        }
+    }
+
+    #[test]
     fn rejects_bad_times() {
         for bad in ["20", "ns", "-1ns", "1 parsec", "", "1e400s"] {
             assert_eq!(parse_time(bad).unwrap_err().code, "bad_time", "{bad:?}");
@@ -184,6 +194,22 @@ mod tests {
         assert_eq!(parse_frequency("2Hz").unwrap(), SEC / 2);
         assert!(parse_frequency("0Hz").is_err());
         assert!(parse_frequency("5").is_err());
+    }
+
+    #[test]
+    fn each_unit_of_frequency_has_its_period() {
+        for (text, period) in [("1Hz", SEC), ("1kHz", MS), ("1MHz", US), ("1GHz", NS)] {
+            assert_eq!(parse_frequency(text).unwrap(), period, "{text}");
+        }
+    }
+
+    #[test]
+    fn times_are_rounded_to_the_nearest_picosecond() {
+        // Two thirds of a microsecond, and one third.
+        assert_eq!(parse_frequency("1.5MHz").unwrap(), 666_667);
+        assert_eq!(parse_frequency("3MHz").unwrap(), 333_333);
+        // In binary, a thousand times 1.001 comes out just below 1001.
+        assert_eq!(parse_time("1.001ns").unwrap(), 1_001);
     }
 
     #[test]
@@ -211,5 +237,16 @@ mod tests {
         assert!(serde_json::from_str::<Dur>("-1").is_err());
         assert!(serde_json::from_str::<Dur>("\"fast\"").is_err());
         assert_eq!(serde_json::to_string(&Dur(1_500)).unwrap(), "\"1.5ns\"");
+    }
+
+    #[test]
+    fn a_duration_beyond_the_end_of_time_is_refused() {
+        // The number is in nanoseconds, and time is counted in picoseconds:
+        // 64 bits of those are enough for about 213 days.
+        const DAY: u64 = 24 * 60 * 60 * (SEC / NS);
+        let d: Dur = serde_json::from_str(&(200 * DAY).to_string()).unwrap();
+        assert_eq!(d.0, 200 * DAY * NS);
+        let error = serde_json::from_str::<Dur>(&(220 * DAY).to_string()).unwrap_err();
+        assert!(error.to_string().contains("out of range"), "{error}");
     }
 }

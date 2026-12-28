@@ -723,6 +723,44 @@ mod tests {
         (input, names)
     }
 
+    /// One arrangement with its nets routed: what `generate` makes several
+    /// of, to choose from.
+    fn arrangement(input: &Input, gap: i32, seed: u64) -> Layout {
+        let placed = place::place(input, gap, seed);
+        let (problem, who) = problem(input, &placed);
+        let routing = route::route(&problem);
+        assemble(placed, &problem, &who, routing)
+    }
+
+    /// More wiring than there is room for with the parts right beside each
+    /// other. In each of two rows of sixteen pins, the first eight are joined
+    /// to the other eight, so that fourteen connections have to get past the
+    /// pins in the middle. The board is nine cells across then, and of the
+    /// eight points of the grid in line with those pins, six are free: on two
+    /// layers, there is room for twelve.
+    fn crowded() -> Input {
+        let row = |index: usize| Part {
+            id: format!("J{}", index + 1),
+            kind: "test",
+            footprint: Footprint::Header { pins: 16 },
+            pads: (0..16)
+                .map(|pin| Pad {
+                    name: (pin + 1).to_string(),
+                    net: Some(8 * index + pin % 8),
+                })
+                .collect(),
+        };
+        Input {
+            parts: vec![row(0), row(1)],
+            nets: (0..16)
+                .map(|net| Net {
+                    pads: vec![(net / 8, net % 8), (net / 8, net % 8 + 8)],
+                    power: false,
+                })
+                .collect(),
+        }
+    }
+
     /// Whether the copper joins every net's pads and keeps the nets apart,
     /// judged on the half-cell lattice the tracks are drawn on.
     fn sound(input: &Input, layout: &Layout) -> std::result::Result<(), String> {
@@ -857,10 +895,88 @@ mod tests {
     }
 
     #[test]
+    fn every_kind_of_part_gets_its_footprint() {
+        let project: Project = serde_json::from_value(json!({
+            "board": "full",
+            "parts": [
+                {"id": "PI1", "kind": "raspberry_pi", "at": "G1"},
+                {"id": "CPU1", "kind": "computer", "at": "G21"},
+                {"id": "DS1", "kind": "seven_segment", "at": "G31"},
+                {"id": "U1", "kind": "chip", "chip": "74LS48", "at": "F36"},
+                {"id": "U2", "kind": "chip", "chip": "WIDE", "at": "G44"},
+                {"id": "SCR1", "kind": "screen", "at": "A56"},
+                {"id": "R1", "kind": "resistor", "a": "A59", "b": "J59"},
+                {"id": "LED1", "kind": "led", "anode": "A60", "cathode": "J60"},
+                {"id": "SW1", "kind": "button", "a": "A61", "b": "J61"},
+                {"id": "SW2", "kind": "switch", "a": "A62", "b": "J62"},
+                {"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1"},
+            ],
+            "chips": {"WIDE": {"name": "WIDE", "package": "DIP-24W", "pins": vec!["NC"; 24]}},
+        }))
+        .unwrap();
+        let library = Library::from_specs(&project.chips).unwrap();
+        project.validate(&library).unwrap();
+        let netlist = Netlist::compile(&project, &library).unwrap();
+        let (input, _) = Input::from_project(&project, &library, &netlist).unwrap();
+        let board = arrangement(&input, 0, 0).to_json(&input, &[]);
+
+        // The name of each footprint, and how far it is in millimetres from
+        // pad 1 to the pad that faces it: across a package, or at the other
+        // end of a part.
+        let expected = [
+            ("CPU1", "DIP-20W", 20, 15.24),
+            ("DS1", "7SEG-0.56in", 10, 15.24),
+            ("LED1", "LED-5mm", 2, 2.54),
+            ("PI1", "header-2x20", 2, 2.54),
+            ("PWR1", "terminal-2x5.08mm", 2, 5.08),
+            ("R1", "R-axial-10.16mm", 2, 10.16),
+            ("SCR1", "header-1x3", 3, 5.08),
+            ("SW1", "SW-6mm", 2, 5.08),
+            ("SW2", "SW-6mm", 2, 5.08),
+            ("U1", "DIP-16", 16, 7.62),
+            ("U2", "DIP-24W", 24, 15.24),
+        ];
+        let parts = board["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), expected.len());
+        for (part, (id, footprint, facing, distance)) in parts.iter().zip(expected) {
+            assert_eq!(part["id"], id);
+            assert_eq!(part["footprint"], footprint, "{id}");
+            let pads = part["pads"].as_array().unwrap();
+            let apart = |axis: &str| {
+                (pads[facing - 1][axis].as_f64().unwrap() - pads[0][axis].as_f64().unwrap()).abs()
+            };
+            let across = apart("x") + apart("y");
+            assert!((across - distance).abs() < 1e-9, "{id}: {across} mm");
+            // The wires that go into a screw terminal need a thicker pin.
+            let (size, drill) = if id == "PWR1" { (2.4, 1.2) } else { (1.6, 0.8) };
+            for pad in pads {
+                assert_eq!(pad["size"], size, "{id}");
+                assert_eq!(pad["drill"], drill, "{id}");
+            }
+            // Where the pins of a package are numbered, a square pad says
+            // which is pin 1.
+            if ["CPU1", "DS1", "SCR1", "U1", "U2"].contains(&id) {
+                assert_eq!(pads[0]["shape"], "square", "{id}");
+                assert!(pads[1..].iter().all(|pad| pad["shape"] == "round"), "{id}");
+            }
+        }
+    }
+
+    #[test]
     fn ids_sort_the_way_people_count() {
         let mut ids = vec!["R10", "U2", "R2", "LED_Q", "R1", "A0", "led1"];
         ids.sort_by_key(|id| natural(id));
         assert_eq!(ids, ["A0", "led1", "LED_Q", "R1", "R2", "R10", "U2"]);
+    }
+
+    #[test]
+    fn parts_are_listed_the_way_people_count() {
+        let resistors = [10, 2, 11, 1, 9].map(|n| {
+            json!({"id": format!("R{n}"), "kind": "resistor", "a": format!("A{n}"), "b": format!("J{n}")})
+        });
+        let (input, _) = input(json!(resistors));
+        let ids: Vec<&str> = input.parts.iter().map(|part| part.id.as_str()).collect();
+        assert_eq!(ids, ["R1", "R2", "R9", "R10", "R11"]);
     }
 
     #[test]
@@ -875,6 +991,68 @@ mod tests {
             "a small circuit makes a small board"
         );
         assert_eq!(generate(&input), layout);
+    }
+
+    #[test]
+    fn a_board_is_judged_by_its_connections_first_then_by_track_vias_and_size() {
+        let board = Layout {
+            cols: 30,
+            rows: 20,
+            placements: Vec::new(),
+            tracks: vec![Track {
+                net: 0,
+                layer: route::BOTTOM,
+                points: vec![(4, 4), (44, 4)],
+            }],
+            vias: vec![Via { net: 0, x: 2, y: 2 }],
+            unrouted: Vec::new(),
+        };
+        let mut longer = board.clone();
+        longer.tracks[0].points[1] = (46, 4);
+        let mut with_another_via = board.clone();
+        with_another_via.vias.push(Via {
+            net: 0,
+            x: 22,
+            y: 2,
+        });
+        let mut larger = board.clone();
+        larger.rows += 1;
+        // A missing connection weighs more than any copper that is saved.
+        let mut incomplete = board.clone();
+        incomplete.tracks.clear();
+        incomplete.vias.clear();
+        incomplete.unrouted.push(Unrouted {
+            net: 0,
+            from: (0, 0),
+            to: (1, 0),
+        });
+        for worse in [longer, with_another_via, larger, incomplete] {
+            assert!(board.score() < worse.score(), "{worse:?}");
+        }
+
+        // Lying on its side, the same board is as good.
+        let mut turned = board.clone();
+        (turned.cols, turned.rows) = (board.rows, board.cols);
+        turned.tracks[0].points = vec![(4, 4), (4, 44)];
+        assert_eq!(turned.score(), board.score());
+    }
+
+    #[test]
+    fn the_best_of_eight_arrangements_is_kept() {
+        let (input, _) = input(gate());
+        let scores: Vec<_> = (0..8)
+            .map(|seed| arrangement(&input, 0, seed).score())
+            .collect();
+        let kept = generate(&input).score();
+        assert_eq!(Some(&kept), scores.iter().min(), "of {scores:?}");
+    }
+
+    #[test]
+    fn parts_are_given_more_room_until_the_wiring_fits() {
+        let input = crowded();
+        let layout = generate(&input);
+        assert_eq!(layout.unrouted, []);
+        assert_eq!(sound(&input, &layout), Ok(()));
     }
 
     #[test]
@@ -932,6 +1110,142 @@ mod tests {
     }
 
     #[test]
+    fn a_bend_stays_square_round_any_pad_but_the_nets_own() {
+        // A track of net 0 goes along two sides of a pad, round one of its
+        // four corners. Cut, the bend would come nearer to that corner than
+        // two nets may; a pin that is not connected is copper as well.
+        for (dx, dy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            for (owner, square) in [(Some(0), false), (Some(1), true), (None, true)] {
+                let mut nets = vec![Vec::new(); 2];
+                if let Some(net) = owner {
+                    nets[net].push(0);
+                }
+                let problem = route::Problem {
+                    cols: 12,
+                    rows: 12,
+                    pads: vec![route::PadSite {
+                        x: 6,
+                        y: 6,
+                        net: owner,
+                        large: false,
+                    }],
+                    nets,
+                };
+                let grid = route::Grid::new(&problem);
+                let path = [(-dx, dy), (0, dy), (dx, dy), (dx, 0), (dx, -dy)]
+                    .map(|(x, y)| grid.point(6 + x, 6 + y));
+                let track = route::Route {
+                    edges: path
+                        .windows(2)
+                        .map(|step| route::Edge {
+                            layer: route::BOTTOM,
+                            a: step[0],
+                            b: step[1],
+                        })
+                        .collect(),
+                    vias: Vec::new(),
+                };
+                let placed = place::Placed {
+                    at: Vec::new(),
+                    cols: 12,
+                    rows: 12,
+                };
+                let routing = route::Routing {
+                    routes: vec![track, route::Route::default()],
+                    unrouted: Vec::new(),
+                };
+                let layout = assemble(placed, &problem, &[(0, 0)], routing);
+                let points = &layout.tracks[0].points;
+                assert_eq!(
+                    points.contains(&(2 * (6 + dx), 2 * (6 + dy))),
+                    square,
+                    "round corner ({dx}, {dy}) of a pad of net {owner:?}: {points:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_net_is_drawn_from_one_pad_via_or_junction_to_the_next() {
+        // On the solder side from the first pad to a via, on to the second pad
+        // and up to the third. On the component side from the via to a junction,
+        // and from there to the fourth pad and, down some stairs, to the fifth.
+        let pads = [(2, 2), (8, 5), (8, 2), (2, 7), (8, 9)];
+        let ways = [
+            (route::BOTTOM, vec![(2, 2), (5, 2), (5, 5), (8, 5), (8, 2)]),
+            (route::TOP, vec![(5, 5), (5, 8), (6, 8), (6, 9), (8, 9)]),
+            (route::TOP, vec![(5, 7), (2, 7)]),
+        ];
+        let problem = route::Problem {
+            cols: 10,
+            rows: 11,
+            pads: pads
+                .map(|(x, y)| route::PadSite {
+                    x,
+                    y,
+                    net: Some(0),
+                    large: false,
+                })
+                .to_vec(),
+            nets: vec![(0..pads.len()).collect()],
+        };
+        let grid = route::Grid::new(&problem);
+        let mut edges = Vec::new();
+        for (layer, corners) in &ways {
+            for leg in corners.windows(2) {
+                let ((mut x, mut y), end) = (leg[0], leg[1]);
+                while (x, y) != end {
+                    let from = grid.point(x, y);
+                    x += (end.0 - x).signum();
+                    y += (end.1 - y).signum();
+                    let to = grid.point(x, y);
+                    edges.push(route::Edge {
+                        layer: *layer,
+                        a: from.min(to),
+                        b: from.max(to),
+                    });
+                }
+            }
+        }
+        let routing = route::Routing {
+            routes: vec![route::Route {
+                edges,
+                vias: vec![grid.point(5, 5)],
+            }],
+            unrouted: Vec::new(),
+        };
+        let placed = place::Placed {
+            at: Vec::new(),
+            cols: 10,
+            rows: 11,
+        };
+        let layout = assemble(placed, &problem, &[], routing);
+        assert_eq!(layout.vias, [Via { net: 0, x: 5, y: 5 }]);
+        // Neither the order of the lines nor their direction matters.
+        let mut drawn: Vec<(u8, Vec<(i32, i32)>)> = Vec::new();
+        for mut track in layout.tracks {
+            if track.points.first() > track.points.last() {
+                track.points.reverse();
+            }
+            drawn.push((track.layer, track.points));
+        }
+        drawn.sort();
+        // In half cells. A corner is cut, and the stairs make one diagonal, but
+        // at the via and at the second pad the bend is where two lines meet.
+        assert_eq!(
+            drawn,
+            [
+                (route::TOP, vec![(4, 14), (10, 14)]),
+                (route::TOP, vec![(10, 10), (10, 14)]),
+                (route::TOP, vec![(10, 14), (10, 15), (13, 18), (16, 18)]),
+                (route::BOTTOM, vec![(4, 4), (9, 4), (10, 5), (10, 10)]),
+                (route::BOTTOM, vec![(10, 10), (16, 10)]),
+                (route::BOTTOM, vec![(16, 4), (16, 10)]),
+            ]
+        );
+    }
+
+    #[test]
     fn the_board_is_described_in_millimetres() {
         let (input, names) = input(gate());
         let layout = generate(&input);
@@ -971,6 +1285,184 @@ mod tests {
             );
             assert!(["top", "bottom"].contains(&track["layer"].as_str().unwrap()));
             assert!(track["points"].as_array().unwrap().len() >= 2);
+        }
+    }
+
+    #[test]
+    fn a_layout_comes_out_as_the_documentation_describes_a_board() {
+        let (input, _) = input(json!([
+            {"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1"},
+            {"id": "R1", "kind": "resistor", "a": "J10", "b": "T-10"},
+            {"id": "U1", "kind": "chip", "chip": "74LS48", "at": "F10"},
+            {"id": "W1", "kind": "wire", "from": "J17", "to": "T-17"},
+        ]));
+        let names = ["GND", "N4"].map(String::from);
+        // The numbers of the example in docs/pcb.md, put back into cells of
+        // 1.27 mm; the points of a track are in halves of one.
+        let at = |x, y| Placement { x, y, turns: 0 };
+        let via = |net, x, y| Via { net, x, y };
+        let layout = Layout {
+            cols: 43,
+            rows: 26,
+            placements: vec![at(6, 14), at(6, 20), at(22, 6)],
+            tracks: vec![
+                Track {
+                    net: 0,
+                    layer: route::BOTTOM,
+                    points: vec![(14, 20), (24, 20), (25, 21)],
+                },
+                Track {
+                    net: 1,
+                    layer: route::TOP,
+                    points: vec![(34, 26), (34, 18)],
+                },
+            ],
+            vias: vec![via(1, 17, 13), via(1, 17, 9), via(0, 7, 10)],
+            unrouted: Vec::new(),
+        };
+        let mut board = layout.to_json(&input, &names);
+        assert_eq!(board["units"], "mm");
+        assert_eq!(board["width"], 54.61);
+        assert_eq!(board["height"], 33.02);
+        assert_eq!(board["grid"], 1.27);
+        assert_eq!(board["layers"], json!(["top", "bottom"]));
+        assert_eq!(
+            board["rules"],
+            json!({"track": 0.3, "power_track": 0.5, "clearance": 0.2,
+                   "via": 0.8, "via_drill": 0.4})
+        );
+        let mut chip = board["parts"][2].take();
+        assert_eq!(
+            chip["pads"].take()[0],
+            json!({"n": 1, "name": "B", "x": 27.94, "y": 7.62, "net": "N4",
+                   "shape": "square", "size": 1.6, "drill": 0.8})
+        );
+        assert_eq!(
+            chip,
+            json!({"id": "U1", "kind": "chip", "footprint": "DIP-16",
+                   "x": 27.94, "y": 7.62, "rotation": 0, "pads": null,
+                   "body": {"x": 29.21, "y": 6.35, "width": 5.08, "height": 20.32}})
+        );
+        assert_eq!(
+            board["tracks"],
+            json!([
+                {"net": "GND", "layer": "bottom", "width": 0.5,
+                 "points": [[8.89, 12.7], [15.24, 12.7], [15.875, 13.335]]},
+                {"net": "N4", "layer": "top", "width": 0.3,
+                 "points": [[21.59, 16.51], [21.59, 11.43]]},
+            ])
+        );
+        assert_eq!(
+            board["vias"],
+            json!([
+                {"net": "N4", "x": 21.59, "y": 16.51, "size": 0.8, "drill": 0.4},
+                {"net": "N4", "x": 21.59, "y": 11.43, "size": 0.8, "drill": 0.4},
+                {"net": "GND", "x": 8.89, "y": 12.7, "size": 0.8, "drill": 0.4},
+            ])
+        );
+
+        // What is said of a net is about its own copper: 6.35 mm of ground
+        // and a diagonal of 0.9 mm, and four cells of the other.
+        assert_eq!(
+            board["nets"],
+            json!([
+                {"name": "GND", "power": true, "length": 7.2, "vias": 1, "routed": true,
+                 "pads": [{"part": "PWR1", "n": 2, "name": "gnd"},
+                          {"part": "R1", "n": 2, "name": "b"},
+                          {"part": "U1", "n": 8, "name": "GND"}]},
+                {"name": "N4", "power": false, "length": 5.1, "vias": 2, "routed": true,
+                 "pads": [{"part": "R1", "n": 1, "name": "a"}, {"part": "U1", "n": 1, "name": "B"}]},
+            ])
+        );
+        assert_eq!(board["unrouted"], json!([]));
+        assert_eq!(
+            board["stats"],
+            json!({"parts": 3, "nets": 2, "track_length": 12.3, "vias": 3,
+                   "unrouted": 0, "area": 1803.2})
+        );
+    }
+
+    #[test]
+    fn a_part_is_turned_clockwise_with_its_pins_and_its_outline() {
+        let (input, _) = input(json!([
+            {"id": "U1", "kind": "chip", "chip": "74LS48", "at": "F10"},
+        ]));
+        // Upright, pin 2 is 2.54 mm below pin 1 and pin 16 is 7.62 mm to the
+        // right of it. The outline is the one in docs/pcb.md: 5.08 mm wide and
+        // 20.32 mm high, its corner 1.27 mm to the right of pin 1 and as much
+        // above it. Pin 1 stays where it is, at (38.1, 38.1).
+        let expected = [
+            ((38.1, 40.64), (45.72, 38.1), (39.37, 36.83, 5.08, 20.32)),
+            ((35.56, 38.1), (38.1, 45.72), (19.05, 39.37, 20.32, 5.08)),
+            ((38.1, 35.56), (30.48, 38.1), (31.75, 19.05, 5.08, 20.32)),
+            ((40.64, 38.1), (38.1, 30.48), (36.83, 31.75, 20.32, 5.08)),
+        ];
+        for (turns, (pin_2, pin_16, (x, y, width, height))) in (0..).zip(expected) {
+            let layout = Layout {
+                cols: 60,
+                rows: 60,
+                placements: vec![Placement {
+                    x: 30,
+                    y: 30,
+                    turns,
+                }],
+                tracks: Vec::new(),
+                vias: Vec::new(),
+                unrouted: Vec::new(),
+            };
+            let chip = &layout.to_json(&input, &[])["parts"][0];
+            let degrees = 90 * u32::from(turns);
+            assert_eq!(chip["rotation"], degrees);
+            let pins = [1, 2, 16].map(|pin| {
+                let pad = &chip["pads"][pin - 1];
+                (pad["x"].as_f64().unwrap(), pad["y"].as_f64().unwrap())
+            });
+            assert_eq!(pins, [(38.1, 38.1), pin_2, pin_16], "at {degrees} degrees");
+            assert_eq!(
+                chip["body"],
+                json!({"x": x, "y": y, "width": width, "height": height}),
+                "at {degrees} degrees"
+            );
+        }
+    }
+
+    #[test]
+    fn a_connection_that_finds_no_way_is_reported_with_the_pads_at_its_ends() {
+        let input = crowded();
+        let layout = arrangement(&input, 0, 0);
+        assert!(layout.unrouted.len() >= 2, "fourteen went through twelve");
+        for gap in &layout.unrouted {
+            let mut ends = [gap.from, gap.to];
+            ends.sort();
+            assert_eq!(input.nets[gap.net].pads, ends);
+        }
+
+        // Front ends get those pads by name, and where they are.
+        let names: Vec<String> = (1..=input.nets.len()).map(|n| format!("N{n}")).collect();
+        let board = layout.to_json(&input, &names);
+        let parts = board["parts"].as_array().unwrap();
+        let unrouted = board["unrouted"].as_array().unwrap();
+        assert_eq!(unrouted.len(), layout.unrouted.len());
+        assert_eq!(board["stats"]["unrouted"], unrouted.len());
+        for gap in unrouted {
+            for end in [&gap["from"], &gap["to"]] {
+                let part = parts.iter().find(|part| part["id"] == end["part"]).unwrap();
+                let pad = &part["pads"][end["n"].as_u64().unwrap() as usize - 1];
+                assert_eq!(pad["net"], gap["net"]);
+                for key in ["name", "x", "y"] {
+                    assert_eq!(end[key], pad[key]);
+                }
+            }
+        }
+        // Nets that did get through are not blamed for the others.
+        let open: BTreeSet<&str> = unrouted
+            .iter()
+            .map(|gap| gap["net"].as_str().unwrap())
+            .collect();
+        assert!(open.len() < input.nets.len());
+        for net in board["nets"].as_array().unwrap() {
+            let name = net["name"].as_str().unwrap();
+            assert_eq!(net["routed"], !open.contains(name), "{name}");
         }
     }
 }

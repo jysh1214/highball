@@ -534,4 +534,101 @@ pub(crate) mod tests {
         old[20..24].copy_from_slice(&16u32.to_be_bytes());
         assert!(Tree::read(&old).unwrap_err().contains("version 16"));
     }
+
+    #[test]
+    fn a_tree_of_a_later_version_is_read_if_a_reader_of_this_one_can() {
+        // A header says two things: the version the tree is in, and the
+        // oldest version whose readers will still get it right.
+        let of = |version: u32, readable_as: u32| {
+            let mut blob = sample().finish();
+            blob[20..24].copy_from_slice(&version.to_be_bytes());
+            blob[24..28].copy_from_slice(&readable_as.to_be_bytes());
+            blob
+        };
+        let tree = Tree::read(&sample().finish());
+        assert!(tree.is_ok());
+        assert_eq!(Tree::read(&of(18, 16)), tree);
+        assert_eq!(Tree::read(&of(18, 17)), tree);
+        assert!(Tree::read(&of(18, 18)).unwrap_err().contains("version 18"));
+    }
+
+    #[test]
+    fn what_was_struck_out_of_a_tree_is_not_read() {
+        // To take a property out of a finished blob without moving the rest,
+        // it is written over with FDT_NOP, the number 4, which means nothing.
+        let mut blob = sample().finish();
+        let value = blob.windows(5).position(|w| w == b"test\0").unwrap();
+        // Three words come before the value: that this is a property, how
+        // long it is, and its name. The value itself fills two.
+        for word in blob[value - 12..value + 8].chunks_exact_mut(4) {
+            word.copy_from_slice(&[0, 0, 0, 4]);
+        }
+        let mut without = Tree::read(&sample().finish()).unwrap();
+        without.root.properties.retain(|(name, _)| name != "model");
+        assert_eq!(Tree::read(&blob), Ok(without));
+    }
+
+    #[test]
+    fn nodes_within_nodes_are_followed_only_so_far() {
+        let nested = |depth: usize| {
+            let mut fdt = Fdt::new();
+            for level in 0..depth {
+                fdt.begin(if level == 0 { "" } else { "inner" });
+            }
+            for _ in 0..depth {
+                fdt.end();
+            }
+            Tree::read(&fdt.finish()).map(|_| ())
+        };
+        // As deep as real trees go; and far deeper, as a file would be that
+        // was made to exhaust the stack of whoever follows it.
+        assert_eq!(nested(12), Ok(()));
+        let why = nested(1000).expect_err("a thousand is no real tree");
+        assert!(why.contains("too deep"), "{why}");
+    }
+
+    #[test]
+    fn a_tree_is_one_node_with_everything_else_inside_it() {
+        // By the specification, the structure of a tree is its root, with
+        // all the properties and the other nodes between where that begins
+        // and where it ends, and then the end of the whole (`finish` adds
+        // it). Only the root has no name. No property here has a value.
+        const BEGIN: &[u32] = &[BEGIN_NODE, 0];
+        const ONE: &[u32] = &[BEGIN_NODE, u32::from_be_bytes(*b"one\0")];
+        const TWO: &[u32] = &[BEGIN_NODE, u32::from_be_bytes(*b"two\0")];
+        const CLOSE: &[u32] = &[END_NODE];
+        const FLAG: &[u32] = &[PROP, 0, 0];
+        let read = |pieces: &[&[u32]]| {
+            let mut fdt = Fdt::new();
+            fdt.strings = b"flag\0".to_vec();
+            pieces.concat().into_iter().for_each(|word| fdt.word(word));
+            Tree::read(&fdt.finish()).map(|tree| tree.root)
+        };
+        let node = |name: &str, children: Vec<Node>| Node {
+            name: name.to_string(),
+            properties: vec![("flag".to_string(), vec![])],
+            children,
+        };
+        assert_eq!(read(&[BEGIN, CLOSE]), Ok(Node::default()));
+        assert_eq!(
+            read(&[BEGIN, FLAG, ONE, FLAG, CLOSE, TWO, FLAG, CLOSE, CLOSE]),
+            Ok(node("", vec![node("one", vec![]), node("two", vec![])]))
+        );
+
+        let refused: [(&str, &[&[u32]]); 10] = [
+            ("nothing at all", &[]),
+            ("a second root", &[BEGIN, CLOSE, BEGIN, CLOSE]),
+            ("a root that does not end", &[BEGIN, ONE, CLOSE]),
+            ("the end of a node that never began", &[BEGIN, CLOSE, CLOSE]),
+            ("a property before the root", &[FLAG, BEGIN, CLOSE]),
+            ("a property after the root", &[BEGIN, CLOSE, FLAG]),
+            ("a name that is not there", &[BEGIN, &[PROP, 0, 5], CLOSE]),
+            ("a value cut short", &[BEGIN, &[PROP, 100, 0], CLOSE]),
+            ("a word that means nothing", &[BEGIN, &[5], CLOSE]),
+            ("the end within the root", &[BEGIN, &[END], CLOSE]),
+        ];
+        for (what, pieces) in refused {
+            assert!(read(pieces).is_err(), "{what} is taken for a tree");
+        }
+    }
 }

@@ -85,4 +85,15 @@ CASES = [
     ("a\x1b]" + "x" * 300, "a]" + "x" * 300),
     ("one\x1b[", "one"),
     ("", ""),
+    # A 0 in these escapes says the same as no number at all.
+    ("abcdef\r\x1b[0Kok\n", "ok\n"),
+    ("one\r\ntwo\x1b[A\r\x1b[0Jok\n", "ok\n"),
+    # However far the cursor is sent, it stops in the last column.
+    ("\x1b[999CX\n", " " * 79 + "X\n"),
+    # Rows that were rubbed out leave nothing behind: what is printed there
+    # next is a line of its own.
+    ("a" * 80 + "bcd\x1b[A\r\x1b[Jshort\r\nnext\n", "short\nnext\n"),
+    # A line that goes on into a row that is there already is written over
+    # it, and what is left of that row is part of the line.
+    ("one\r\ntwo\x1b[A\r" + "x" * 81 + "\n", "x" * 81 + "wo\n"),
 ]

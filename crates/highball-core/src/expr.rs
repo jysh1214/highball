@@ -226,6 +226,45 @@ mod tests {
     }
 
     #[test]
+    fn precedence_holds_on_either_side_of_every_operator() {
+        // What each one means, with the parentheses that it leaves out.
+        type Meaning = fn(bool, bool, bool) -> bool;
+        let cases: [(&str, Meaning); 9] = [
+            ("A & B ^ C", |a, b, c| (a & b) ^ c),
+            ("A ^ B & C", |a, b, c| a ^ (b & c)),
+            ("A & B | C", |a, b, c| (a & b) | c),
+            ("A | B & C", |a, b, c| a | (b & c)),
+            ("A ^ B | C", |a, b, c| (a ^ b) | c),
+            ("A | B ^ C", |a, b, c| a | (b ^ c)),
+            // Any number of the same operator may stand in a row.
+            ("A & B & C", |a, b, c| a & b & c),
+            ("A ^ B ^ C", |a, b, c| a ^ b ^ c),
+            ("A | B | C", |a, b, c| a | b | c),
+        ];
+        for (src, meaning) in cases {
+            let expr = parse(src, &pins).unwrap_or_else(|e| panic!("{src}: {e}"));
+            for n in 0..8 {
+                let [a, b, c] = [1, 2, 4].map(|bit| n & bit != 0);
+                let values = [a, b, c].map(Value::from_bool);
+                let expected = Value::from_bool(meaning(a, b, c));
+                assert_eq!(expr.eval(&values), expected, "{src} for {values:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_expression_may_run_over_several_lines() {
+        // A long one is written as a multi-line string in the spec, and TOML
+        // keeps its line breaks and indentation. They mean as little here as
+        // blanks do.
+        let spread = "\n    (A & !B)\r\n\t| (!A & B)\n";
+        assert_eq!(
+            parse(spread, &pins).unwrap(),
+            parse("(A&!B)|(!A&B)", &pins).unwrap()
+        );
+    }
+
+    #[test]
     fn unknown_inputs_only_matter_when_they_can() {
         assert_eq!(eval("A & B", &[Zero, X, Zero, Zero, Zero]), Zero);
         assert_eq!(eval("A & B", &[One, X, Zero, Zero, Zero]), X);
@@ -248,6 +287,41 @@ mod tests {
             .unwrap()
             .collect_pins(&mut used);
         assert_eq!(used, vec![0, 2, 0]);
+    }
+
+    #[test]
+    fn a_row_of_symbols_is_accepted_only_if_all_of_it_is_one_expression() {
+        // `!A`, `(A)` and `A & A` can stand wherever `A` can. So a row of
+        // symbols is an expression exactly if writing `A` for each of them,
+        // over and over, comes down to a single `A`.
+        let is_expression = |row: &str| {
+            let mut rest = row.to_string();
+            loop {
+                let before = rest.len();
+                for part in ["!A", "(A)", "A&A", "A^A", "A|A"] {
+                    rest = rest.replace(part, "A");
+                }
+                if rest.len() == before {
+                    return rest == "A";
+                }
+            }
+        };
+        // Every row of one to five symbols.
+        let mut rows = vec![String::new()];
+        for _ in 0..5 {
+            rows = rows
+                .iter()
+                .flat_map(|row| {
+                    "A!&^|()"
+                        .chars()
+                        .map(move |symbol| format!("{row}{symbol}"))
+                })
+                .collect();
+            for row in &rows {
+                let accepted = parse(row, &pins).is_ok();
+                assert_eq!(accepted, is_expression(row), "whether {row:?} is accepted");
+            }
+        }
     }
 
     #[test]

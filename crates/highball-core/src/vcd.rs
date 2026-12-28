@@ -140,6 +140,29 @@ mod tests {
     }
 
     #[test]
+    fn signal_names_are_kept_to_ascii_letters_digits_and_underscores() {
+        for (name, written) in [
+            ("Clk_2", "Clk_2"),
+            ("U1.1Y", "U1_1Y"),
+            ("my clock", "my_clock"),
+            ("clé", "cl_"),
+            ("", "_"),
+        ] {
+            let probe = Probe {
+                name: name.into(),
+                key: "A1".into(),
+                net: 0,
+                changes: Vec::new(),
+            };
+            let text = write(&[probe], 0);
+            assert!(
+                text.contains(&format!("$var wire 1 ! {written} $end\n")),
+                "{name:?} should be written as {written}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
     fn an_empty_trace_is_still_valid() {
         assert!(write(&[], 0).ends_with("$enddefinitions $end\n#0\n"));
     }
