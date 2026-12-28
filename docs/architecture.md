@@ -82,6 +82,20 @@ both happen at a known point in the machine's time, not whenever a pipe
 delivers. The frame buffer is a file that Spike maps as the machine's
 memory: the picture costs nothing until someone asks for it.
 
+Those files are in a directory of the machine's own, under
+`$XDG_RUNTIME_DIR`, which goes when the machine does. A lock on a file in
+it is held for as long: a process that is killed leaves the directory
+behind, and the next one to start a machine tells by the lock that it is
+nobody's and removes it. (The server clears up for itself when it is
+stopped with `Ctrl+C`, `kill` or by its terminal closing.)
+
+The plugin is also what confines Spike, which by itself passes the
+machine's system calls on to the host. Before the program is loaded, a
+seccomp filter takes away every system call but those that compute, use
+memory and work with what is already open. The few that name a file are
+answered by the plugin itself, which knows of one file: the program, opened
+beforehand and handed to Spike when Spike asks for it by that name.
+
 ## Time
 
 Simulated time has no connection to real time inside the core. It advances

@@ -86,18 +86,29 @@ class Picture:
             file.write(self.png())
 
 
-# What a terminal would not show as text: color and cursor sequences.
-_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\^_]")
+# What a terminal would not show as text: color and cursor sequences, a
+# window title, and the other things that start with an escape.
+_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-Z\\^-~]")
+# The start of one of those, at the very end: the rest is yet to come.
+_HALF_ESCAPE = re.compile(r"\x1b(?:\[[0-?]{0,32}[ -/]{0,4}|\][^\x07\x1b]{0,256}\x1b?|[ -/]{0,4})?\Z")
 
 
 def _plain(text: str) -> str:
     """Console output as the text a terminal would end up showing."""
+    # What has been printed so far may stop in the middle of something: an
+    # escape sequence, or the two characters that end a line. Neither is
+    # shown by halves.
+    text = _HALF_ESCAPE.sub("", text).rstrip("\r")
     lines = []
     for line in _ESCAPES.sub("", text).replace("\r\n", "\n").split("\n"):
-        line = line.rsplit("\r", 1)[-1]  # a carriage return starts the line over
-        while "\x08" in line:  # a backspace rubs out the character before it
-            line = re.sub(r"[^\x08]?\x08", "", line, count=1)
-        lines.append("".join(c for c in line if c == "\t" or c >= " "))
+        shown: list[str] = []
+        for character in line.rsplit("\r", 1)[-1]:  # a carriage return starts the line over
+            if character == "\x08":  # a backspace rubs out the character before it
+                if shown:
+                    shown.pop()
+            elif character == "\t" or character >= " ":
+                shown.append(character)
+        lines.append("".join(shown))
     return "\n".join(lines)
 
 
@@ -172,6 +183,10 @@ class Session:
 
     def __init__(self, board: str = "half", *, _transport: Transport | None = None) -> None:
         self._send: Transport = _transport if _transport is not None else _Local()
+        # How far `expect` has read each computer's console: of which start
+        # of the computer, from where what is kept of it begins, and up to
+        # which character of its text.
+        self._expected: dict[str, tuple[Any, int, int]] = {}
         if _transport is None and board != "half":
             self.new(board)
 
@@ -209,12 +224,23 @@ class Session:
 
         The file is plain JSON with one part per line, so it reads and diffs
         like a parts list.
+
+        A project names its computers' firmware from where the project file
+        is. One that lives nowhere yet lives beside ``path`` from now on.
+        One that is written somewhere else than it lives (see
+        :meth:`set_dir`) goes on living where it did, and in the file the
+        firmware is named from there: ``firmware/blink.elf`` beside the
+        project is ``examples/firmware/blink.elf`` in a copy one directory
+        up. That is also what is returned then.
         """
-        saved = self.command("save")
-        if path is not None:
-            with open(path, "w", encoding="utf-8") as file:
-                file.write(saved["text"])
-            self._lives_beside(path)
+        if path is None:
+            return self.command("save")["project"]
+        if isinstance(self._send, _Local):
+            saved = self.command("save", dir=os.path.dirname(os.path.abspath(path)))
+        else:
+            saved = self.command("save")  # a server knows where its own project file is
+        with open(path, "w", encoding="utf-8") as file:
+            file.write(saved["text"])
         return saved["project"]
 
     def _lives_beside(self, path: str | os.PathLike[str]) -> None:
@@ -226,10 +252,10 @@ class Session:
 
     def set_dir(self, path: str | os.PathLike[str] | None) -> None:
         """Say where the project lives: the directory in which firmware files
-        named by a relative path are looked for first. :meth:`load` and
-        :meth:`save` do this for the file they are given; a script that
-        builds a board from nothing does it itself. ``None`` forgets the
-        place."""
+        named by a relative path are looked for first. :meth:`load` does
+        this for the file it is given, and so does the first :meth:`save`
+        of a project that lives nowhere yet; a script that builds a board
+        from nothing does it itself. ``None`` forgets the place."""
         self.command("dir", path=None if path is None else os.path.abspath(path))
 
     def load(self, project: dict[str, Any] | str | os.PathLike[str]) -> None:
@@ -375,8 +401,9 @@ class Session:
         :meth:`expect` afterwards. Raises ``HighballError("not_running")`` if
         the computer is not running.
 
+            s.expect("CPU1", "# ")                  # its prompt
             s.type("CPU1", "gp 8 1\\n")
-            s.expect("CPU1", "# ", within="1s")
+            s.expect("CPU1", "# ", within="1s")     # the next one: it is done
         """
         self.command("type", id=id, text=text)
 
@@ -384,21 +411,35 @@ class Session:
         """Let time pass until ``text`` shows in the console of computer
         ``id``, and return the console so far.
 
+        It reads on from where it left off: what counts is what the computer
+        printed after the text that the last ``expect`` found (since the
+        computer last started). Expecting a prompt twice waits for two
+        prompts, not twice for the first; and text that is already there is
+        found without any time passing.
+
         Time advances ``every`` at a time, for at most ``within``; if the
         text has not appeared by then, ``HighballError("timeout")`` says what
         the console held instead.
         """
         limit = self.time_ps + _picoseconds(within)
         while True:
-            seen = self.console(id)
-            if text in seen:
+            reply = self.command("console", id=id)
+            seen = _plain(reply["text"])
+            life = (reply.get("boot"), reply["from"])
+            boot, kept_from, read = self._expected.get(reply["id"], (*life, 0))
+            if (boot, kept_from) != life:
+                read = 0  # another start of the computer, or its console has been cut: another text
+            found = seen.find(text, min(read, len(seen)))
+            if found >= 0:
+                self._expected[reply["id"]] = (*life, found + len(text))
                 return seen
             if self.time_ps >= limit:
                 status = self.part(id).get("state", {}).get("status")
+                earlier = " (it did before that: each expect() reads on from what the last one found)"
                 raise HighballError(
                     "timeout",
-                    f"{id} ({status}) did not print {text!r} within {within}; its console ends:\n"
-                    + "\n".join(seen.splitlines()[-8:]),
+                    f"{id} ({status}) did not print {text!r} within {within}{earlier if text in seen else ''}; "
+                    "its console ends:\n" + "\n".join(seen.splitlines()[-8:]),
                 )
             self.step(every)
 

@@ -5,6 +5,9 @@ built with highball from third-party/, unless that was left out or
 HIGHBALL_SPIKE names another. Linux boots from files that are built, not
 kept in the repository. Tests that need either are skipped where it is
 missing, and say what is.
+
+Missing, not broken: where there is a Spike and computers do not run on it,
+the tests run, and fail.
 """
 
 import functools
@@ -21,25 +24,31 @@ FIRMWARE = ROOT / "examples" / "firmware"
 LINUX = [FIRMWARE / "linux" / name for name in ("fw_jump.elf", "Image", "rootfs.cpio")]
 
 
-@functools.cache
-def missing() -> str | None:
-    """Why a computer cannot run here, or None if it can: found by trying."""
-    s = hb.Session()
-    s.place("power", vcc="T+1", gnd="T-1")
-    s.place("computer", at="G3", firmware={"elf": str(FIRMWARE / "hello.elf")})
-    s.connect("CPU1.VCC", "T+")
-    s.connect("CPU1.GND", "T-")
-    s.step("1ms")
-    state = s.part("CPU1")["state"]
-    return None if state["status"] == "halted" else state.get("message", state["status"])
-
-
 def spike() -> str | None:
     """The Spike that a computer would run on here, by highball's own order
     of preference; None if there is none."""
     import highball._core
 
     return os.environ.get("HIGHBALL_SPIKE") or highball._core.BUNDLED_SPIKE or shutil.which("spike")
+
+
+@functools.cache
+def missing() -> str | None:
+    """Why no computer can run here, or None if one can: there is no Spike.
+
+    Only that. A Spike that is there and does not work (the plugin does not
+    compile, the machine does not start) is something for the tests to find,
+    not a reason to skip them.
+    """
+    if spike() is None:
+        s = hb.Session()
+        s.place("computer", at="G3", firmware={"elf": str(FIRMWARE / "hello.elf")})
+        for pin, rail in (("VCC", "T+"), ("GND", "T-")):
+            s.connect(f"CPU1.{pin}", rail)
+        s.place("power", vcc="T+1", gnd="T-1")
+        s.step("1ms")
+        return s.part("CPU1")["state"].get("message", "there is no Spike")
+    return None
 
 
 def linux_missing() -> str | None:

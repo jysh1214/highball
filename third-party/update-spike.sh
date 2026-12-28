@@ -21,8 +21,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # fetch URL COMMIT DIR: that one commit of the repository, into DIR.
+# (Said to be SHA-1, which is what both are: left to itself, git makes the
+# kind of repository its configuration says, and here that may be SHA-256.)
 fetch() {
-    git init -q "$3"
+    git init -q --object-format=sha1 "$3"
     git -C "$3" fetch -q --depth 1 "$1" "$2"
 }
 

@@ -13,3 +13,4 @@ serde_json.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 clap = { version = "4", features = ["derive"] }
+libc.workspace = true

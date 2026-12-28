@@ -1,8 +1,9 @@
 /* A program that tries to get out. Spike lets the program it runs ask for
    system calls on the host (that is how a bench program reads and writes
-   files); this one asks for a file to be made, one to be removed and a
-   directory to be made, and prints what came of each. On a breadboard all
-   three must be refused: see confine() in the simulator bridge. */
+   files); this one asks for a file to be made, one to be removed, a
+   directory to be made, and for a file to be opened for reading and to be
+   told about, and prints what came of each. On a breadboard every one must
+   be refused: see confine() in the simulator bridge. */
 #include "board.h"
 
 extern volatile uint64_t tohost, fromhost;
@@ -32,5 +33,8 @@ int main(void) {
     report("open", file);
     report("unlink", host(35 /* unlinkat */, -100, (long)victim, sizeof victim, 0, 0));
     report("mkdir", host(34 /* mkdirat */, -100, (long)dir, sizeof dir, 0755, 0));
+    report("read", host(56 /* openat */, -100, (long)victim, sizeof victim, 0 /* read only */, 0));
+    static char told[256];
+    report("stat", host(79 /* fstatat */, -100, (long)victim, sizeof victim, (long)told, 0));
     return 0;
 }

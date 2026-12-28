@@ -16,6 +16,7 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -138,11 +139,25 @@ fn build(source: &Path) -> Result<PathBuf, String> {
     let (stamp, log) = (root.join("built"), root.join("build.log"));
     let spike = prefix.join("bin").join("spike");
     let key = format!("{:016x}", fingerprint(source));
+    let io = |what: &Path, e: std::io::Error| format!("{}: {e}", what.display());
+
+    // One build at a time. Cargo keeps two builds of one profile apart, not
+    // a debug build and a release build (`cargo test` in one terminal, `uv
+    // sync` in another), and those share this place: each would take the
+    // other's work apart. Whoever comes second waits here, and then finds
+    // it built. The lock goes when this process does, however it ends.
+    fs::create_dir_all(&root).map_err(|e| io(&root, e))?;
+    let lock = root.join("lock");
+    let held = File::create(&lock).map_err(|e| io(&lock, e))?;
+    // SAFETY: the descriptor is open for as long as `held` is, which is to
+    // the end of this function.
+    if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io(&lock, std::io::Error::last_os_error()));
+    }
+
     if spike.is_file() && fs::read_to_string(&stamp).is_ok_and(|built| built.trim() == key) {
         return Ok(spike);
     }
-
-    let io = |what: &Path, e: std::io::Error| format!("{}: {e}", what.display());
     for stale in [&prefix, &work] {
         if stale.exists() {
             fs::remove_dir_all(stale).map_err(|e| io(stale, e))?;

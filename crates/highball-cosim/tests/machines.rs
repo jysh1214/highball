@@ -2,7 +2,7 @@
 //! say so and pass, so the rest of the suite does not depend on it. Set
 //! `HIGHBALL_SPIKE` to the simulator if it is not on the `PATH`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use highball_cosim::Host;
 use highball_cosim::spike::Spike;
@@ -12,14 +12,17 @@ fn examples() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples"))
 }
 
-/// Whether there is a Spike to run the test with.
+/// Whether there is a Spike to run the test with. That there is none is a
+/// reason to skip a test; that there is one and it cannot be used (the
+/// plugin does not build, a Spike was named that is not there) is not.
 fn spike() -> bool {
     match Spike::locate() {
         Ok(_) => true,
-        Err(e) => {
+        Err(e) if e.code == "no_emulator" && std::env::var_os("HIGHBALL_SPIKE").is_none() => {
             eprintln!("skipped, there being no Spike to run it: {}", e.message);
             false
         }
+        Err(e) => panic!("there is a Spike, and it cannot be used: {}", e.message),
     }
 }
 
@@ -560,6 +563,371 @@ fn typing_is_as_repeatable_as_everything_else() {
         .map(|change| change[1].as_str().unwrap())
         .collect();
     assert_eq!(levels, ["Z", "1", "0"]);
+}
+
+#[test]
+fn a_computer_that_is_wiped_or_reflashed_lets_go_of_its_pins() {
+    if !spike() {
+        return;
+    }
+    let mut host = screen_board("firmware/blink.elf");
+    for request in [
+        json!({"cmd": "place", "kind": "resistor", "a": "J3", "b": "J16", "ohms": 330}),
+        json!({"cmd": "place", "kind": "led", "anode": "I16", "cathode": "T-16"}),
+        json!({"cmd": "step", "duration": "2ms"}),
+    ] {
+        ok(&mut host, request);
+    }
+    let lit = |host: &mut Host| part(host, "LED1")["state"]["lit"].as_bool().unwrap();
+    let source = |host: &mut Host| part(host, "SCR1")["state"]["source"].clone();
+    assert!(lit(&mut host));
+    assert_eq!(source(&mut host), "CPU1");
+
+    // Wiped: nothing runs, so nothing drives, from that moment on.
+    ok(&mut host, json!({"cmd": "flash", "id": "CPU1"}));
+    assert_eq!(status(&mut host, "CPU1"), "blank");
+    assert!(!lit(&mut host));
+    assert_eq!(source(&mut host), Json::Null);
+    assert_eq!(
+        ok(&mut host, json!({"cmd": "read", "target": "CPU1.GP0"}))["level"],
+        "Z"
+    );
+
+    // Flashed with something else by an edit (here, undone): the old
+    // program's pins do not outlive it either, before any time has passed.
+    ok(
+        &mut host,
+        json!({"cmd": "flash", "id": "CPU1", "elf": "firmware/blink.elf"}),
+    );
+    ok(&mut host, json!({"cmd": "step", "duration": "2ms"}));
+    assert!(lit(&mut host));
+    ok(
+        &mut host,
+        json!({"cmd": "update", "id": "CPU1", "firmware": {"elf": "firmware/hello.elf"}}),
+    );
+    assert!(!lit(&mut host));
+    assert_eq!(source(&mut host), Json::Null);
+    ok(&mut host, json!({"cmd": "undo"}));
+    assert_eq!(status(&mut host, "CPU1"), "ready");
+    assert!(!lit(&mut host));
+
+    // And when what it is flashed with cannot be started.
+    ok(&mut host, json!({"cmd": "step", "duration": "2ms"}));
+    assert!(lit(&mut host));
+    ok(
+        &mut host,
+        json!({"cmd": "flash", "id": "CPU1", "elf": "firmware/no-such.elf"}),
+    );
+    ok(&mut host, json!({"cmd": "step", "duration": "2ms"}));
+    assert_eq!(status(&mut host, "CPU1"), "failed");
+    assert!(!lit(&mut host));
+}
+
+#[test]
+fn a_computer_starts_when_the_board_switches_it_on_not_when_the_step_ends() {
+    if !spike() {
+        return;
+    }
+    // A square wave on the reset pin: low for a millisecond, then high.
+    let boot = |durations: &[&str]| {
+        let mut host = board("firmware/blink.elf");
+        ok(
+            &mut host,
+            json!({"cmd": "clock", "target": "CPU1.RST", "period": "2ms"}),
+        );
+        for duration in durations {
+            ok(&mut host, json!({"cmd": "step", "duration": duration}));
+        }
+        let computer = part(&mut host, "CPU1");
+        (
+            computer["state"]["since_ps"].clone(),
+            console(&mut host, "CPU1"),
+            led_changes(&mut host),
+        )
+    };
+    let whole = boot(&["1500us"]);
+    assert_eq!(
+        whole.0, 1_000_000_000u64,
+        "started as reset was let go, at 1 ms"
+    );
+    assert!(whole.1.starts_with("blink: LED on GP0"), "{:?}", whole.1);
+    assert_eq!(whole, boot(&["1ms", "500us"]));
+    assert_eq!(whole, boot(&["300us", "900us", "300us"]));
+
+    // Held in reset again from 2 ms: it stops there, and starts over at 3 ms.
+    let again = boot(&["3500us"]);
+    assert_eq!(again.0, 3_000_000_000u64);
+    assert_eq!(again, boot(&["2500us", "1ms"]));
+}
+
+#[test]
+fn a_program_that_ends_lets_go_of_its_pins_when_it_ends() {
+    if !spike() {
+        return;
+    }
+    // GP0 high for 300 us, then the program is over.
+    let pulse = |durations: &[&str]| {
+        let mut host = Host::default();
+        host.set_dir(Some(PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests"
+        ))));
+        for request in [
+            json!({"cmd": "place", "kind": "power", "vcc": "T+1", "gnd": "T-1"}),
+            json!({"cmd": "place", "kind": "computer", "at": "G3", "firmware": {"elf": "firmware/pulse.elf"}}),
+            json!({"cmd": "connect", "a": "CPU1.VCC", "b": "T+"}),
+            json!({"cmd": "connect", "a": "CPU1.GND", "b": "T-"}),
+            json!({"cmd": "watch", "target": "CPU1.GP0", "name": "pin"}),
+            json!({"cmd": "watch", "target": "CPU1.VIDEO", "name": "video"}),
+        ] {
+            ok(&mut host, request);
+        }
+        for duration in durations {
+            ok(&mut host, json!({"cmd": "step", "duration": duration}));
+        }
+        assert_eq!(status(&mut host, "CPU1"), "halted");
+        let trace = ok(&mut host, json!({"cmd": "trace"}));
+        (
+            trace["probes"][0]["changes"].clone(),
+            trace["probes"][1]["changes"].clone(),
+        )
+    };
+    let whole = pulse(&["1ms"]);
+    // High from the middle of its first time slice to the end of the slice
+    // in which it ended; the picture goes at that moment too.
+    assert_eq!(
+        whole.0,
+        json!([[0, "Z"], [2_500_000, "1"], [305_000_000, "Z"]])
+    );
+    assert_eq!(whole.1, json!([[0, "1"], [305_000_000, "Z"]]));
+    // However the time is cut up, and wherever the cuts fall.
+    let pieces = ["100us"; 10];
+    assert_eq!(whole, pulse(&pieces));
+    assert_eq!(whole, pulse(&["305us", "695us"]));
+    assert_eq!(whole, pulse(&["304999999ps", "1ps", "1ms"]));
+    assert_eq!(whole, pulse(&["3us", "301us", "2us", "694us"]));
+}
+
+#[test]
+fn a_machine_has_a_picture_from_the_moment_it_is_there() {
+    if !spike() {
+        return;
+    }
+    let mut host = screen_board("firmware/paint.elf");
+    // Started, by a settle that moves no time, and not yet run.
+    ok(&mut host, json!({"cmd": "settle"}));
+    assert_eq!(status(&mut host, "CPU1"), "running");
+    assert_eq!(ok(&mut host, json!({"cmd": "state"}))["time_ps"], 0);
+    let frame = host
+        .frame("SCR1")
+        .unwrap()
+        .expect("a picture, if a black one");
+    assert!(frame.rgba.chunks(4).all(|pixel| pixel == [0, 0, 0, 255]));
+    assert_eq!(
+        ok(
+            &mut host,
+            json!({"cmd": "screen", "id": "SCR1", "data": false})
+        )["source"],
+        "CPU1"
+    );
+}
+
+#[test]
+fn every_start_of_a_computer_has_a_number() {
+    if !spike() {
+        return;
+    }
+    let mut host = board("firmware/hello.elf");
+    let boot = |host: &mut Host| {
+        let state = part(host, "CPU1")["state"]["boot"].clone();
+        assert_eq!(
+            ok(host, json!({"cmd": "console", "id": "CPU1"}))["boot"],
+            state
+        );
+        state
+    };
+    assert_eq!(boot(&mut host), Json::Null);
+    ok(&mut host, json!({"cmd": "step", "duration": "1ms"}));
+    assert_eq!(boot(&mut host), 1);
+    // Started again at the very same time zero: another start all the same.
+    ok(&mut host, json!({"cmd": "reset"}));
+    assert_eq!(boot(&mut host), Json::Null);
+    ok(&mut host, json!({"cmd": "step", "duration": "1ms"}));
+    assert_eq!(boot(&mut host), 2);
+    assert_eq!(part(&mut host, "CPU1")["state"]["since_ps"], 0);
+    ok(
+        &mut host,
+        json!({"cmd": "flash", "id": "CPU1", "elf": "firmware/hello.elf"}),
+    );
+    ok(&mut host, json!({"cmd": "step", "duration": "1ms"}));
+    assert_eq!(boot(&mut host), 3);
+}
+
+#[test]
+fn firmware_that_does_not_fit_is_refused_and_firmware_found_later_is_started() {
+    let dir = std::env::temp_dir().join(format!("highball-test-fit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sized = |name: &str, bytes: u64| {
+        // A file of that length with nothing in it: no room is taken.
+        std::fs::File::create(dir.join(name))
+            .unwrap()
+            .set_len(bytes)
+            .unwrap();
+        dir.join(name).to_str().unwrap().to_string()
+    };
+    let mut host = board("");
+    let message = |host: &mut Host, firmware: Json| {
+        let mut request = firmware;
+        request["cmd"] = json!("flash");
+        request["id"] = json!("CPU1");
+        ok(host, request);
+        ok(host, json!({"cmd": "step", "duration": "1ms"}));
+        let computer = part(host, "CPU1");
+        assert_eq!(computer["state"]["status"], "failed");
+        computer["state"]["message"].as_str().unwrap().to_string()
+    };
+    let elf = examples()
+        .join("firmware/hello.elf")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (small, big, huge) = (
+        sized("small", 4096),
+        sized("big", 300 << 20),
+        sized("huge", 3 << 30),
+    );
+    let said = message(
+        &mut host,
+        json!({"elf": elf, "kernel": small, "initrd": big}),
+    );
+    assert!(
+        said.starts_with(
+            "the initial file system is 300.0 MiB, more than fits in the computer's 256 MiB"
+        ),
+        "{said}"
+    );
+    assert!(said.ends_with(&format!("{big:?}")), "{said}");
+    // A disk image named by mistake: an answer, not a crash.
+    let said = message(
+        &mut host,
+        json!({"elf": elf, "kernel": small, "initrd": huge}),
+    );
+    assert!(said.contains("3072.0 MiB"), "{said}");
+    let said = message(&mut host, json!({"elf": elf, "kernel": big}));
+    assert!(said.starts_with("the kernel is 300.0 MiB"), "{said}");
+    let said = message(&mut host, json!({"elf": elf, "kernel": sized("empty", 0)}));
+    assert!(said.starts_with("the kernel is an empty file"), "{said}");
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // Not found where the project was thought to live; told where it does
+    // live, the computer tries again by itself.
+    let mut host = board("");
+    host.set_dir(None);
+    let said = message(&mut host, json!({"elf": "firmware/hello.elf"}));
+    assert!(said.contains("was not found"), "{said}");
+    ok(&mut host, json!({"cmd": "dir", "path": examples()}));
+    assert_eq!(status(&mut host, "CPU1"), "ready");
+    if spike() {
+        ok(&mut host, json!({"cmd": "step", "duration": "1ms"}));
+        assert_eq!(status(&mut host, "CPU1"), "halted");
+    }
+}
+
+#[test]
+fn a_project_saved_somewhere_else_names_its_firmware_from_there() {
+    let firmware = |saved: &Json| saved["project"]["parts"][1]["firmware"].clone();
+    let examples = examples().canonicalize().unwrap();
+    let save = |host: &mut Host, dir: &Path| ok(host, json!({"cmd": "save", "dir": dir}));
+    let mut host = board("firmware/blink.elf");
+    ok(
+        &mut host,
+        json!({"cmd": "flash", "id": "CPU1", "elf": "firmware/blink.elf", "kernel": "firmware/hello.elf", "initrd": "no/such.cpio", "bootargs": "quiet"}),
+    );
+
+    // Where it lives, and with no place given: as it is.
+    let as_it_is = json!({"elf": "firmware/blink.elf", "kernel": "firmware/hello.elf", "initrd": "no/such.cpio", "bootargs": "quiet"});
+    assert_eq!(firmware(&ok(&mut host, json!({"cmd": "save"}))), as_it_is);
+    assert_eq!(firmware(&save(&mut host, &examples)), as_it_is);
+    assert_eq!(
+        firmware(&save(&mut host, &examples.join("firmware").join(".."))),
+        as_it_is
+    );
+
+    // One directory up, one down, and somewhere else altogether: the files
+    // that are there are named from the new place. One that is not there
+    // is found some other way, if at all, and keeps its name.
+    let up = save(&mut host, examples.parent().unwrap());
+    assert_eq!(firmware(&up)["elf"], "examples/firmware/blink.elf");
+    assert_eq!(firmware(&up)["kernel"], "examples/firmware/hello.elf");
+    assert_eq!(firmware(&up)["initrd"], "no/such.cpio");
+    assert_eq!(firmware(&up)["bootargs"], "quiet");
+    assert!(
+        up["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"elf\": \"examples/firmware/blink.elf\"")
+    );
+    assert_eq!(
+        firmware(&save(&mut host, &examples.join("firmware")))["elf"],
+        "blink.elf"
+    );
+    let elsewhere = std::env::temp_dir().canonicalize().unwrap();
+    let named = firmware(&save(&mut host, &elsewhere))["elf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // (Up and over, or straight down: the repository may be anywhere.)
+    assert!(
+        Path::new(&named).is_relative() && named.ends_with("examples/firmware/blink.elf"),
+        "{named}"
+    );
+    assert_eq!(
+        elsewhere.join(&named).canonicalize().unwrap(),
+        examples.join("firmware/blink.elf")
+    );
+
+    // None of which has changed the project, or where it lives.
+    assert_eq!(firmware(&ok(&mut host, json!({"cmd": "save"}))), as_it_is);
+    assert_eq!(part(&mut host, "CPU1")["firmware"], as_it_is);
+    assert_eq!(ok(&mut host, json!({"cmd": "state"}))["can_undo"], true);
+    ok(
+        &mut host,
+        json!({"cmd": "flash", "id": "CPU1", "elf": "firmware/hello.elf"}),
+    );
+    if spike() {
+        ok(&mut host, json!({"cmd": "step", "duration": "1ms"}));
+        assert_eq!(status(&mut host, "CPU1"), "halted");
+    }
+
+    // A project that lives nowhere lives where it is first saved.
+    let mut host = board("");
+    host.set_dir(None);
+    ok(
+        &mut host,
+        json!({"cmd": "flash", "id": "CPU1", "elf": "firmware/hello.elf"}),
+    );
+    assert_eq!(
+        firmware(&save(&mut host, &examples))["elf"],
+        "firmware/hello.elf"
+    );
+    assert_eq!(
+        firmware(&save(&mut host, examples.parent().unwrap()))["elf"],
+        "examples/firmware/hello.elf"
+    );
+    // A name from the root is one from anywhere.
+    let whole = examples.join("firmware/hello.elf");
+    ok(
+        &mut host,
+        json!({"cmd": "flash", "id": "CPU1", "elf": whole}),
+    );
+    assert_eq!(
+        firmware(&save(&mut host, &elsewhere))["elf"],
+        whole.to_str().unwrap()
+    );
+    let refused = host
+        .execute(json!({"cmd": "save", "where": "x"}))
+        .unwrap_err();
+    assert_eq!(refused.code, "bad_request");
 }
 
 #[test]

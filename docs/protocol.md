@@ -74,13 +74,16 @@ in two exact holes. Every edit is an undo step.
 ```
 
 `flash` names what a [computer](computers.md) runs; `console` returns what
-it has printed, `type` types at it (`{"cmd": "type", "id": "CPU1", "text":
+it has printed (with `boot`, the number of the start it printed it in),
+`type` types at it (`{"cmd": "type", "id": "CPU1", "text":
 "on 0\r"}`, for a computer that is running), and `screen` returns the
 picture on a screen. A computer's entry in
 `state` says what it is doing (`status`, and `message` when there is
 something to add), and a screen's which computer it shows (`source`). `dir`
 says where the project lives, which is where firmware named by a relative
-path is looked for first; a server knows that from its project file.
+path is looked for first; a server knows that from its project file. `save`
+takes a `dir` too, the directory the file is going to: if that is not where
+the project lives, the firmware is named from there in what `save` returns.
 
 Computers run only where the session is held by a host that can start them:
 `highball serve` and the Python package both are. The core alone accepts the

@@ -17,23 +17,24 @@
 //
 // The protocol is lines of text:
 //
-//   machine: hello 1 <ticks in a slice>
+//   machine: hello 2 <ticks in a slice>
 //   board:   run <ticks> <inputs, hex>
 //   machine: o <output enable> <output value> <pull-up enable>   (all hex;
 //            one line for every change the pins saw, in order)
 //   machine: t <ticks run>
 //   board:   run <ticks> <inputs, hex>
 //   ...
+//   machine: x <ticks run>      (instead of t: its program has ended)
 //
 // A tick is one count of the machine's timer: 100 ns. The machine stops at
 // the end of the first slice in which its pins changed, and otherwise when
 // the ticks it was given have run out.
 //
-// The GPIO block does one more thing, on Linux: before the machine has had
-// a chance to ask for anything, it takes away the simulator's right to open
-// files, start programs or reach the network (see confine() below). Spike
-// lets the program it runs make system calls on the host's behalf, which is
-// handy on a bench and not what anyone expects of a part on a breadboard.
+// The GPIO block does one more thing: before the machine's program is so
+// much as loaded, it takes away the simulator's right to open files, start
+// programs or reach the network (see confine() below). Spike lets the
+// program it runs make system calls on the host's behalf, which is handy on
+// a bench and not what anyone expects of a part on a breadboard.
 //
 // Built against the headers of the Spike it is loaded into:
 //   c++ -O2 -shared -fPIC -std=c++20 -I<spike prefix>/include bridge.cc
@@ -48,6 +49,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
 #include <cstring>
 #include <fcntl.h>
 #include <ostream>
@@ -55,22 +57,24 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <vector>
 
-#ifdef __linux__
+// Confining the simulator is done with Linux's seccomp, for which system
+// calls have to be known by number, and the registers that carry them by
+// name. Rather than run firmware unconfined where that is not so, this
+// does not build there. (It has only ever run on x86-64.)
+#ifndef __linux__
+#error "highball runs Spike confined, which it can only do on Linux"
+#endif
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
-#if defined(__x86_64__)
-#define HIGHBALL_AUDIT_ARCH AUDIT_ARCH_X86_64
-#elif defined(__aarch64__)
-#define HIGHBALL_AUDIT_ARCH AUDIT_ARCH_AARCH64
-#elif defined(__riscv) && __riscv_xlen == 64
-#define HIGHBALL_AUDIT_ARCH AUDIT_ARCH_RISCV64
-#endif
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "highball runs Spike confined, and this plugin was written for little-endian machines"
 #endif
 
 namespace {
@@ -110,25 +114,122 @@ enum : reg_t {
   _exit(70);
 }
 
-// From here on this process may compute, use the memory it asks for, and
-// read and write what it already has open: the board's socket, and the
-// files its output goes to. Every other system call fails with EPERM.
+// ---------------------------------------------------------- confinement
 //
-// Spike passes system calls of the program it simulates on to the host
-// (its "HTIF" interface: open, write, unlink, ...). Firmware comes with a
-// project file, and opening a project should not be a way to have files
-// on this machine read or removed. The list is of what is allowed, not of
-// what is not, so that nothing has to be thought of to be kept out.
-void confine() {
-#ifdef HIGHBALL_AUDIT_ARCH
+// Spike passes system calls of the program it simulates on to the host (its
+// "HTIF" interface: open, write, unlink, ...). Firmware comes with a project
+// file, and opening a project should not be a way to have files on this
+// machine read, changed or removed. So the simulator is confined, with a
+// seccomp filter, to what it needs to simulate: it may compute, use the
+// memory it asks for, and read and write what it already has open. Every
+// other system call fails with EPERM. The list is of what is allowed, not
+// of what is not, so that nothing has to be thought of to be kept out.
+//
+// That has to be so before the program is loaded, not merely before it
+// runs: Spike looks for a first request as soon as the program is in
+// memory, and a program can come with one. But loading the program is
+// itself opening a file. So the few system calls that name a file are not
+// refused outright: they are stopped and answered here, by
+// answer_for_files(), which knows of one file only. The program was opened
+// before the filter went up, and whoever asks to open that very path is
+// handed what was opened then. Nobody gets to name any other file, the
+// simulator included.
+
+// The registers of a stopped system call: its arguments, and its result.
+#if defined(__x86_64__)
+#define HIGHBALL_AUDIT_ARCH AUDIT_ARCH_X86_64
+auto& argument(ucontext_t* context, int n) {
+  static const int at[] = {REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8, REG_R9};
+  return context->uc_mcontext.gregs[at[n]];
+}
+auto& result(ucontext_t* context) { return context->uc_mcontext.gregs[REG_RAX]; }
+#elif defined(__aarch64__)
+#define HIGHBALL_AUDIT_ARCH AUDIT_ARCH_AARCH64
+auto& argument(ucontext_t* context, int n) { return context->uc_mcontext.regs[n]; }
+auto& result(ucontext_t* context) { return context->uc_mcontext.regs[0]; }
+#elif defined(__riscv) && __riscv_xlen == 64
+#define HIGHBALL_AUDIT_ARCH AUDIT_ARCH_RISCV64
+auto& argument(ucontext_t* context, int n) { return context->uc_mcontext.__gregs[REG_A0 + n]; }
+auto& result(ucontext_t* context) { return context->uc_mcontext.__gregs[REG_A0]; }
+#else
+#error "highball runs Spike confined, and does not know this processor's system calls"
+#endif
+
+// The machine's program: the one file that is still to be opened when the
+// simulator is confined.
+struct program_t {
+  std::string path;
+  // It, open for reading; or why it could not be opened.
+  int fd = -1;
+  int error = EPERM;
+  // The machine is running: nothing is to be opened any more, this neither.
+  bool loaded = false;
+};
+program_t program;
+
+// What a stopped system call gets for an answer. The kernel does not carry
+// these calls out: the caller gets what is put in its result register here.
+void answer_for_files(int, siginfo_t* info, void* stopped) {
+  int saved = errno;
+  ucontext_t* context = (ucontext_t*)stopped;
+  auto arg = [&](int n) { return (unsigned long)argument(context, n); };
+  auto names_program = [&](int n) {
+    const char* path = (const char*)arg(n);
+    return !program.loaded && path && program.path == path;
+  };
+  long answer = -EPERM;
+  int at = 1;  // which argument is the path: the second, after a directory
+  switch (info->si_syscall) {
+#ifdef SYS_open
+    case SYS_open:
+      at = 0;
+      [[fallthrough]];
+#endif
+    case SYS_openat:
+      // Another descriptor of the file as it was opened: for reading.
+      if (names_program(at) && (arg(at + 1) & O_ACCMODE) == O_RDONLY) {
+        answer = program.fd < 0 ? -1 : fcntl(program.fd, F_DUPFD_CLOEXEC, 0);
+        if (answer < 0) answer = program.fd < 0 ? -program.error : -errno;
+      }
+      break;
+#ifdef SYS_access
+    case SYS_access:
+      at = 0;
+      [[fallthrough]];
+#endif
+#ifdef SYS_faccessat2
+    case SYS_faccessat2:
+#endif
+    case SYS_faccessat:
+      // "Is it there, can it be read?" Yes, and no more than that.
+      if (names_program(at) && (arg(at + 1) & ~(unsigned long)R_OK) == 0) answer = 0;
+      break;
+#ifdef SYS_newfstatat
+    case SYS_newfstatat: {
+      // How some C libraries ask about a file they have open: as the file
+      // of no name beside it. About a file with a name, nothing is told.
+      const char* path = (const char*)arg(1);
+      if (path && !*path && (arg(3) & AT_EMPTY_PATH)) {
+        answer = syscall(SYS_fstat, (int)arg(0), (void*)arg(2));
+        if (answer < 0) answer = -errno;
+      }
+      break;
+    }
+#endif
+    default:
+      break;
+  }
+  result(context) = answer;
+  errno = saved;
+}
+
+// Confine the simulator; `path` is the program it has yet to load.
+void confine(const std::string& path) {
   static const long allowed[] = {
     // What is open already.
     SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_close, SYS_fstat, SYS_fcntl, SYS_ioctl, SYS_ppoll,
 #ifdef SYS_poll
     SYS_poll,
-#endif
-#ifdef SYS_newfstatat
-    SYS_newfstatat,
 #endif
     // Memory.
     SYS_mmap, SYS_munmap, SYS_mremap, SYS_mprotect, SYS_madvise, SYS_brk,
@@ -145,6 +246,31 @@ void confine() {
     // The way out.
     SYS_exit, SYS_exit_group,
   };
+  // The calls that name a file: answered by answer_for_files().
+  static const long answered[] = {
+    SYS_openat, SYS_faccessat,
+#ifdef SYS_open
+    SYS_open,
+#endif
+#ifdef SYS_access
+    SYS_access,
+#endif
+#ifdef SYS_faccessat2
+    SYS_faccessat2,
+#endif
+#ifdef SYS_newfstatat
+    SYS_newfstatat,
+#endif
+  };
+
+  program.path = path;
+  program.fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (program.fd < 0) program.error = errno;  // for Spike to hear, and report
+  struct sigaction answering {};
+  answering.sa_sigaction = answer_for_files;
+  answering.sa_flags = SA_SIGINFO;
+  if (sigaction(SIGSYS, &answering, nullptr) != 0) give_up("cannot confine the simulator (sigaction)");
+
   std::vector<sock_filter> filter = {
     // These numbers mean what they mean on this architecture only.
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
@@ -152,33 +278,60 @@ void confine() {
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
   };
-  for (long number : allowed) {
+  auto when = [&](long number, uint32_t then) {
     filter.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)number, 0, 1));
-    filter.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-  }
+    filter.push_back(BPF_STMT(BPF_RET | BPF_K, then));
+  };
+  for (long number : allowed) when(number, SECCOMP_RET_ALLOW);
+  for (long number : answered) when(number, SECCOMP_RET_TRAP);
   filter.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM));
-  sock_fprog program = {(unsigned short)filter.size(), filter.data()};
-  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) {
+  sock_fprog rules = {(unsigned short)filter.size(), filter.data()};
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &rules) != 0) {
     give_up("cannot confine the simulator (seccomp)");
   }
-#endif
+}
+
+// The program is in memory and the machine is running: from here on no
+// file can be named at all.
+void confine_for_good() {
+  if (program.loaded) return;
+  program.loaded = true;
+  if (program.fd >= 0) close(program.fd);
+  program.fd = -1;
 }
 
 }  // namespace
 
 class highball_gpio_t : public abstract_device_t {
  public:
-  highball_gpio_t(const sim_t* sim, const std::string& path) : sim(sim) {
+  highball_gpio_t(const sim_t* sim, const std::string& path, const std::string& program) : sim(sim) {
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     if (fd < 0 || path.size() >= sizeof address.sun_path) give_up("socket");
     memcpy(address.sun_path, path.c_str(), path.size() + 1);
     if (connect(fd, (sockaddr*)&address, sizeof address) != 0) give_up(path.c_str());
+    // Everything this plugin has to open is open (the frame buffer's file
+    // was made before this, see below).
+    confine(program);
     char hello[64];
-    snprintf(hello, sizeof hello, "hello 1 %zu\n", sim_t::INTERLEAVE / sim_t::INSNS_PER_RTC_TICK);
+    snprintf(hello, sizeof hello, "hello 2 %zu\n", sim_t::INTERLEAVE / sim_t::INSNS_PER_RTC_TICK);
     report = hello;
     wait();
+  }
+
+  // Spike is on its way out: the machine's program has ended. Say how far
+  // it got, and what its pins did on the way, so that the board can let go
+  // of them at the right moment and not at whatever moment it finds out.
+  ~highball_gpio_t() override {
+    char line[48];
+    snprintf(line, sizeof line, "x %llu\n", (unsigned long long)run);
+    report += line;
+    for (size_t sent = 0; sent < report.size();) {
+      ssize_t n = write(fd, report.data() + sent, report.size() - sent);
+      if (n <= 0) break;
+      sent += n;
+    }
   }
 
   bool load(reg_t addr, size_t len, uint8_t* bytes) override {
@@ -235,12 +388,8 @@ class highball_gpio_t : public abstract_device_t {
   }
 
   void tick(reg_t rtc_ticks) override {
-    // The first tick comes after everything has been loaded and before
-    // Spike looks at what the machine wants of the host for the first time.
-    if (!confined) {
-      confined = true;
-      confine();
-    }
+    // By the first tick the program is in memory.
+    confine_for_good();
     run += rtc_ticks;
     if (report.empty() && run < lease) return;
     char line[48];
@@ -312,7 +461,6 @@ class highball_gpio_t : public abstract_device_t {
 
   const sim_t* sim;
   int fd = -1;
-  bool confined = false;
   std::string report;
   uint64_t lease = 0;
   uint64_t run = 0;
@@ -352,17 +500,20 @@ class highball_fb_t : public abstract_mem_t {
   size_t bytes;
 };
 
-// --device=highball_gpio,<socket path>
+// --device=highball_gpio,<socket path>,<the program Spike is to load>
+// To be given after highball_fb: this is where the simulator loses the
+// right to open files.
 static highball_gpio_t* highball_gpio_parse(const void*, const sim_t* sim, reg_t* base, const std::vector<std::string>& args) {
-  if (args.size() != 1) {
+  if (args.size() != 2) {
     errno = EINVAL;
-    give_up("highball_gpio takes the path of the board's socket");
+    give_up("highball_gpio takes the path of the board's socket and that of the program");
   }
   *base = GPIO_BASE;
-  return new highball_gpio_t(sim, args[0]);
+  return new highball_gpio_t(sim, args[0], args[1]);
 }
 
 // --device=highball_fb,<file>,<width>,<height>
+// To be given before highball_gpio, while a file can still be made.
 static highball_fb_t* highball_fb_parse(const void*, const sim_t*, reg_t* base, const std::vector<std::string>& args) {
   if (args.size() != 3) {
     errno = EINVAL;

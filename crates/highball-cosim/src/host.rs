@@ -51,10 +51,13 @@ struct Machine {
     running: Running,
     /// Board time at which its next time slice starts.
     clock: Time,
-    /// Board time at which it was started.
+    /// Board time at which it was started, and the how-manieth start of
+    /// this computer that was.
     since: Time,
-    /// What it has done to its pins that the board has yet to see.
-    pending: VecDeque<(Time, Pins)>,
+    boot: u64,
+    /// What it has done to its pins that the board has yet to see. `None`
+    /// is its last act: letting go of all of them, as its program ends.
+    pending: VecDeque<(Time, Option<Pins>)>,
     /// Everything it has printed, less `dropped` bytes from the start.
     console: Vec<u8>,
     dropped: u64,
@@ -89,6 +92,8 @@ pub struct Host {
     dir: Option<PathBuf>,
     spike: Option<Spike>,
     machines: BTreeMap<String, Machine>,
+    /// How many times each computer has been started.
+    boots: BTreeMap<String, u64>,
     /// Bumped when anything about a machine that the state reports changes.
     changes: u64,
 }
@@ -121,6 +126,47 @@ struct SettleArgs {
 struct DirArgs {
     #[serde(default)]
     path: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveArgs {
+    /// The directory of the file that the project is being saved to.
+    #[serde(default)]
+    dir: Option<PathBuf>,
+}
+
+/// A path as it is, less the `.` and `..` in it: what it would lead to,
+/// were there no links on the way.
+fn tidy(path: &Path) -> PathBuf {
+    let mut tidy = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                tidy.pop();
+            }
+            other => tidy.push(other),
+        }
+    }
+    tidy
+}
+
+/// The way from the directory `from` to `to`: `../firmware/blink.elf`.
+/// Both are whole paths, from the root.
+fn way(from: &Path, to: &Path) -> PathBuf {
+    let (from, to) = (tidy(from), tidy(to));
+    let shared = from
+        .components()
+        .zip(to.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut way = PathBuf::new();
+    for _ in from.components().skip(shared) {
+        way.push("..");
+    }
+    way.extend(to.components().skip(shared));
+    way
 }
 
 #[derive(Deserialize)]
@@ -223,6 +269,7 @@ impl Host {
             dir: None,
             spike: None,
             machines: BTreeMap::new(),
+            boots: BTreeMap::new(),
             changes: 0,
         }
     }
@@ -276,15 +323,24 @@ impl Host {
         let elf = self.find(&firmware.elf)?;
         let optional = |name: &str| (!name.is_empty()).then(|| self.find(name)).transpose();
         let (kernel, initrd) = (optional(&firmware.kernel)?, optional(&firmware.initrd)?);
-        let initrd_range = match &initrd {
-            Some(path) => {
-                let size = std::fs::metadata(path)
-                    .map_err(|e| error("bad_firmware", format!("{}: {e}", path.display())))?
-                    .len();
-                Some(machine::initrd_range(size))
-            }
-            None => None,
+        // Spike leaves out, without a word, a file that does not fit in the
+        // machine's memory. Better to say so than to start a machine that
+        // looks for a kernel which is not there.
+        let size = |path: &PathBuf| {
+            let meta = std::fs::metadata(path);
+            meta.map(|meta| meta.len())
+                .map_err(|e| error("bad_firmware", format!("{}: {e}", path.display())))
         };
+        let kernel_size = kernel.as_ref().map(size).transpose()?;
+        let initrd_size = initrd.as_ref().map(size).transpose()?;
+        let initrd_range = machine::fit(kernel_size, initrd_size).map_err(|what| {
+            let named = if what.starts_with("the kernel") {
+                &firmware.kernel
+            } else {
+                &firmware.initrd
+            };
+            error("bad_firmware", format!("{what}: {named:?}"))
+        })?;
         let bootargs = if firmware.bootargs.is_empty() && kernel.is_some() {
             machine::DEFAULT_BOOTARGS
         } else {
@@ -308,41 +364,64 @@ impl Host {
         )
     }
 
+    /// Let go of every pin of a computer: its machine is no more.
+    fn release(&mut self, id: &str) {
+        let released = vec![Signal::Z; COMPUTER_PINS.len()];
+        self.session.sim_mut().set_computer_pins(id, &released);
+    }
+
+    /// Whether the machine of `id`, if it has one, is still the machine of
+    /// what is on the board: the same firmware, in the same life of a
+    /// computer that is on.
+    fn current(&self, id: &str, machine: &Machine) -> bool {
+        let part = self.session.project().find(id).filter(|part| part.id == id);
+        let Some(PartSpec::Computer { firmware, .. }) = part.map(|part| &part.spec) else {
+            return false;
+        };
+        let state = self.session.sim().computer(id);
+        *firmware == machine.firmware
+            && state.is_some_and(|state| state.on() && state.epoch == machine.epoch)
+    }
+
     /// Make the machines match the board: one that was running for a
     /// computer that has since been removed, reflashed, switched off or
-    /// reset is stopped; with `start`, one is started for every computer
-    /// that is on, has firmware and has none.
+    /// reset is stopped, and its pins are let go; with `start`, one is
+    /// started for every computer that is on, has firmware and has none.
     fn reconcile(&mut self, start: bool) {
-        let computers: Vec<(String, Firmware, u64, bool)> = self
-            .session
-            .project()
-            .parts
+        let over: Vec<String> = self
+            .machines
             .iter()
-            .filter_map(|part| match &part.spec {
-                PartSpec::Computer { firmware, .. } => {
-                    let state = self.session.sim().computer(&part.id)?;
-                    Some((part.id.clone(), firmware.clone(), state.epoch, state.on()))
-                }
-                _ => None,
-            })
+            .filter(|(id, machine)| !self.current(id, machine))
+            .map(|(id, _)| id.clone())
             .collect();
-        let before = self.machines.len();
-        self.machines.retain(|id, machine| {
-            computers.iter().any(|(computer, firmware, epoch, on)| {
-                computer == id && *firmware == machine.firmware && *epoch == machine.epoch && *on
-            })
-        });
-        if self.machines.len() != before {
+        for id in over {
+            self.machines.remove(&id);
+            // Whatever the old program was driving, nobody is driving now.
+            self.release(&id);
             self.changes += 1;
         }
         if !start {
             return;
         }
+        let waiting: Vec<(String, Firmware, u64)> = self
+            .session
+            .project()
+            .parts
+            .iter()
+            .filter_map(|part| match &part.spec {
+                PartSpec::Computer { firmware, .. }
+                    if !firmware.is_blank() && !self.machines.contains_key(&part.id) =>
+                {
+                    let state = self.session.sim().computer(&part.id)?;
+                    state
+                        .on()
+                        .then(|| (part.id.clone(), firmware.clone(), state.epoch))
+                }
+                _ => None,
+            })
+            .collect();
         let now = self.session.sim().time();
-        for (id, firmware, epoch, on) in computers {
-            if !on || firmware.is_blank() || self.machines.contains_key(&id) {
-                continue;
-            }
+        for (id, firmware, epoch) in waiting {
             let running = match self.boot(&firmware) {
                 Ok(emulator) => Running::Up(Box::new(emulator)),
                 Err(e) => Running::Failed(e.message),
@@ -352,6 +431,8 @@ impl Host {
                     .sim_mut()
                     .set_computer_pins(&id, &signals(Pins::default()));
             }
+            let boot = self.boots.entry(id.clone()).or_insert(0);
+            *boot += 1;
             self.machines.insert(
                 id,
                 Machine {
@@ -360,6 +441,7 @@ impl Host {
                     running,
                     clock: now,
                     since: now,
+                    boot: *boot,
                     pending: VecDeque::new(),
                     console: Vec::new(),
                     dropped: 0,
@@ -367,6 +449,23 @@ impl Host {
             );
             self.changes += 1;
         }
+    }
+
+    /// Whether some computer that has firmware is not running: switched
+    /// off, in reset, halted, or unable to start. The board may yet switch
+    /// such a one on (or off and on again) by itself.
+    fn some_idle(&self) -> bool {
+        self.session
+            .project()
+            .parts
+            .iter()
+            .any(|part| match &part.spec {
+                PartSpec::Computer { firmware, .. } if !firmware.is_blank() => {
+                    let machine = self.machines.get(&part.id);
+                    !machine.is_some_and(|machine| matches!(machine.running, Running::Up(_)))
+                }
+                _ => false,
+            })
     }
 
     /// Show the board every pin change that is due by now.
@@ -378,7 +477,11 @@ impl Host {
                 .is_some_and(|(time, _)| *time <= now)
             {
                 let (_, pins) = machine.pending.pop_front().expect("just seen");
-                self.session.sim_mut().set_computer_pins(id, &signals(pins));
+                let drive = match pins {
+                    Some(pins) => signals(pins),
+                    None => vec![Signal::Z; COMPUTER_PINS.len()],
+                };
+                self.session.sim_mut().set_computer_pins(id, &drive);
             }
         }
     }
@@ -425,25 +528,37 @@ impl Host {
             machine.console.drain(..excess);
             machine.dropped += excess as u64;
         }
-        match ran {
-            Ran::Stopped { ticks, pins } => {
-                // The pins moved during the last slice of the run: in this
-                // order, at moments nobody knows. Spread them over it.
-                let end = machine.clock + ticks * TICK;
-                let start = end - slice * TICK;
-                let count = pins.len() as u64;
-                for (i, state) in pins.into_iter().enumerate() {
-                    let at = start + (i as u64 + 1) * (slice * TICK) / (count + 1);
-                    machine.pending.push_back((at, state));
-                }
-                machine.clock = end;
+        // The pins moved during the last slice of a run: in this order, at
+        // moments nobody knows. Spread them over it.
+        let spread = |machine: &mut Machine, ticks: u64, pins: Vec<Pins>| {
+            let end = machine.clock + ticks * TICK;
+            let start = end.saturating_sub(slice * TICK).max(machine.clock);
+            let count = pins.len() as u64;
+            for (i, state) in pins.into_iter().enumerate() {
+                let at = start + (i as u64 + 1) * (end - start) / (count + 1);
+                machine.pending.push_back((at, Some(state)));
             }
-            Ran::Exited { code } => {
+            machine.clock = end;
+        };
+        match ran {
+            Ran::Stopped { ticks, pins } => spread(machine, ticks, pins),
+            Ran::Exited { code, ran } => {
                 let said = emulator.complaints();
                 machine.running = Running::Halted { code, said };
-                machine.pending.clear();
-                let released = vec![Signal::Z; COMPUTER_PINS.len()];
-                self.session.sim_mut().set_computer_pins(id, &released);
+                match ran {
+                    // It said how far it got: its pins are let go there,
+                    // after whatever it last did to them.
+                    Some((ticks, pins)) => {
+                        spread(machine, ticks, pins);
+                        machine.pending.push_back((machine.clock, None));
+                    }
+                    // It did not (Spike itself was stopped, or fell over):
+                    // there is no knowing when, so now.
+                    None => {
+                        machine.pending.clear();
+                        self.release(id);
+                    }
+                }
                 self.changes += 1;
             }
         }
@@ -485,6 +600,14 @@ impl Host {
                 }
                 if matches!(machine.running, Running::Up(_)) {
                     target = target.min(machine.clock);
+                }
+            }
+            // And while a computer waits to be switched on, no further than
+            // the next thing the board does by itself: that may be what
+            // switches it on, and it starts then, not when this step ends.
+            if self.some_idle() {
+                if let Some(next) = self.session.sim_mut().next_event_time() {
+                    target = target.min(next.max(now));
                 }
             }
             let outcome = self
@@ -594,6 +717,51 @@ impl Host {
 
     /// The firmware of the computer called `id`, and its id as the project
     /// spells it.
+    /// The project, as it is to be written to a file in `dir` (or, with
+    /// none, as it is).
+    ///
+    /// A project names its firmware from where the project file is. Written
+    /// into another directory than the one this project lives in, the file
+    /// has to name it from there, or what it names is not found from there:
+    /// so in the file, and only there, the names lead from `dir` to the
+    /// same files. The project itself stays as it is, where it lives; one
+    /// that lived nowhere yet lives in `dir` from now on.
+    fn save(&mut self, dir: Option<PathBuf>) -> Result<Json> {
+        let absolute = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| tidy(dir));
+        let (Some(to), Some(home)) = (
+            dir.as_deref().map(absolute),
+            self.dir.as_deref().map(absolute),
+        ) else {
+            if let Some(dir) = dir.filter(|dir| dir.is_absolute()) {
+                self.dir = Some(dir);
+            }
+            return self.session.execute(json!({ "cmd": "save" }));
+        };
+        let mut project = self.session.project().clone();
+        if to != home && to.is_absolute() && home.is_absolute() {
+            for part in &mut project.parts {
+                let PartSpec::Computer { firmware, .. } = &mut part.spec else {
+                    continue;
+                };
+                for name in [
+                    &mut firmware.elf,
+                    &mut firmware.kernel,
+                    &mut firmware.initrd,
+                ] {
+                    // Those it finds next to itself; a name that is found
+                    // some other way is found that way from anywhere.
+                    let here = home.join(&*name);
+                    if !name.is_empty() && Path::new(&*name).is_relative() && here.is_file() {
+                        if let Some(from_there) = way(&to, &here).to_str() {
+                            *name = from_there.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(json!({ "project": project, "text": project.to_file_text() }))
+    }
+
     fn computer(&self, id: &str) -> Result<(String, Firmware)> {
         let part = self.session.project().require(id)?;
         match &part.spec {
@@ -701,6 +869,7 @@ impl Host {
                     entry["exit_code"] = json!(code);
                 }
                 if let Some(machine) = self.machines.get(&id) {
+                    entry["boot"] = json!(machine.boot);
                     entry["since_ps"] = json!(machine.since);
                     entry["console"] = json!(machine.dropped + machine.console.len() as u64);
                 }
@@ -713,7 +882,8 @@ impl Host {
     fn console(&self, id: &str, from: Option<u64>) -> Result<Json> {
         let (id, firmware) = self.computer(id)?;
         let (status, message, _) = self.status(&id, &firmware);
-        let (text, from, next) = match self.machines.get(&id) {
+        let machine = self.machines.get(&id);
+        let (text, from, next) = match machine {
             Some(machine) => {
                 let end = machine.dropped + machine.console.len() as u64;
                 let from = from.unwrap_or(0).clamp(machine.dropped, end);
@@ -731,6 +901,9 @@ impl Host {
             "id": id,
             "status": status,
             "message": message,
+            // Which start of the computer this is the console of: offsets
+            // into one mean nothing in another.
+            "boot": machine.map(|machine| machine.boot),
             "from": from,
             "next": next,
             "text": text,
@@ -785,7 +958,9 @@ impl Host {
         else {
             return Ok(None);
         };
-        let mut rgba = emulator.frame()?;
+        let Some(mut rgba) = emulator.frame()? else {
+            return Ok(None);
+        };
         let (width, height) = SCREEN_SIZE;
         rgba.resize(width as usize * height as usize * 4, 0);
         // The fourth byte of a pixel means nothing to the machine.
@@ -848,6 +1023,10 @@ impl Host {
                 let SettleArgs { max, max_events } = parse(cmd, request)?;
                 self.settle(max.map(|max| max.0), max_events)
             }
+            "save" => {
+                let SaveArgs { dir } = parse(cmd, request)?;
+                self.save(dir)
+            }
             "dir" => {
                 let DirArgs { path } = parse(cmd, request)?;
                 if let Some(path) = &path {
@@ -859,6 +1038,13 @@ impl Host {
                     }
                 }
                 self.dir = path;
+                // A computer whose firmware was not found may find it now.
+                let before = self.machines.len();
+                self.machines
+                    .retain(|_, machine| !matches!(machine.running, Running::Failed(_)));
+                if self.machines.len() != before {
+                    self.changes += 1;
+                }
                 Ok(json!({ "dir": self.dir }))
             }
             "console" => {
@@ -884,8 +1070,9 @@ impl Host {
                     // Flashing starts the computer afresh, even with the
                     // same firmware as before.
                     "flash" => {
-                        if let Some(id) = result["id"].as_str() {
-                            self.machines.remove(id);
+                        if let Some(id) = result["id"].as_str().map(str::to_string) {
+                            self.machines.remove(&id);
+                            self.release(&id);
                             self.changes += 1;
                         }
                     }
@@ -893,6 +1080,9 @@ impl Host {
                     "diagnostics" => self.with_machine_diagnostics(&mut result),
                     "help" => {
                         let commands = &mut result["commands"];
+                        commands["save"] = json!(
+                            "Return the project, as an object (\"project\") and as the text of a file (\"text\"). Args: dir (optional: the directory the file will be in. If that is not where the project lives, the firmware it names from where it lives is named from there in what is returned; a project that lives nowhere yet lives there from now on)."
+                        );
                         commands["dir"] = json!(
                             "Say where the project lives: firmware files it names by a relative path are looked for there first. Args: path (a directory; leave it out to forget the place)."
                         );

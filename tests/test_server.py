@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import runpy
+import shutil
 import signal
 import socket
 import struct
@@ -289,6 +290,35 @@ def test_ctrl_c_stops_the_server_even_with_a_page_open(serve):
     ui.close()
 
 
+def test_check_says_what_a_computer_has_to_say(binary, tmp_path):
+    def check(firmware: dict | None) -> tuple[int, list[str]]:
+        s = hb.Session()
+        s.place("power", vcc="T+1", gnd="T-1")
+        s.place("computer", at="G3", **({"firmware": firmware} if firmware else {}))
+        s.connect("CPU1.VCC", "T+")
+        s.connect("CPU1.GND", "T-")
+        project = tmp_path / "board.json"
+        project.write_text(json.dumps(s.save()))
+        ran = subprocess.run([str(binary), "check", str(project)], capture_output=True, text=True, cwd=tmp_path, timeout=120)
+        return ran.returncode, ran.stdout.splitlines()
+
+    # Nothing flashed: said, and no error.
+    status, lines = check(None)
+    assert status == 0
+    assert lines[0] == "note: CPU1 (computer) has nothing to run: flash a program into it [no_firmware]"
+    assert lines[-1].endswith("board.json: 4 parts, 1 diagnostics, 0 errors")
+    # A program that is not there: found next to the project file, or not.
+    status, lines = check({"elf": "firmware/no-such.elf"})
+    assert status == 0
+    assert lines[0].startswith('warning: CPU1 (computer) cannot run: the firmware file "firmware/no-such.elf" was not found')
+    assert lines[0].endswith("[emulator_failed]")
+    if machines.missing() is None:
+        (tmp_path / "firmware").mkdir()
+        shutil.copy(ROOT / "examples" / "firmware" / "blink.elf", tmp_path / "firmware" / "blink.elf")
+        status, lines = check({"elf": "firmware/blink.elf"})
+        assert (status, lines) == (0, [f"{tmp_path / 'board.json'}: 4 parts, 0 diagnostics, 0 errors"])
+
+
 def test_a_missing_project_file_is_an_error_not_an_empty_board(binary, tmp_path):
     # The path is right, but relative to some other directory.
     wrong_place = subprocess.run(
@@ -420,9 +450,66 @@ def test_a_computer_keeps_time_with_the_servers_clock(serve):
     rises = [time for time, level in s.trace()["led"][1:] if level == "1"]
     assert len(rises) >= 2
     assert all(abs(b - a - 500_000_000_000) < 20_000_000 for a, b in zip(rises, rises[1:])), rises
-    # Stopping the server stops the simulators it started.
-    children = lambda: subprocess.run(["pgrep", "-P", str(serve.processes[-1].pid)], capture_output=True, text=True).stdout.split()
-    assert len(children()) == 1
-    serve.processes[-1].send_signal(signal.SIGINT)
-    serve.processes[-1].wait(timeout=5)
-    wait_until(lambda: not any(pathlib.Path(f"/proc/{pid}").exists() for pid in children()), 5)
+
+
+def simulators(process) -> list[str]:
+    """The processes that a server has started: its computers' simulators."""
+    found = subprocess.run(["pgrep", "-P", str(process.pid)], capture_output=True, text=True)
+    return found.stdout.split()
+
+
+@machines.needs_spike
+@pytest.mark.parametrize("asked", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_a_server_that_is_stopped_stops_its_simulators_and_clears_up(serve, tmp_path, monkeypatch, asked):
+    # Each computer has a directory of its own where such things are kept,
+    # which is memory: here, somewhere to look.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    url = serve(ROOT / "examples" / "pin_monitor.json")
+    s = hb.attach(url)
+    wait_until(lambda: s.part("CPU1")["state"]["status"] == "running")
+    process = serve.processes[-1]
+    running = simulators(process)
+    assert len(running) == 1
+    (kept,) = tmp_path.iterdir()
+    assert kept.name == f"highball-{process.pid}-0"
+    assert {"console", "screen", "lock"} <= {path.name for path in kept.iterdir()}
+
+    # By Ctrl+C, by `kill`, by the terminal going away: all the same.
+    process.send_signal(asked)
+    assert process.wait(timeout=5) == 0
+    wait_until(lambda: not any(pathlib.Path(f"/proc/{pid}").exists() for pid in running), 5)
+    assert list(tmp_path.iterdir()) == []
+
+
+@machines.needs_spike
+def test_what_a_killed_server_leaves_behind_is_cleared_by_the_next(serve, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    first = hb.attach(serve(ROOT / "examples" / "pin_monitor.json"))
+    wait_until(lambda: first.part("CPU1")["state"]["status"] == "running")
+    killed = serve.processes[-1]
+    (left,) = tmp_path.iterdir()
+    # No chance to clear up; the simulator notices that nobody is there.
+    running = simulators(killed)
+    killed.kill()
+    killed.wait(timeout=5)
+    wait_until(lambda: not any(pathlib.Path(f"/proc/{pid}").exists() for pid in running), 5)
+    assert left.is_dir() and (left / "screen").stat().st_size == 640 * 480 * 4
+
+    # A directory is not judged while it is new: it could be one that is
+    # just being made. So: one that is in use, and has been for a while.
+    second = hb.attach(serve(ROOT / "examples" / "pin_monitor.json"))
+    wait_until(lambda: second.part("CPU1")["state"]["status"] == "running")
+    in_use = tmp_path / f"highball-{serve.processes[-1].pid}-0"
+    assert left.is_dir() and in_use.is_dir()
+    for directory in (left, in_use):
+        os.utime(directory, (time.time() - 60, time.time() - 60))
+
+    # The next server to start a computer finds the one nobody has, and
+    # leaves the one somebody has.
+    third = hb.attach(serve(ROOT / "examples" / "pin_monitor.json"))
+    wait_until(lambda: third.part("CPU1")["state"]["status"] == "running")
+    assert not left.exists()
+    assert in_use.is_dir() and second.screen("SCR1") is not None
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        f"highball-{process.pid}-0" for process in serve.processes[1:]
+    )

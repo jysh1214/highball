@@ -51,7 +51,9 @@ further. To leave the build out for good, say so once in
 
 Whichever Spike it is, the piece that joins it to the board is compiled the
 first time a computer starts, once for each Spike, with `c++` (or whatever
-`CXX` names).
+`CXX` names). It is kept in `~/.cache/highball`, which has to be a
+directory of your own: what is found there is run as you, so one that
+belongs to somebody else is refused.
 
 The Spike in `third-party/` is 1.1.1-dev, commit `2c300cd9`, and that is the
 one highball is written against and tested with, on Linux. Without any
@@ -61,11 +63,19 @@ running says in the [diagnostics](#diagnostics) what is missing.
 **Firmware is kept in its box.** Spike by itself lets the program it runs
 open, write and delete files on the machine it runs on, which is not what
 anyone expects of opening a project. Under highball the simulator is
-confined before the program's first request is heard (a seccomp filter):
-it can compute, and use what highball opened for it, and nothing else. The
-files a project names as firmware are still read, so a project can make
-any file you can read part of what its computer sees; the computer has
-nowhere to send it but its own screen and console.
+confined before the program is so much as loaded (a seccomp filter): it
+can compute, and use what highball opened for it, and nothing else. No
+file can be opened, removed or asked about: not by running code, and not
+by a request that is already in the program's file when it is loaded,
+which Spike would carry out before the first instruction. The files a
+project names as firmware are still read, so a project can make any file
+you can read part of what its computer sees; the computer has nowhere to
+send it but its own screen and console.
+
+This is done with what Linux offers, on x86-64, 64-bit Arm and 64-bit
+RISC-V (and has been run on the first of these only). Anywhere else the
+piece that joins Spike to the board does not build, and a computer says
+so instead of running unconfined.
 
 The example programs are in the repository ready to run. Linux has to be
 [built](#linux).
@@ -136,7 +146,14 @@ names, not the contents.
 
 A name that is not absolute is looked for next to the project file, then in
 the directory the server or script runs in, then in the directory
-`HIGHBALL_FIRMWARE` names. Flashing a computer that is on restarts it.
+`HIGHBALL_FIRMWARE` names. Flashing a computer that is on restarts it. A
+kernel or a file system that does not fit in the computer's 256 MiB of
+memory is refused, and the computer says which.
+
+Because the names are from where the project file is, a script that saves
+a project somewhere else than it lives (`save("elsewhere/board.json")`)
+gets a file in which they are from there: `firmware/blink.elf` next to the
+project is `../examples/firmware/blink.elf` in a copy beside `examples`.
 
 In the browser, select the computer: its panel has the four fields and a
 **Flash and restart** button. From a script it is `flash`
@@ -284,9 +301,9 @@ picture.save("screen.png")
 | `flash(id, elf, kernel=, initrd=, bootargs=)` | Name the firmware. With no file at all, wipe the computer |
 | `console(id)` | What it has printed since it started, as plain text (`raw=True` keeps color codes) |
 | `type(id, text)` | Type at its console: the text arrives on its serial port as time moves. `"\n"` or `"\r"` is Enter |
-| `expect(id, text, within="10s")` | Let time pass until `text` is in the console; `HighballError("timeout")` if it never is |
+| `expect(id, text, within="10s")` | Let time pass until `text` is printed, reading on from what the last `expect` found; `HighballError("timeout")` if it never is |
 | `screen(id)` | The picture on a screen, or straight out of a computer: a `Picture` with `width`, `height`, `rgba`, `pixel(x, y)`, `png()` and `save(path)` |
-| `set_dir(path)` | Where relative firmware names are looked for first. `load` and `save` set it to where the file is |
+| `set_dir(path)` | Where the project lives: relative firmware names are looked for there first. `load` sets it to where the file is, and so does the first `save` of a project that has no place yet |
 
 `type` and `expect` together are a conversation:
 
@@ -330,7 +347,9 @@ The [protocol](protocol.md) commands behind these are `flash`, `console`,
 the computer is running.
 
 `console` returns `text` and `next`; pass `next` back as `from` to get only
-what is new. `screen` returns the picture as base64 in `data` (640 × 480
+what is new. Its `boot` (also in the computer's state) counts the
+computer's starts: an offset into the console of one start means nothing in
+that of another. `screen` returns the picture as base64 in `data` (640 × 480
 pixels of four bytes: red, green, blue, 255) and a `frame` checksum that
 changes when the picture does; `"data": false` asks for the checksum alone.
 A server also gives the picture as plain bytes at `GET /api/screen/ID`
@@ -355,7 +374,9 @@ So software that changes a pin and then reads what the board made of it has
 to let 5 µs pass in between (as `blink.c` does after switching on a
 pull-up). Everything is exact and repeatable: the same board and firmware
 give the same picture and the same waveforms every time, however the time
-is cut into steps.
+is cut into steps. A computer that the board itself switches on (a chip
+lets go of `RST`) starts at that moment, and a program that ends lets go of
+its pins at the end of the slice it ended in.
 
 In real time it depends on what the software does. Asleep, waiting for its
 timer or for a pin, a computer costs next to nothing; computing flat out, it
@@ -374,7 +395,7 @@ Besides [the usual ones](simulation.md#diagnostics):
 | Code | Severity | Meaning |
 |---|---|---|
 | `unpowered` | warning | A computer's or a screen's power pins are not connected |
-| `emulator_failed` | warning | A computer cannot run: Spike or a firmware file was not found, or would not start |
+| `emulator_failed` | warning | A computer cannot run: Spike or a firmware file was not found, a file does not fit in its memory, or Spike would not start |
 | `halted` | warning, info | A computer's program has ended (info if it ended with 0) |
 | `in_reset` | info | A computer's `RST` is held low |
 | `no_firmware` | info | A computer is on with nothing flashed into it |

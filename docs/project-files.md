@@ -27,7 +27,9 @@ highball check board.json          # load, settle, print the diagnostics
 highball check board.json --json   # the same as JSON
 ```
 
-`check` exits non-zero if the project has an error.
+`check` exits non-zero if the project has an error. A computer on the board
+is started for it, so that what it has to say is there too: nothing flashed
+into it, a firmware file that is not found.
 
 ## Holes
 
@@ -70,7 +72,9 @@ and `com2` for the cathode; grounding either one is enough. Its live state
 says which segments are lit and which digit that makes.
 
 A computer's firmware is kept as file names, not contents: a name that is
-not absolute is looked for next to the project file.
+not absolute is looked for next to the project file. (So a project file
+that is moved takes its firmware along, or is saved to its new place by
+the Python API's `save`, which names the firmware from there.)
 
 ```json
 {

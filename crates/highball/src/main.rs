@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 use highball_core::Session;
 use highball_core::chip::{ChipDef, parse_spec_toml};
 use highball_core::project::Project;
-use highball_core::sim::Severity;
+use highball_cosim::Host;
 use serde_json::json;
 
 #[derive(Parser)]
@@ -67,34 +67,51 @@ fn open(path: &Path) -> Result<Session, String> {
 }
 
 fn check(path: &Path, as_json: bool) -> Result<ExitCode, String> {
-    let mut session = open(path)?;
-    let settled = session.execute(json!({ "cmd": "settle" }));
-    let diagnostics = session.sim().diagnostics();
+    // With its computers, as a server would have it: what one of them has
+    // to say (no firmware, a file that is not there) is part of the answer.
+    let mut host = Host::new(open(path)?);
+    let beside = path.canonicalize().ok();
+    host.set_dir(
+        beside
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf),
+    );
+    let settled = host.execute(json!({ "cmd": "settle" }));
+    let diagnostics = host
+        .execute(json!({ "cmd": "diagnostics" }))
+        .map_err(|e| e.message)?;
+    let diagnostics = diagnostics.as_array().cloned().unwrap_or_default();
     let errors = diagnostics
         .iter()
-        .filter(|d| d.severity == Severity::Error)
+        .filter(|d| d["severity"] == "error")
         .count();
 
     if as_json {
         let report = json!({
             "settled": settled.is_ok(),
-            "time": highball_core::time::format_time(session.sim().time()),
+            "time": highball_core::time::format_time(host.session().sim().time()),
             "diagnostics": diagnostics,
         });
         println!("{report:#}");
     } else {
         for diagnostic in &diagnostics {
-            let severity = match diagnostic.severity {
-                Severity::Error => "error",
-                Severity::Warning => "warning",
-                Severity::Info => "note",
+            let severity = match diagnostic["severity"].as_str() {
+                Some("info") => "note",
+                Some(other) => other,
+                None => "note",
             };
-            println!("{severity}: {} [{}]", diagnostic.message, diagnostic.code);
+            let (message, code) = (&diagnostic["message"], &diagnostic["code"]);
+            println!(
+                "{severity}: {} [{}]",
+                message.as_str().unwrap_or_default(),
+                code.as_str().unwrap_or_default()
+            );
         }
         if let Err(e) = &settled {
             println!("warning: {} [{}]", e.message, e.code);
         }
-        let parts = session.project().parts.len();
+        let parts = host.session().project().parts.len();
         println!(
             "{}: {parts} parts, {} diagnostics, {errors} errors",
             path.display(),

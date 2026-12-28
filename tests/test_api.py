@@ -9,9 +9,11 @@ import random
 import runpy
 import subprocess
 import sys
+import time
 
 import pytest
 
+import console_text
 import highball as hb
 import highball._session
 import machines
@@ -563,6 +565,7 @@ def test_a_computer_runs_what_was_flashed_into_it():
         "id": "CPU1",
         "status": "running",
         "message": None,
+        "boot": 1,
         "from": 43,
         "next": 48,
         "text": "slow\n",
@@ -573,12 +576,18 @@ def test_a_computer_runs_what_was_flashed_into_it():
     assert set(picture.rgba[0::4]) == {0} and set(picture.rgba[3::4]) == {255}
 
     # Time passes until something is printed, or it gives up and says what was.
-    assert s.expect("CPU1", "slow", within="1ms").endswith("slow\n")
     before = s.time_ps
+    assert s.expect("CPU1", "slow", within="1ms").endswith("slow\n")
+    assert s.time_ps == before, "it was there already: no time went by"
     with pytest.raises(hb.HighballError) as gave_up:
         s.expect("CPU1", "never printed", within="20ms", every="5ms")
     assert gave_up.value.code == "timeout" and "slow" in gave_up.value.message
+    assert "it did before" not in gave_up.value.message
     assert s.time_ps == before + 20_000_000_000
+    # It reads on from what it last found: the same word is not found twice.
+    with pytest.raises(hb.HighballError) as gave_up:
+        s.expect("CPU1", "slow", within="1ms")
+    assert "did not print 'slow' within 1ms (it did before that: each expect() reads on" in gave_up.value.message
 
     # A program that ends leaves the computer halted, with what it said.
     s.flash("CPU1", machines.FIRMWARE / "hello.elf")
@@ -636,6 +645,27 @@ def test_typing_at_a_computer():
     assert s.console("CPU1", raw=True).endswith("> off 0\r\nGP0 drives 0\r\n> ")
     assert s.command("type", id="cpu1", text="") == {"id": "CPU1", "bytes": 0}
 
+    # A conversation goes prompt by prompt: each expect reads on from what
+    # the one before it found, so this waits for every command to be done.
+    s = computer("shell.elf")
+    assert s.expect("CPU1", "> ", within="5ms", every="100us").endswith("lists them)\n> ")
+    for pin in (0, 3, 5):
+        s.type("CPU1", f"on {pin}\r")
+        assert s.expect("CPU1", "> ", within="5ms", every="100us").endswith(f"> on {pin}\nGP{pin} drives 1\n> ")
+    assert s.lit("LED1")
+    # What was printed before is behind it; what is printed twice is found twice.
+    with pytest.raises(hb.HighballError) as gave_up:
+        s.expect("CPU1", "shell:", within="1ms")
+    assert "it did before that" in gave_up.value.message
+    s.type("CPU1", "off 0\ron 0\r")
+    for level in (0, 1):
+        s.expect("CPU1", f"GP0 drives {level}", within="5ms", every="100us")
+    assert s.lit("LED1")
+    # A computer that starts again has a console that starts again.
+    s.flash("CPU1", machines.FIRMWARE / "shell.elf")
+    assert s.expect("CPU1", "shell:", within="5ms", every="100us").startswith("shell: type a command")
+    assert s.expect("cpu1", "> ", within="5ms", every="100us").endswith("lists them)\n> ")
+
     # A computer that has stopped is not listening either.
     s.flash("CPU1", machines.FIRMWARE / "hello.elf")
     s.step("1ms")
@@ -650,18 +680,160 @@ def test_typing_at_a_computer():
 @machines.needs_spike
 def test_firmware_cannot_reach_the_files_of_this_machine(tmp_path, monkeypatch):
     # Spike, left to itself, passes a program's system calls on to the host:
-    # tests/firmware/escape.c asks for a file to be made, one to be removed
-    # and a directory to be made, which plain Spike does. Here it must not.
+    # tests/firmware/escape.c asks for a file to be made, one to be removed,
+    # a directory to be made, and a file to be opened for reading and to be
+    # told about, which plain Spike does. Here it must not.
     monkeypatch.chdir(tmp_path)
     (tmp_path / "highball-victim").write_text("still here")
     s = computer()
     s.flash("CPU1", ROOT / "tests" / "firmware" / "escape.elf")
     s.step("5ms")
-    assert s.console("CPU1") == "open: refused\nunlink: refused\nmkdir: refused\n"
+    assert s.console("CPU1") == (
+        "open: refused\nunlink: refused\nmkdir: refused\nread: refused\nstat: refused\n"
+    )
     state = s.part("CPU1")["state"]
     assert (state["status"], state["exit_code"]) == ("halted", 0)
     assert [path.name for path in tmp_path.iterdir()] == ["highball-victim"]
     assert (tmp_path / "highball-victim").read_text() == "still here"
+
+
+@machines.needs_spike
+@pytest.mark.parametrize("request_made", ["unlink", "open"])
+def test_firmware_cannot_reach_files_before_it_runs_either(tmp_path, monkeypatch, request_made):
+    # Spike does what a program asks of the host as soon as the program is
+    # loaded, if the request is in the image: before one instruction of it
+    # has run. tests/firmware/early.S comes with such a request, to remove a
+    # file or to open it for reading, and prints what the host answered.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "highball-victim").write_text("still here")
+    s = computer()
+    s.flash("CPU1", ROOT / "tests" / "firmware" / f"early-{request_made}.elf")
+    s.step("5ms")
+    # The request was heard (it would still read as the number of the call
+    # otherwise), and the answer was no.
+    assert s.console("CPU1") == "ffffffffffffffff\n"
+    state = s.part("CPU1")["state"]
+    assert (state["status"], state["exit_code"]) == ("halted", 0)
+    assert [path.name for path in tmp_path.iterdir()] == ["highball-victim"]
+    assert (tmp_path / "highball-victim").read_text() == "still here"
+
+
+@machines.needs_spike
+def test_a_screen_has_a_picture_from_the_moment_its_computer_has_started():
+    # Started, and not yet run: a settle on a quiet board moves no time.
+    s = computer("paint.elf")
+    s.settle()
+    assert (s.part("CPU1")["state"]["status"], s.time_ps) == ("running", 0)
+    picture = s.screen("SCR1")
+    assert picture is not None and (picture.width, picture.height, picture.source) == (640, 480, "CPU1")
+    assert set(picture.rgba[0::4]) == {0}, "black: nothing has been drawn"
+    assert s.diagnostics() == []
+
+
+def test_firmware_is_looked_for_again_when_the_project_finds_its_place(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HIGHBALL_FIRMWARE", raising=False)
+    s = computer()
+    s.flash("CPU1", "firmware/hello.elf")
+    s.step("1ms")
+    state = s.part("CPU1")["state"]
+    assert state["status"] == "failed" and 'the firmware file "firmware/hello.elf" was not found' in state["message"]
+    # Told where the project lives, the computer tries again by itself.
+    s.set_dir(ROOT / "examples")
+    assert s.part("CPU1")["state"]["status"] == "ready"
+    assert [d["code"] for d in s.diagnostics()] == ["no_signal"]
+    if machines.missing() is None:
+        s.step("1ms")
+        assert s.console("CPU1") == "hello from the breadboard\n"
+
+
+def test_firmware_that_does_not_fit_in_the_computer_is_refused(tmp_path):
+    # A file of that length with nothing in it takes no room on the disk.
+    for name, megabytes in (("big.img", 300), ("huge.img", 3072)):
+        with open(tmp_path / name, "wb") as file:
+            file.truncate(megabytes << 20)
+    hello = machines.FIRMWARE / "hello.elf"
+    s = computer()
+    for kernel, initrd, said in (
+        (hello, tmp_path / "big.img", "the initial file system is 300.0 MiB, more than fits in the computer's 256 MiB"),
+        (hello, tmp_path / "huge.img", "the initial file system is 3072.0 MiB, more than fits"),
+        (tmp_path / "big.img", None, "the kernel is 300.0 MiB, more than fits"),
+    ):
+        s.flash("CPU1", hello, kernel=kernel, initrd=initrd)
+        s.step("1ms")
+        state = s.part("CPU1")["state"]
+        assert state["status"] == "failed" and state["message"].startswith(said), state
+        assert [d["code"] for d in s.diagnostics()] == ["emulator_failed", "no_signal"]
+
+
+@pytest.mark.parametrize("name", list(COMPUTERS))
+def test_a_computer_example_saved_somewhere_else_runs_all_the_same(name, tmp_path):
+    reason = COMPUTERS[name]()
+    if reason:
+        pytest.skip(reason)
+    example = [sys.executable, str(ROOT / "examples" / f"{name}.py")]
+    elsewhere = tmp_path / "somewhere" / "else"
+    elsewhere.mkdir(parents=True)
+    saved = elsewhere / "board.json"
+    run = lambda *arguments: subprocess.run([*example, *arguments], capture_output=True, text=True, cwd=tmp_path, timeout=300)
+    plain, saving = run(), run("--save", str(saved))
+    assert plain.returncode == 0 and saving.returncode == 0, saving.stdout + saving.stderr
+    # It does what it does without --save, and says so in the same words.
+    assert saving.stdout.replace(f"saved {saved}\n", "", 1) == plain.stdout
+    assert "cannot run" not in saving.stdout and "was not found" not in saving.stdout
+
+    # The file names the firmware from where the file is: the same files.
+    here = json.loads((ROOT / "examples" / f"{name}.json").read_text())
+    there = json.loads(saved.read_text())
+    firmware = lambda project: next(part["firmware"] for part in project["parts"] if part["kind"] == "computer")
+    for which, named in firmware(here).items():
+        if which == "bootargs":
+            assert firmware(there)[which] == named
+            continue
+        assert not os.path.isabs(firmware(there)[which]) and firmware(there)[which].endswith("examples/" + named)
+        assert (elsewhere / firmware(there)[which]).resolve() == (ROOT / "examples" / named).resolve()
+    for part in there["parts"]:
+        part.pop("firmware", None)
+    for part in here["parts"]:
+        part.pop("firmware", None)
+    assert there == here
+    # And so it starts from there.
+    s = hb.load(saved)
+    s.step("1ms")
+    assert s.part("CPU1")["state"]["status"] in ("running", "halted"), s.part("CPU1")["state"]
+
+
+def test_a_project_is_saved_where_it_lives_or_as_a_copy_for_elsewhere(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HIGHBALL_FIRMWARE", raising=False)
+    (tmp_path / "home" / "firmware").mkdir(parents=True)
+    (tmp_path / "copies").mkdir()
+    (tmp_path / "home" / "firmware" / "hello.elf").write_bytes((machines.FIRMWARE / "hello.elf").read_bytes())
+    elf = lambda project: next(part["firmware"]["elf"] for part in project["parts"] if part["kind"] == "computer")
+
+    # A project that lives nowhere lives where it is first saved.
+    s = computer()
+    s.flash("CPU1", "firmware/hello.elf")
+    assert elf(s.save(tmp_path / "home" / "board.json")) == "firmware/hello.elf"
+    s.step("1ms")
+    assert s.part("CPU1")["state"]["status"] != "failed"
+
+    # A copy for somewhere else names the firmware from there, and leaves
+    # the project where it is and as it is.
+    assert elf(s.save(tmp_path / "copies" / "board.json")) == "../home/firmware/hello.elf"
+    assert elf(json.loads((tmp_path / "copies" / "board.json").read_text())) == "../home/firmware/hello.elf"
+    assert elf(s.save()) == "firmware/hello.elf"
+    assert elf(s.save(tmp_path / "home" / "again.json")) == "firmware/hello.elf"
+    s.reset()
+    s.step("1ms")
+    assert s.part("CPU1")["state"]["status"] != "failed"
+    # Either file, loaded, finds it.
+    for where in ("home", "copies"):
+        loaded = hb.load(tmp_path / where / "board.json")
+        loaded.step("1ms")
+        state = loaded.part("CPU1")["state"]
+        assert "was not found" not in (state.get("message") or ""), state
+        assert state["status"] != "failed" or machines.missing() is not None
 
 
 def test_a_spike_named_wrongly_is_an_error_not_a_reason_to_look_further(monkeypatch, tmp_path):
@@ -710,14 +882,17 @@ def test_a_spike_of_the_users_own_is_used_in_preference(tmp_path):
     assert [path.suffix for path in sorted((tmp_path / "cache").iterdir())] == [".cc", ".so"]
 
 
-def test_console_text_is_what_a_terminal_would_show():
-    plain = highball._session._plain
-    assert plain("a\r\nb\n") == "a\nb\n"
-    assert plain("\x1b[1;32mgreen\x1b[0m and \x1b[2Jcleared") == "green and cleared"
-    assert plain("\x1b]0;title\x07prompt# ") == "prompt# "
-    assert plain("progress 10%\rprogress 100%\n") == "progress 100%\n"
-    assert plain("typo\b\b\bext\n") == "text\n"
-    assert plain("bell\x07 and tab\there") == "bell and tab\there"
+@pytest.mark.parametrize("printed, shown", console_text.CASES)
+def test_console_text_is_what_a_terminal_would_show(printed, shown):
+    assert highball._session._plain(printed) == shown
+
+
+def test_cleaning_a_long_console_does_not_take_long():
+    # A line of backspaces used to be gone over once for every one of them.
+    long = "x" * 200_000 + "\b" * 200_000 + "done\n" + "\x1b[0m" * 50_000
+    began = time.monotonic()
+    assert highball._session._plain(long) == "done\n"
+    assert time.monotonic() - began < 2.0
 
 
 def test_times_are_read_the_way_the_protocol_writes_them():

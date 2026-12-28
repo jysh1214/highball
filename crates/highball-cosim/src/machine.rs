@@ -40,11 +40,54 @@ const CPU_HZ: u32 = 1_000_000_000;
 /// messages on the screen, and a console on the serial port.
 pub const DEFAULT_BOOTARGS: &str = "console=tty0 console=ttyS0 earlycon";
 
+/// Where in memory Spike puts a kernel: this far from the start.
+const KERNEL_OFFSET: u64 = 0x20_0000;
+
 /// Where Spike puts an initial file system of `size` bytes: against the
 /// top of memory, one page down.
 pub fn initrd_range(size: u64) -> (u64, u64) {
     let end = RAM_BASE + RAM_BYTES - 0x1000;
-    (end - size, end)
+    (end.saturating_sub(size), end)
+}
+
+/// Whether a kernel and an initial file system of these sizes go into the
+/// machine's memory, by the rules Spike loads them by; if so, where the
+/// file system ends up. Spike leaves out what does not fit without saying
+/// so, and the kernel would be told of a file system that is not there.
+pub fn fit(kernel: Option<u64>, initrd: Option<u64>) -> Result<Option<(u64, u64)>, String> {
+    let megabytes = |size: u64| format!("{:.1} MiB", size as f64 / (1 << 20) as f64);
+    if let Some(size) = kernel {
+        if size == 0 {
+            return Err("the kernel is an empty file".to_string());
+        }
+        if KERNEL_OFFSET.saturating_add(size) >= RAM_BYTES {
+            return Err(format!(
+                "the kernel is {}, more than fits in the computer's {RAM_MIB} MiB of memory",
+                megabytes(size)
+            ));
+        }
+    }
+    let Some(size) = initrd else {
+        return Ok(None);
+    };
+    if size == 0 {
+        return Err("the initial file system is an empty file".to_string());
+    }
+    if size.saturating_add(0x1000) >= RAM_BYTES {
+        return Err(format!(
+            "the initial file system is {}, more than fits in the computer's {RAM_MIB} MiB of memory",
+            megabytes(size)
+        ));
+    }
+    let range = initrd_range(size);
+    if kernel.is_some_and(|kernel| RAM_BASE + KERNEL_OFFSET + kernel > range.0) {
+        return Err(format!(
+            "the initial file system is {}, which with the kernel is more than fits in the \
+             computer's {RAM_MIB} MiB of memory",
+            megabytes(size)
+        ));
+    }
+    Ok(Some(range))
 }
 
 /// The device tree of the machine.
@@ -218,6 +261,40 @@ mod tests {
             !bare
                 .iter()
                 .any(|l| l.contains("bootargs") || l.contains("initrd"))
+        );
+    }
+
+    #[test]
+    fn what_does_not_fit_in_memory_is_refused() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(fit(None, None), Ok(None));
+        assert_eq!(fit(Some(3 * MIB), None), Ok(None));
+        // A file system goes against the top of memory, one page down.
+        let top = RAM_BASE + RAM_MIB * MIB - 0x1000;
+        assert_eq!(
+            fit(Some(3 * MIB), Some(2 * MIB)),
+            Ok(Some((top - 2 * MIB, top)))
+        );
+        assert_eq!(fit(None, Some(4096)), Ok(Some((top - 4096, top))));
+
+        // Too big for the memory: said, not passed over as Spike would.
+        let refused = |kernel, initrd| fit(kernel, initrd).unwrap_err();
+        assert!(
+            refused(Some(300 * MIB), None).starts_with("the kernel is 300.0 MiB, more than fits")
+        );
+        assert!(refused(None, Some(300 * MIB)).starts_with("the initial file system is 300.0 MiB"));
+        assert!(refused(Some(MIB), Some(RAM_MIB * MIB - 0x1000)).contains("more than fits"));
+        // Each fits alone, and not the two together.
+        assert!(refused(Some(200 * MIB), Some(100 * MIB)).contains("with the kernel"));
+        assert!(fit(Some(100 * MIB), Some(100 * MIB)).is_ok());
+        // Sizes that would wrap a subtraction: a disk image named by mistake.
+        assert!(refused(None, Some(3 << 30)).contains("more than fits"));
+        assert!(refused(Some(u64::MAX), Some(u64::MAX)).contains("the kernel"));
+        assert_eq!(initrd_range(u64::MAX).0, 0);
+        assert_eq!(refused(Some(0), None), "the kernel is an empty file");
+        assert_eq!(
+            refused(None, Some(0)),
+            "the initial file system is an empty file"
         );
     }
 }

@@ -15,7 +15,8 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -117,6 +118,22 @@ pub fn checksum(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// The user this process acts as.
+fn user() -> u32 {
+    // SAFETY: takes no arguments, touches no memory and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Take the lock on an open file, if nobody holds it. A lock is let go of
+/// when its holder closes the file, or is gone, however that came about.
+fn try_lock(file: &File) -> bool {
+    // SAFETY: the descriptor is open for as long as `file` is borrowed.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// Where compiled plugins are kept. What is found there is loaded into
+/// Spike and run, so it has to be a place that only this user writes to:
+/// see [`own_dir`].
 fn cache_dir() -> PathBuf {
     let env = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     if let Some(dir) = env("HIGHBALL_CACHE") {
@@ -128,7 +145,44 @@ fn cache_dir() -> PathBuf {
     if let Some(home) = env("HOME") {
         return PathBuf::from(home).join(".cache").join("highball");
     }
-    std::env::temp_dir().join("highball-cache")
+    // No home to keep it in (a service, a container): a directory of this
+    // user's in the place for temporary files, which others share.
+    std::env::temp_dir().join(format!("highball-cache-{}", user()))
+}
+
+/// Make sure `dir` is there and is this user's own: a directory that
+/// belongs to somebody else, or that others may write to, is not somewhere
+/// to take code from. Others' right to write is taken away from a
+/// directory of the user's; one of somebody else's is refused.
+fn own_dir(dir: &Path) -> Result<()> {
+    let io = |e: std::io::Error| failed(format!("{}: {e}", dir.display()));
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io)?;
+    let meta = fs::metadata(dir).map_err(io)?;
+    if meta.uid() != user() {
+        return Err(failed(format!(
+            "{} is where the plugin that joins Spike to the board would be kept, and it belongs to \
+             another user (number {}): what is found there is run as you. Set HIGHBALL_CACHE to a \
+             directory of your own",
+            dir.display(),
+            meta.uid()
+        )));
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o022 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o7755)).map_err(io)?;
+    }
+    Ok(())
+}
+
+/// Whether the file is one that only this user can have written.
+fn own_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file() && meta.uid() == user() && meta.permissions().mode() & 0o022 == 0
+    })
 }
 
 impl Spike {
@@ -190,7 +244,10 @@ impl Spike {
             binary.as_os_str().as_encoded_bytes(),
             stamp.as_bytes(),
         ]);
-        let dir = cache_dir();
+        Spike::build_plugin_in(binary, &cache_dir(), key)
+    }
+
+    fn build_plugin_in(binary: &Path, dir: &Path, key: u64) -> Result<PathBuf> {
         let plugin = dir.join(format!("bridge-{key:016x}.so"));
         // One build at a time in this process: whoever comes second finds
         // the plugin made.
@@ -198,12 +255,14 @@ impl Spike {
         let _building = BUILDING
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if plugin.is_file() {
+        own_dir(dir)?;
+        // A plugin that is there is used only if nobody else can have put
+        // it there or changed it; any other is built over.
+        if own_file(&plugin) {
             return Ok(plugin);
         }
         let include = Spike::include_dir(binary)?;
         let io = |what: &Path, e: std::io::Error| failed(format!("{}: {e}", what.display()));
-        fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
         let source = dir.join(format!("bridge-{key:016x}.cc"));
         fs::write(&source, BRIDGE_SOURCE).map_err(|e| io(&source, e))?;
         // Built under a name of its own and moved into place, so that a
@@ -242,6 +301,9 @@ impl Spike {
                 first.join("\n")
             )));
         }
+        // Whatever the user's umask lets through: nobody else writes to it.
+        fs::set_permissions(&building, fs::Permissions::from_mode(0o755))
+            .map_err(|e| io(&building, e))?;
         fs::rename(&building, &plugin).map_err(|e| io(&plugin, e))?;
         Ok(plugin)
     }
@@ -279,18 +341,82 @@ pub enum Ran {
     /// It ran for `ticks` and stopped as agreed. `pins` is every state its
     /// pins went through during the last time slice of that, in order.
     Stopped { ticks: u64, pins: Vec<Pins> },
-    /// The machine is gone: its program ended, or Spike gave up.
-    Exited { code: Option<i32> },
+    /// The machine is gone: its program ended, or Spike gave up. `ran` is
+    /// how far it got first, if it said: the ticks it ran, and what its pins
+    /// did in the last time slice of that.
+    Exited {
+        code: Option<i32>,
+        ran: Option<(u64, Vec<Pins>)>,
+    },
 }
 
-/// A place for one machine's files, which nobody else can get at.
-fn private_dir() -> Result<PathBuf> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
+/// Where machines' private directories are made.
+fn private_base() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .filter(|dir| dir.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// How long a private directory is left alone whatever it looks like: its
+/// maker may be between making it and locking it.
+const TOO_NEW_TO_JUDGE: Duration = Duration::from_secs(10);
+
+/// Remove the private directories in `base` that machines of processes
+/// which are no more have left behind: a process that is stopped without
+/// warning has no chance to tidy up, and where these are kept is memory.
+///
+/// A directory is somebody's while the lock on its `lock` file is held,
+/// which lasts exactly as long as the machine it is of. (A directory from
+/// before there were locks is somebody's while the process in its name is
+/// there.)
+fn sweep(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("highball-"))
+        else {
+            continue;
+        };
+        let mut numbers = rest.split('-').map(str::parse::<u32>);
+        let (Some(Ok(pid)), Some(Ok(_)), None) = (numbers.next(), numbers.next(), numbers.next())
+        else {
+            continue;
+        };
+        let dir = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > TOO_NEW_TO_JUDGE);
+        if !meta.is_dir() || meta.uid() != user() || !old {
+            continue;
+        }
+        let abandoned = match File::open(dir.join("lock")) {
+            Ok(lock) => try_lock(&lock),
+            Err(_) => !Path::new("/proc").join(pid.to_string()).exists(),
+        };
+        if abandoned {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// A place for one machine's files, which nobody else can get at, and the
+/// lock that says it is in use.
+fn private_dir() -> Result<(PathBuf, File)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    let base = private_base();
+    SWEPT.call_once(|| sweep(&base));
     for _ in 0..100 {
         let name = format!(
             "highball-{}-{}",
@@ -299,7 +425,20 @@ fn private_dir() -> Result<PathBuf> {
         );
         let dir = base.join(name);
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => return Ok(dir),
+            Ok(()) => {
+                let lock = File::create(dir.join("lock")).and_then(|lock| {
+                    try_lock(&lock)
+                        .then_some(lock)
+                        .ok_or_else(std::io::Error::last_os_error)
+                });
+                return match lock {
+                    Ok(lock) => Ok((dir, lock)),
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&dir);
+                        Err(failed(format!("{}: {e}", dir.join("lock").display())))
+                    }
+                };
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(failed(format!("{}: {e}", dir.display()))),
         }
@@ -351,6 +490,8 @@ pub struct Emulator {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     dir: PathBuf,
+    /// Held for as long as `dir` is in use: see [`sweep`].
+    _lock: File,
     console: Tail,
     /// What is typed at the machine: a file that Spike reads as its
     /// terminal, and that is added to here.
@@ -362,8 +503,8 @@ pub struct Emulator {
 
 impl Emulator {
     pub fn start(spike: &Spike, boot: &Boot) -> Result<Emulator> {
-        let dir = private_dir()?;
-        match Emulator::start_in(spike, boot, &dir) {
+        let (dir, lock) = private_dir()?;
+        match Emulator::start_in(spike, boot, &dir, lock) {
             Ok(emulator) => Ok(emulator),
             Err(e) => {
                 let _ = fs::remove_dir_all(&dir);
@@ -372,7 +513,7 @@ impl Emulator {
         }
     }
 
-    fn start_in(spike: &Spike, boot: &Boot, dir: &Path) -> Result<Emulator> {
+    fn start_in(spike: &Spike, boot: &Boot, dir: &Path, lock: File) -> Result<Emulator> {
         let io = |what: &Path, e: std::io::Error| failed(format!("{}: {e}", what.display()));
         let (socket, dtb) = (dir.join("pins"), dir.join("board.dtb"));
         let (console, log, keys) = (dir.join("console"), dir.join("log"), dir.join("keys"));
@@ -396,12 +537,20 @@ impl Emulator {
             .arg(format!("-m{}", boot.ram_mib))
             .arg(format!("--dtb={}", comma(&dtb)?))
             .arg(format!("--extlib={}", comma(&spike.plugin)?))
-            .arg(format!("--device=highball_gpio,{}", comma(&socket)?))
+            // In this order: the frame buffer makes its file, and then the
+            // pins take away the right to make any, before they first wait
+            // for the board. So the picture is there to be read from the
+            // moment the machine is.
             .arg(format!(
                 "--device=highball_fb,{},{},{}",
                 comma(&dir.join("screen"))?,
                 boot.screen.0,
                 boot.screen.1
+            ))
+            .arg(format!(
+                "--device=highball_gpio,{},{}",
+                comma(&socket)?,
+                comma(&boot.elf)?
             ));
         if let Some(kernel) = &boot.kernel {
             command.arg(format!("--kernel={}", kernel.display()));
@@ -480,6 +629,7 @@ impl Emulator {
             reader: BufReader::new(stream),
             writer,
             dir: dir.to_path_buf(),
+            _lock: lock,
             console: Tail::open(&console).map_err(|e| io(&console, e))?,
             keys: typed,
             slice: 0,
@@ -492,7 +642,7 @@ impl Emulator {
             words.next(),
             words.next().and_then(|n| n.parse::<u64>().ok()),
         ) {
-            (Some("hello"), Some("1"), Some(slice)) if slice > 0 => emulator.slice = slice,
+            (Some("hello"), Some("2"), Some(slice)) if slice > 0 => emulator.slice = slice,
             _ => {
                 return Err(failed(format!(
                     "the plugin in Spike said {hello:?}, which is not how it should begin:\n{}",
@@ -527,10 +677,11 @@ impl Emulator {
     /// slice in which that happens, if its pins change.
     pub fn run(&mut self, ticks: u64, inputs: u32) -> Ran {
         if let Some(code) = self.exited {
-            return Ran::Exited { code };
+            return Ran::Exited { code, ran: None };
         }
         let sent = writeln!(self.writer, "run {ticks} {inputs:x}");
         let mut pins = Vec::new();
+        let mut ran = None;
         if sent.is_ok() {
             loop {
                 let line = self.line();
@@ -553,15 +704,30 @@ impl Emulator {
                         }
                         break;
                     }
+                    // Its last word: the program has ended, this far on.
+                    Some("x") => {
+                        ran = number(words.next(), 10)
+                            .map(|ticks| (ticks, std::mem::take(&mut pins)));
+                        break;
+                    }
                     _ => break,
                 }
             }
         }
-        // The conversation is over: the machine has stopped for good.
+        // The conversation is over: the machine has stopped for good. One
+        // that said so is on its way out and is given a moment to go, so
+        // that how it ended can be told; any other is stopped.
+        let leaving = Instant::now();
+        while ran.is_some() && leaving.elapsed() < Duration::from_secs(5) {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let _ = self.child.kill();
         let code = self.child.wait().ok().and_then(|status| status.code());
         self.exited = Some(code);
-        Ran::Exited { code }
+        Ran::Exited { code, ran }
     }
 
     /// Append to `text` whatever the machine has printed since the last
@@ -581,10 +747,15 @@ impl Emulator {
             .map_err(|e| failed(format!("could not type at the machine: {e}")))
     }
 
-    /// The frame buffer as it is now: four bytes a pixel, red first.
-    pub fn frame(&self) -> Result<Vec<u8>> {
+    /// The frame buffer as it is now: four bytes a pixel, red first. `None`
+    /// if the machine has not made one.
+    pub fn frame(&self) -> Result<Option<Vec<u8>>> {
         let path = self.dir.join("screen");
-        fs::read(&path).map_err(|e| failed(format!("{}: {e}", path.display())))
+        match fs::read(&path) {
+            Ok(pixels) => Ok(Some(pixels)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(failed(format!("{}: {e}", path.display()))),
+        }
     }
 
     /// The last few lines Spike itself had to say, if any.
@@ -609,11 +780,10 @@ impl Drop for Emulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
 
     #[test]
     fn what_has_been_read_of_a_console_is_not_kept_on_disk() {
-        let dir = private_dir().unwrap();
+        let (dir, _lock) = private_dir().unwrap();
         let path = dir.join("console");
         // The machine's end: an ordinary file, written from the start on.
         let mut writer = File::create(&path).unwrap();
@@ -663,7 +833,7 @@ mod tests {
 
     #[test]
     fn the_users_spike_comes_before_ours_and_ours_before_any_other() {
-        let dir = private_dir().unwrap();
+        let (dir, _lock) = private_dir().unwrap();
         let program = |name: &str| {
             let at = dir.join(name);
             fs::create_dir_all(&at).unwrap();
@@ -722,5 +892,145 @@ mod tests {
         // Pieces that do not fill eight bytes count too.
         assert_ne!(checksum(&[1, 2, 3]), checksum(&[1, 2, 4]));
         assert_ne!(fnv(&[b"ab", b"c"]), fnv(&[b"a", b"bc"]));
+    }
+
+    /// A directory of this test's own, gone when the test is over.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let dir =
+                std::env::temp_dir().join(format!("highball-test-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_plugin_is_taken_only_from_a_place_of_the_users_own() {
+        let scratch = Scratch::new("cache");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let chmod = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+
+        // Made if it is not there, for this user alone.
+        let cache = scratch.0.join("a").join("cache");
+        own_dir(&cache).unwrap();
+        assert_eq!(mode(&cache), 0o700);
+        // One that others could write to no longer is; no more is changed.
+        chmod(&cache, 0o777);
+        own_dir(&cache).unwrap();
+        assert_eq!(mode(&cache), 0o755);
+        own_dir(&cache).unwrap();
+        assert_eq!(mode(&cache), 0o755);
+
+        // A plugin that anyone could have written is not one to load.
+        let plugin = cache.join("bridge-0000000000000000.so");
+        assert!(!own_file(&plugin));
+        fs::write(&plugin, "not a plugin").unwrap();
+        chmod(&plugin, 0o755);
+        assert!(own_file(&plugin));
+        chmod(&plugin, 0o775);
+        assert!(!own_file(&plugin));
+        chmod(&plugin, 0o757);
+        assert!(!own_file(&plugin));
+        // Nor one that is a link to somewhere else.
+        let link = cache.join("bridge-1111111111111111.so");
+        chmod(&plugin, 0o755);
+        std::os::unix::fs::symlink(&plugin, &link).unwrap();
+        assert!(!own_file(&link));
+
+        // A directory of somebody else's is refused. (Root's, here; unless
+        // this is root, who owns it all.)
+        if user() != 0 {
+            let e = own_dir(Path::new("/")).unwrap_err();
+            assert!(
+                e.message.contains("belongs to another user (number 0)"),
+                "{}",
+                e.message
+            );
+            assert!(e.message.contains("HIGHBALL_CACHE"), "{}", e.message);
+        }
+        // With no home to keep it in, it is still a place of the user's.
+        assert!(format!("highball-cache-{}", user()).len() > "highball-cache-".len());
+    }
+
+    #[test]
+    fn directories_that_dead_processes_left_are_swept_and_others_are_not() {
+        let scratch = Scratch::new("sweep");
+        let base = &scratch.0;
+        let aged = |dir: &Path| {
+            // Old enough to be judged.
+            let then = std::time::SystemTime::now() - Duration::from_secs(60);
+            File::open(dir).unwrap().set_modified(then).unwrap();
+        };
+        let make = |name: &str, lock: bool| {
+            let dir = base.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("screen"), [0u8; 64]).unwrap();
+            let lock = lock.then(|| File::create(dir.join("lock")).unwrap());
+            aged(&dir);
+            (dir, lock)
+        };
+        // No process has this number: more than the kernel hands out.
+        let nobody = 4_194_305;
+        let me = std::process::id();
+
+        // A machine's directory while the machine is there: locked.
+        let (in_use, lock) = make(&format!("highball-{nobody}-0"), true);
+        assert!(try_lock(lock.as_ref().unwrap()));
+        // One whose machine is gone: the lock is free, whatever the number.
+        let (left, gone) = make(&format!("highball-{me}-7"), true);
+        drop(gone);
+        // From before there were locks: by whether the process is there.
+        let (old_dead, _) = make(&format!("highball-{nobody}-1"), false);
+        let (old_alive, _) = make(&format!("highball-{me}-1"), false);
+        // Too new to tell: its maker may not have got to the lock yet.
+        let (new, _) = make(&format!("highball-{nobody}-2"), false);
+        File::open(&new)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+        // And things that are none of this module's business.
+        let (other, _) = make("highball-cache-1000", false);
+        let (unrelated, _) = make(&format!("highball-{nobody}-x"), false);
+        let (more, _) = make(&format!("highball-{nobody}-3-4"), false);
+
+        sweep(base);
+        let there = |dir: &Path| dir.exists();
+        assert!(there(&in_use), "in use");
+        assert!(!there(&left), "its machine is gone");
+        assert!(!there(&old_dead), "its process is gone");
+        assert!(there(&old_alive), "its process is there");
+        assert!(there(&new), "too new");
+        assert!(there(&other) && there(&unrelated) && there(&more));
+
+        // The lock is let go with the file: then that one goes too.
+        drop(lock);
+        aged(&in_use);
+        sweep(base);
+        assert!(!there(&in_use));
+    }
+
+    #[test]
+    fn a_private_directory_is_locked_for_as_long_as_it_is_in_use() {
+        let (dir, lock) = private_dir().unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let again = File::open(dir.join("lock")).unwrap();
+        assert!(!try_lock(&again), "held by whoever made it");
+        drop(lock);
+        assert!(try_lock(&again), "and free when they are done");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

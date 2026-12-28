@@ -572,11 +572,53 @@ pub fn serve(options: Options) -> std::result::Result<(), String> {
         );
         println!("  Python:      highball.attach(\"http://{local}\")");
         tokio::spawn(clock(shared));
-        // Stop at once on Ctrl+C. (A graceful shutdown would wait for every
-        // connection to close, and an open browser tab never closes its own.)
+        // Stop at once when asked to. (A graceful shutdown would wait for
+        // every connection to close, and an open browser tab never closes
+        // its own.) Returning from here is what stops the computers and
+        // clears up after them.
+        let asked = asked_to_stop()?;
         tokio::select! {
             served = async { axum::serve(listener, app).await } => served.map_err(|e| e.to_string()),
-            _ = tokio::signal::ctrl_c() => Ok(()),
+            _ = asked => Ok(()),
+        }
+    })
+}
+
+/// Resolves when the server is asked to stop: by Ctrl+C, by `kill`, or by
+/// its terminal going away. Left to themselves the last two would end the
+/// process on the spot, with its simulators still running and their files
+/// still there.
+fn asked_to_stop() -> std::result::Result<impl Future<Output = ()>, String> {
+    use tokio::signal::unix::{SignalKind, signal};
+    /// Whether the signal is set to be ignored, as `nohup` sets a hangup:
+    /// then that is how it stays.
+    fn ignored(signal: libc::c_int) -> bool {
+        // SAFETY: with no new action given, this only reads the current
+        // one, into a structure that is all zeros until then.
+        unsafe {
+            let mut current: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut current) == 0
+                && current.sa_sigaction == libc::SIG_IGN
+        }
+    }
+    let listen =
+        |kind: SignalKind| signal(kind).map_err(|e| format!("cannot wait for signals: {e}"));
+    let mut interrupt = listen(SignalKind::interrupt())?;
+    let mut terminate = listen(SignalKind::terminate())?;
+    let mut hangup = match ignored(libc::SIGHUP) {
+        true => None,
+        false => Some(listen(SignalKind::hangup())?),
+    };
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = async {
+                match &mut hangup {
+                    Some(hangup) => { hangup.recv().await; }
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
     })
 }

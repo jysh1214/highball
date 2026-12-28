@@ -31,6 +31,9 @@ command -v "${cross}gcc" >/dev/null || {
     exit 1
 }
 mkdir -p "$work"
+# From the root, whatever it was given as: it is named again further down,
+# from inside other directories.
+work=$(cd "$work" && pwd)
 cd "$work"
 
 # fetch URL FILE SHA256: download once, and refuse anything but the very
