@@ -20,7 +20,7 @@ import machines
 import pcb_rules
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-example = runpy.run_path(str(ROOT / "examples" / "nand_led.py"))
+example = runpy.run_path(str(machines.script("nand_led")))
 
 AND_SPEC = """
 name = "MYAND"
@@ -62,7 +62,7 @@ def test_truth_table(demo):
 
 
 def test_bcd_display_example_counts_from_0_to_9():
-    display = runpy.run_path(str(ROOT / "examples" / "bcd_display.py"))
+    display = runpy.run_path(str(machines.script("bcd_display")))
     s = hb.Session()
     display["build"](s)
     assert [display["show"](s, number) for number in range(10)] == list("0123456789")
@@ -75,8 +75,8 @@ def test_bcd_display_example_counts_from_0_to_9():
     # Nothing is wrong with the board: every input is tied or switched.
     assert s.diagnostics() == []
     display["show"](s, 0)
-    saved = json.loads((ROOT / "examples" / "bcd_display.json").read_text())
-    assert saved == s.save(), "re-run: python examples/bcd_display.py --save examples/bcd_display.json"
+    saved = json.loads(machines.project("bcd_display").read_text())
+    assert saved == s.save(), "re-run: bcd_display.py --save examples/bcd_display/bcd_display.json"
 
 
 # What an example with a computer on it needs before it can check itself.
@@ -95,13 +95,13 @@ COMPUTERS = {
     ["sr_latch", "full_adder", "decoder_chaser", "shared_bus", "hex_display", *COMPUTERS],
 )
 def test_example_builds_checks_itself_and_matches_its_saved_project(name):
-    module = runpy.run_path(str(ROOT / "examples" / f"{name}.py"))
+    module = runpy.run_path(str(machines.script(name)))
     s = hb.Session()
     module["build"](s)
-    saved = json.loads((ROOT / "examples" / f"{name}.json").read_text())
-    assert saved == s.save(), f"re-run: python examples/{name}.py --save examples/{name}.json"
+    saved = json.loads(machines.project(name).read_text())
+    assert saved == s.save(), f"re-run: {name}.py --save examples/{name}/{name}.json"
     # The saved file loads back as the same project.
-    assert hb.load(ROOT / "examples" / f"{name}.json").save() == saved
+    assert hb.load(machines.project(name)).save() == saved
     if name in COMPUTERS and (reason := COMPUTERS[name]()):
         pytest.skip(f"built and saved as expected, but it cannot run here: {reason}")
     module["check"](s)  # each example walks through its own behaviour
@@ -128,7 +128,7 @@ EXAMPLES = [
 
 @pytest.mark.parametrize("name", EXAMPLES)
 def test_every_example_makes_a_sound_circuit_board(name):
-    s = hb.load(ROOT / "examples" / f"{name}.json")
+    s = hb.load(machines.project(name))
     board = s.pcb()
     # Everything is connected and the copper keeps its distance: measured on
     # the finished board, not taken on the router's word.
@@ -154,7 +154,7 @@ def test_every_example_makes_a_sound_circuit_board(name):
     assert {name: sorted(pads) for name, pads in on_board.items()} == expected
 
     # Laid out again from scratch, it is the same board.
-    assert hb.load(ROOT / "examples" / f"{name}.json").pcb() == board
+    assert hb.load(machines.project(name)).pcb() == board
 
 
 def random_circuit(seed: int) -> hb.Session:
@@ -203,7 +203,7 @@ def test_random_circuits_make_sound_circuit_boards(seed):
 
 
 def test_the_design_rule_check_can_tell_a_broken_board():
-    board = hb.load(ROOT / "examples" / "bcd_display.json").pcb()
+    board = hb.load(machines.project("bcd_display")).pcb()
     assert pcb_rules.problems(board) == []
 
     def broken(change) -> str:
@@ -366,8 +366,8 @@ def test_save_and_load_files(demo, tmp_path):
 
 
 def test_the_checked_in_example_project_is_current(demo):
-    saved = json.loads((ROOT / "examples" / "nand_led.json").read_text())
-    assert saved == demo.save(), "re-run: python examples/nand_led.py --save examples/nand_led.json"
+    saved = json.loads(machines.project("nand_led").read_text())
+    assert saved == demo.save(), "re-run: nand_led.py --save examples/nand_led/nand_led.json"
 
 
 def test_editing(demo):
@@ -775,7 +775,7 @@ def test_a_computer_example_saved_somewhere_else_runs_all_the_same(name, tmp_pat
     reason = COMPUTERS[name]()
     if reason:
         pytest.skip(reason)
-    example = [sys.executable, str(ROOT / "examples" / f"{name}.py")]
+    example = [sys.executable, str(machines.script(name))]
     elsewhere = tmp_path / "somewhere" / "else"
     elsewhere.mkdir(parents=True)
     saved = elsewhere / "board.json"
@@ -787,7 +787,7 @@ def test_a_computer_example_saved_somewhere_else_runs_all_the_same(name, tmp_pat
     assert "cannot run" not in saving.stdout and "was not found" not in saving.stdout
 
     # The file names the firmware from where the file is: the same files.
-    here = json.loads((ROOT / "examples" / f"{name}.json").read_text())
+    here = json.loads(machines.project(name).read_text())
     there = json.loads(saved.read_text())
     computer = next(part for part in here["parts"] if part["kind"] in ("computer", "raspberry_pi"))
     firmware = lambda project: next(part["firmware"] for part in project["parts"] if part["id"] == computer["id"])
@@ -795,8 +795,9 @@ def test_a_computer_example_saved_somewhere_else_runs_all_the_same(name, tmp_pat
         if which == "bootargs":
             assert firmware(there)[which] == named
             continue
-        assert not os.path.isabs(firmware(there)[which]) and firmware(there)[which].endswith("examples/" + named)
-        assert (elsewhere / firmware(there)[which]).resolve() == (ROOT / "examples" / named).resolve()
+        # (Named from the example's own directory here, and from the copy's there.)
+        assert not os.path.isabs(firmware(there)[which]) and "/examples/" in firmware(there)[which]
+        assert (elsewhere / firmware(there)[which]).resolve() == (machines.project(name).parent / named).resolve()
     for part in there["parts"]:
         part.pop("firmware", None)
     for part in here["parts"]:
@@ -872,9 +873,9 @@ def test_a_raspberry_pi_is_placed_by_its_header_and_powers_the_board():
     assert [d["code"] for d in s.diagnostics()] == ["no_firmware"]
     assert "PI1 (Raspberry Pi) has nothing to run" in s.diagnostics()[0]["message"]
     # What it starts in: a kernel with its device tree, or a program.
-    s.flash("PI1", kernel="firmware/pi/Image", dtb="firmware/pi/pi4.dtb", initrd="firmware/pi/rootfs.cpio", sd="card.img")
+    s.flash("PI1", kernel="pi_linux/linux/Image", dtb="pi_linux/linux/pi4.dtb", initrd="pi_linux/linux/rootfs.cpio", sd="card.img")
     assert s.part("PI1")["firmware"] == {
-        "kernel": "firmware/pi/Image", "dtb": "firmware/pi/pi4.dtb", "initrd": "firmware/pi/rootfs.cpio", "sd": "card.img",
+        "kernel": "pi_linux/linux/Image", "dtb": "pi_linux/linux/pi4.dtb", "initrd": "pi_linux/linux/rootfs.cpio", "sd": "card.img",
     }
     for wrong in ({"kernel": "Image"}, {"elf": "a.elf", "kernel": "Image", "dtb": "pi4.dtb"}):
         with pytest.raises(hb.HighballError) as refused:
@@ -929,7 +930,7 @@ def test_a_raspberry_pi_runs_the_same_way_however_time_is_cut():
 
 @machines.needs_pi_linux
 def test_linux_on_a_raspberry_pi_is_the_same_however_time_is_cut():
-    linux = {"kernel": "firmware/pi/Image", "dtb": "firmware/pi/pi4.dtb", "initrd": "firmware/pi/rootfs.cpio"}
+    linux = {"kernel": "pi_linux/linux/Image", "dtb": "pi_linux/linux/pi4.dtb", "initrd": "pi_linux/linux/rootfs.cpio"}
     command = "gp 17 1; echo the quick brown fox jumps over the lazy dog"  # more than its serial port takes at once
 
     def session(booting: list[str], after: list[str]) -> tuple:
@@ -953,7 +954,7 @@ def test_linux_on_a_raspberry_pi_is_the_same_however_time_is_cut():
 
 @machines.needs_pi_linux
 def test_a_raspberry_pi_starts_again_when_linux_says_reboot():
-    linux = {"kernel": "firmware/pi/Image", "dtb": "firmware/pi/pi4.dtb", "initrd": "firmware/pi/rootfs.cpio"}
+    linux = {"kernel": "pi_linux/linux/Image", "dtb": "pi_linux/linux/pi4.dtb", "initrd": "pi_linux/linux/rootfs.cpio"}
     s = raspberry_pi(linux)
     s.expect("PI1", "# ", within="2s")
     assert s.part("PI1")["state"]["boot"] == 1

@@ -91,10 +91,18 @@ class Page:
         return self.browser.js("return highball.ui.selected;")
 
 
+def copy_of(name: str, project: pathlib.Path) -> pathlib.Path:
+    """A copy of an example's project, to be served from a directory of the
+    test's own. An example names its firmware from where it lives, one
+    directory down from `examples/firmware`; the copy names it from where
+    it is put, beside a `firmware` of its own."""
+    project.write_text(machines.project(name).read_text().replace('"../firmware/', '"firmware/'))
+    return project
+
+
 @pytest.fixture
 def page(browser, serve, tmp_path) -> Page:
-    project = tmp_path / "board.json"
-    shutil.copy(ROOT / "examples" / "nand_led.json", project)
+    project = copy_of("nand_led", tmp_path / "board.json")
     return Page(browser, serve(project), project)
 
 
@@ -735,9 +743,8 @@ def test_the_three_layouts(empty):
 @pytest.fixture
 def monitor(browser, serve, tmp_path) -> Page:
     """The pin_monitor example: a computer that draws on a screen."""
-    shutil.copytree(ROOT / "examples" / "firmware", tmp_path / "firmware", ignore=shutil.ignore_patterns("linux"))
-    project = tmp_path / "monitor.json"
-    shutil.copy(ROOT / "examples" / "pin_monitor.json", project)
+    shutil.copytree(machines.FIRMWARE, tmp_path / "firmware")
+    project = copy_of("pin_monitor", tmp_path / "monitor.json")
     return Page(browser, serve(project), project, parts=7)
 
 
@@ -852,9 +859,8 @@ def test_an_exported_board_shows_what_is_on_its_screen(monitor):
 @pytest.fixture
 def shell(browser, serve, tmp_path) -> Page:
     """The computer_shell example: a computer that takes typed commands."""
-    shutil.copytree(ROOT / "examples" / "firmware", tmp_path / "firmware", ignore=shutil.ignore_patterns("linux"))
-    project = tmp_path / "shell.json"
-    shutil.copy(ROOT / "examples" / "computer_shell.json", project)
+    shutil.copytree(machines.FIRMWARE, tmp_path / "firmware")
+    project = copy_of("computer_shell", tmp_path / "shell.json")
     return Page(browser, serve(project), project, parts=7)
 
 
@@ -1129,7 +1135,7 @@ def test_the_firmware_form_outlasts_what_happens_around_it(shell):
 @pytest.fixture
 def pair(browser, serve, tmp_path) -> Page:
     """Two computers that take typed commands, and a screen on the second."""
-    shutil.copytree(ROOT / "examples" / "firmware", tmp_path / "firmware", ignore=shutil.ignore_patterns("linux"))
+    shutil.copytree(machines.FIRMWARE, tmp_path / "firmware")
     project = tmp_path / "pair.json"
     s = hb.Session("full")
     s.place("power", vcc="T+1", gnd="T-1")
@@ -1207,9 +1213,8 @@ def test_the_page_cleans_console_text_as_the_python_api_does(page):
 def pi(browser, serve, tmp_path) -> Page:
     """The pi_blink example: a Raspberry Pi that blinks an LED."""
     (tmp_path / "firmware" / "pi").mkdir(parents=True)
-    shutil.copy(ROOT / "examples" / "firmware" / "pi" / "blink.elf", tmp_path / "firmware" / "pi" / "blink.elf")
-    project = tmp_path / "pi.json"
-    shutil.copy(ROOT / "examples" / "pi_blink.json", project)
+    shutil.copy(machines.FIRMWARE / "pi" / "blink.elf", tmp_path / "firmware" / "pi" / "blink.elf")
+    project = copy_of("pi_blink", tmp_path / "pi.json")
     return Page(browser, serve(project), project, parts=4)
 
 

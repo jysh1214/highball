@@ -12,9 +12,12 @@ software reads.
 ![Linux on a Raspberry Pi on the breadboard, with its console](../assets/pi.png)
 
 ```sh
-highball serve examples/pi_blink.json     # a program that blinks an LED
-highball serve examples/pi_linux.json     # Linux (build its files first, see below)
+highball serve examples/pi_blink/pi_blink.json     # a program that blinks an LED
+highball serve examples/pi_linux/pi_linux.json     # Linux (build its files first, see below)
 ```
+
+Each of these [examples](../examples/README.md) has a page of its own that
+says what it takes and what to try.
 
 highball has another computer, the [computer module](computers.md): a
 RISC-V module of its own invention, lighter, and with nothing to build
@@ -207,18 +210,18 @@ A program that returns from `main` switches the Pi off, and it is `halted`.
 ### Linux
 
 ```sh
-examples/firmware/pi/build.sh
+examples/pi_linux/linux/build.sh
 ```
 
-builds, from source, the three files that
-[`examples/pi_linux.json`](../examples/pi_linux.json) names: a kernel
-(`Image`), the Pi 4's device tree as Linux has it (`pi4.dtb`) and a BusyBox
-root file system (`rootfs.cpio`). It needs an AArch64 Linux cross toolchain
-(`aarch64-linux-`, or `CROSS_COMPILE`), downloads about 160 MB of sources,
-and takes a few minutes.
+builds, from source, the three files that the
+[`pi_linux`](../examples/pi_linux/) example boots from, into the directory
+the script is in: a kernel (`Image`), the Pi 4's device tree as Linux has
+it (`pi4.dtb`) and a BusyBox root file system (`rootfs.cpio`). It needs an
+AArch64 Linux cross toolchain (`aarch64-linux-`, or `CROSS_COMPILE`),
+downloads about 160 MB of sources, and takes a few minutes.
 
 The kernel is Linux's own for the Pi, with only what is used
-([`kernel.config`](../examples/firmware/pi/kernel.config)), which is why it
+([`kernel.config`](../examples/pi_linux/linux/kernel.config)), which is why it
 is at its prompt a tenth of a second after power on. It works the pins with
 its ordinary driver for a Pi, pulls and interrupts included.
 
@@ -333,9 +336,9 @@ names for a Pi:
 | `flash(id, elf)` | A program with nothing under it |
 | `flash(id, kernel=, dtb=, initrd=, bootargs=, sd=)` | A kernel, with its device tree and what else it starts from |
 
-[`pi_blink.py`](../examples/pi_blink.py) and
-[`pi_linux.py`](../examples/pi_linux.py) are the two examples as scripts;
-the second types at the shell and reads the board back from it.
+[`pi_blink.py`](../examples/pi_blink/pi_blink.py) and
+[`pi_linux.py`](../examples/pi_linux/pi_linux.py) are the two examples as
+scripts; the second types at the shell and reads the board back from it.
 
 The [protocol](protocol.md) commands are the same ones, with a Pi's fields:
 

@@ -17,10 +17,10 @@ connected is worked out from that.
 }
 ```
 
-[`examples/nand_led.json`](../examples/nand_led.json) is a complete one.
+[`examples/nand_led/nand_led.json`](../examples/nand_led/nand_led.json) is a complete one.
 Custom chips are embedded under a top-level `"chips"` key, as
 [specs](chip-specs.md) keyed by name, so a project file stands alone;
-[`examples/hex_display.json`](../examples/hex_display.json) carries one.
+[`examples/hex_display/hex_display.json`](../examples/hex_display/hex_display.json) carries one.
 
 ```sh
 highball check board.json          # load, settle, print the diagnostics

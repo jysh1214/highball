@@ -16,11 +16,14 @@ goes to the computer.
 ![Linux on the breadboard, with its console](../assets/console.png)
 
 ```sh
-highball serve examples/computer_blink.json   # a program that blinks an LED
-highball serve examples/pin_monitor.json      # a program that draws on a screen
-highball serve examples/computer_shell.json   # a program that takes typed commands
-highball serve examples/linux_board.json      # Linux (build its files first, see below)
+highball serve examples/computer_blink/computer_blink.json   # a program that blinks an LED
+highball serve examples/pin_monitor/pin_monitor.json         # a program that draws on a screen
+highball serve examples/computer_shell/computer_shell.json   # a program that takes typed commands
+highball serve examples/linux_board/linux_board.json         # Linux (build its files first, see below)
 ```
+
+Each of these [examples](../examples/README.md) has a page of its own that
+says what it takes and what to try.
 
 ## What it takes
 
@@ -156,8 +159,9 @@ memory is refused, and the computer says which.
 
 Because the names are from where the project file is, a script that saves
 a project somewhere else than it lives (`save("elsewhere/board.json")`)
-gets a file in which they are from there: `firmware/blink.elf` next to the
-project is `../examples/firmware/blink.elf` in a copy beside `examples`.
+gets a file in which they are from there: the `../firmware/blink.elf` of
+`examples/computer_blink` is `../examples/firmware/blink.elf` in a copy
+beside `examples`.
 
 In the browser, select the computer: its panel has the four fields and a
 **Flash and restart** button. From a script it is `flash`
@@ -211,18 +215,18 @@ cargo run -p highball-cosim --example boot -- 10ms examples/firmware/hello.elf
 ### Linux
 
 ```sh
-examples/firmware/linux/build.sh
+examples/linux_board/linux/build.sh
 ```
 
-builds, from source, the three files that
-[`examples/linux_board.json`](../examples/linux_board.json) names: OpenSBI
-(`fw_jump.elf`), a kernel (`Image`) and a BusyBox root file system
-(`rootfs.cpio`). It needs a RISC-V Linux cross toolchain
-(`riscv64-unknown-linux-gnu-`, or `CROSS_COMPILE`), downloads about 160 MB of
-sources, and takes anything from under a minute to a few.
+builds, from source, the three files that the
+[`linux_board`](../examples/linux_board/) example boots from, into the
+directory the script is in: OpenSBI (`fw_jump.elf`), a kernel (`Image`) and
+a BusyBox root file system (`rootfs.cpio`). It needs a RISC-V Linux cross
+toolchain (`riscv64-unknown-linux-gnu-`, or `CROSS_COMPILE`), downloads
+about 160 MB of sources, and takes anything from under a minute to a few.
 
 The kernel has only what the module has
-([`kernel.config`](../examples/firmware/linux/kernel.config)), which is why
+([`kernel.config`](../examples/linux_board/linux/kernel.config)), which is why
 it is up 50 ms after power on. It finds its devices through a device tree
 that highball generates for the machine: the pins as `sifive,gpio0`, the
 screen as a `simple-framebuffer`, the serial port as `ns16550a`.
@@ -235,7 +239,8 @@ On the running system:
   too, and the one on which `vi` or `top` look right.
 - `gp 3` reads pin `GP3`, `gp 3 1` and `gp 3 0` drive it, `gp 3 in` lets it
   go. (A script over `/sys/class/gpio`, in
-  [`examples/firmware/linux`](../examples/firmware/linux) like the rest.)
+  [`examples/linux_board/linux`](../examples/linux_board/linux) like the
+  rest.)
 - `hb.run=PROGRAM` on the kernel command line starts a program at boot, in
   the background of the session. The example runs `/bin/demo`, a shell
   script that beats an LED and follows a switch; `killall demo` stops it
@@ -340,11 +345,11 @@ assert s.lit("LED1")
 ```
 
 `expect` is also the way to wait for a boot, as
-[`linux_board.py`](../examples/linux_board.py) does before it types at the
-shell:
+[`linux_board.py`](../examples/linux_board/linux_board.py) does before it
+types at the shell:
 
 ```sh
-uv run python examples/linux_board.py --picture linux.png
+uv run python examples/linux_board/linux_board.py --picture linux.png
 ```
 
 The [protocol](protocol.md) commands behind these are `flash`, `console`,

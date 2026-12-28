@@ -48,11 +48,11 @@ open-drain outputs (74HC03), tri-state outputs (74HC125), a 3-to-8 decoder
 memory: a flip-flop (74HC74), a counter (74HC161) and a shift register
 (74HC595).
 
-For a spec that is not built in, see
-[`examples/chips/hex7seg.toml`](../examples/chips/hex7seg.toml), a
-hexadecimal display decoder, and
-[`examples/hex_display.py`](../examples/hex_display.py), which imports it
-and builds a board around it.
+For a spec that is not built in, see the
+[`hex_display`](../examples/hex_display/) example: a hexadecimal display
+decoder, [`hex7seg.toml`](../examples/hex_display/hex7seg.toml), and beside
+it the script that imports it and builds a board around it. A spec of your
+own lives with the project that uses it, as that one does.
 
 ## Fields
 

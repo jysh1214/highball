@@ -21,7 +21,7 @@ import highball as hb
 import machines
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-example = runpy.run_path(str(ROOT / "examples" / "nand_led.py"))
+example = runpy.run_path(str(machines.script("nand_led")))
 
 
 @pytest.fixture
@@ -314,7 +314,7 @@ def test_check_says_what_a_computer_has_to_say(binary, tmp_path):
     assert lines[0].endswith("[emulator_failed]")
     if machines.missing() is None:
         (tmp_path / "firmware").mkdir()
-        shutil.copy(ROOT / "examples" / "firmware" / "blink.elf", tmp_path / "firmware" / "blink.elf")
+        shutil.copy(machines.FIRMWARE / "blink.elf", tmp_path / "firmware" / "blink.elf")
         status, lines = check({"elf": "firmware/blink.elf"})
         assert (status, lines) == (0, [f"{tmp_path / 'board.json'}: 4 parts, 0 diagnostics, 0 errors"])
 
@@ -322,17 +322,17 @@ def test_check_says_what_a_computer_has_to_say(binary, tmp_path):
 def test_a_missing_project_file_is_an_error_not_an_empty_board(binary, tmp_path):
     # The path is right, but relative to some other directory.
     wrong_place = subprocess.run(
-        [str(binary), "serve", "examples/nand_led.json", "--port", "0"],
+        [str(binary), "serve", "examples/nand_led/nand_led.json", "--port", "0"],
         cwd=tmp_path, capture_output=True, text=True, timeout=10,
     )
     assert wrong_place.returncode == 1
     assert wrong_place.stdout == ""
-    assert f"examples/nand_led.json: no such file (looked in {tmp_path})" in wrong_place.stderr
+    assert f"examples/nand_led/nand_led.json: no such file (looked in {tmp_path})" in wrong_place.stderr
     assert "--new" in wrong_place.stderr
 
 
 def test_the_server_says_what_it_opened(serve, tmp_path):
-    example = ROOT / "examples" / "nand_led.json"
+    example = machines.project("nand_led")
     serve(example)
     assert serve.lines == [f"opened {example}: 13 parts"]
     fresh = tmp_path / "fresh.json"
@@ -342,7 +342,7 @@ def test_the_server_says_what_it_opened(serve, tmp_path):
 
 def test_check_command(binary, tmp_path):
     good = subprocess.run(
-        [str(binary), "check", str(ROOT / "examples" / "nand_led.json")],
+        [str(binary), "check", str(machines.project("nand_led"))],
         capture_output=True, text=True,
     )
     assert good.returncode == 0, good.stdout + good.stderr
@@ -398,7 +398,7 @@ def wait_until(condition, seconds: float = 20.0) -> None:
 
 @machines.needs_spike
 def test_a_computer_runs_on_the_server_and_its_screen_is_served(serve):
-    url = serve(ROOT / "examples" / "pin_monitor.json")
+    url = serve(machines.project("pin_monitor"))
     s = hb.attach(url)
     # The server's clock is running: the computer boots by itself, from the
     # firmware that the project names relative to where it lives.
@@ -440,7 +440,7 @@ def test_a_computer_runs_on_the_server_and_its_screen_is_served(serve):
 
 @machines.needs_spike
 def test_a_computer_keeps_time_with_the_servers_clock(serve):
-    url = serve(ROOT / "examples" / "computer_blink.json")
+    url = serve(machines.project("computer_blink"))
     s = hb.attach(url)
     s.watch("CPU1.GP0", "led")
     wait_until(lambda: s.time_ps > 1_200_000_000_000)
@@ -464,7 +464,7 @@ def test_a_server_that_is_stopped_stops_its_simulators_and_clears_up(serve, tmp_
     # Each computer has a directory of its own where such things are kept,
     # which is memory: here, somewhere to look.
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-    url = serve(ROOT / "examples" / "pin_monitor.json")
+    url = serve(machines.project("pin_monitor"))
     s = hb.attach(url)
     wait_until(lambda: s.part("CPU1")["state"]["status"] == "running")
     process = serve.processes[-1]
@@ -484,7 +484,7 @@ def test_a_server_that_is_stopped_stops_its_simulators_and_clears_up(serve, tmp_
 @machines.needs_spike
 def test_what_a_killed_server_leaves_behind_is_cleared_by_the_next(serve, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-    first = hb.attach(serve(ROOT / "examples" / "pin_monitor.json"))
+    first = hb.attach(serve(machines.project("pin_monitor")))
     wait_until(lambda: first.part("CPU1")["state"]["status"] == "running")
     killed = serve.processes[-1]
     (left,) = tmp_path.iterdir()
@@ -497,7 +497,7 @@ def test_what_a_killed_server_leaves_behind_is_cleared_by_the_next(serve, tmp_pa
 
     # A directory is not judged while it is new: it could be one that is
     # just being made. So: one that is in use, and has been for a while.
-    second = hb.attach(serve(ROOT / "examples" / "pin_monitor.json"))
+    second = hb.attach(serve(machines.project("pin_monitor")))
     wait_until(lambda: second.part("CPU1")["state"]["status"] == "running")
     in_use = tmp_path / f"highball-{serve.processes[-1].pid}-0"
     assert left.is_dir() and in_use.is_dir()
@@ -506,7 +506,7 @@ def test_what_a_killed_server_leaves_behind_is_cleared_by_the_next(serve, tmp_pa
 
     # The next server to start a computer finds the one nobody has, and
     # leaves the one somebody has.
-    third = hb.attach(serve(ROOT / "examples" / "pin_monitor.json"))
+    third = hb.attach(serve(machines.project("pin_monitor")))
     wait_until(lambda: third.part("CPU1")["state"]["status"] == "running")
     assert not left.exists()
     assert in_use.is_dir() and second.screen("SCR1") is not None

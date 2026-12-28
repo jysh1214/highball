@@ -9,7 +9,7 @@ missing, and say what is.
 A Raspberry Pi runs in QEMU, with highball's bridge built into it: the one
 built with highball from third-party/, unless that was left out (or could
 not be built) or HIGHBALL_QEMU names another. Its Linux is built, not kept
-(examples/firmware/pi/build.sh). The same goes for those.
+(examples/pi_linux/linux/build.sh). The same goes for those.
 
 Missing, not broken: where there is a Spike and computers do not run on it,
 the tests run, and fail.
@@ -25,9 +25,20 @@ import pytest
 import highball as hb
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-FIRMWARE = ROOT / "examples" / "firmware"
-LINUX = [FIRMWARE / "linux" / name for name in ("fw_jump.elf", "Image", "rootfs.cpio")]
-PI_LINUX = [FIRMWARE / "pi" / name for name in ("Image", "pi4.dtb", "rootfs.cpio")]
+EXAMPLES = ROOT / "examples"
+FIRMWARE = EXAMPLES / "firmware"
+LINUX = [EXAMPLES / "linux_board" / "linux" / name for name in ("fw_jump.elf", "Image", "rootfs.cpio")]
+PI_LINUX = [EXAMPLES / "pi_linux" / "linux" / name for name in ("Image", "pi4.dtb", "rootfs.cpio")]
+
+
+def script(name: str) -> pathlib.Path:
+    """The script of an example, by the example's name."""
+    return EXAMPLES / name / f"{name}.py"
+
+
+def project(name: str) -> pathlib.Path:
+    """The saved project of an example."""
+    return EXAMPLES / name / f"{name}.json"
 
 
 def spike() -> str | None:
@@ -61,7 +72,7 @@ def linux_missing() -> str | None:
     """Why Linux cannot be booted here, or None if it can."""
     absent = [path.name for path in LINUX if not path.exists()]
     if absent:
-        return f"{', '.join(absent)} not built (run examples/firmware/linux/build.sh)"
+        return f"{', '.join(absent)} not built (run examples/linux_board/linux/build.sh)"
     return missing()
 
 
@@ -82,7 +93,7 @@ def pi_linux_missing() -> str | None:
     """Why Linux cannot be booted on a Raspberry Pi here, or None if it can."""
     absent = [path.name for path in PI_LINUX if not path.exists()]
     if absent:
-        return f"{', '.join(absent)} not built (run examples/firmware/pi/build.sh)"
+        return f"{', '.join(absent)} not built (run examples/pi_linux/linux/build.sh)"
     return pi_missing()
 
 

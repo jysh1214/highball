@@ -24,24 +24,25 @@ s.save("board.json")
 ```
 
 `help(hb.Session)` documents every method. Complete circuits are in
-`examples/`, each as a script that builds and checks it and as a saved
-project to open in the browser:
+[`examples/`](../examples/README.md), each in a directory of its own: a
+script that builds the circuit and checks it, the same circuit as a saved
+project to open in the browser, and a page that says what it takes to run.
 
 | Example | What it is | What it shows |
 |---|---|---|
-| [`nand_led`](../examples/nand_led.py) | A gate, two switches, an LED | The basics |
-| [`bcd_display`](../examples/bcd_display.py) | Four switches set the digit on a seven-segment display | A decoder; the display part |
-| [`sr_latch`](../examples/sr_latch.py) | Two NAND gates that remember | Feedback; pull-ups; unknown until set |
-| [`full_adder`](../examples/full_adder.py) | A + B + carry, from three chips | A larger board; checking every input |
-| [`decoder_chaser`](../examples/decoder_chaser.py) | One of eight LEDs, selected or running | Clock drivers; active-low outputs |
-| [`shared_bus`](../examples/shared_bus.py) | Several outputs on one line | Open drain, tri-state, and contention |
-| [`hex_display`](../examples/hex_display.py) | 0 to F with a chip of your own | Importing a [chip spec](chip-specs.md) |
-| [`computer_blink`](../examples/computer_blink.py) | A program blinks an LED | A [computer](computers.md); flashing; its serial port |
-| [`pin_monitor`](../examples/pin_monitor.py) | A program draws its pins on a screen | The screen, and reading its picture |
-| [`computer_shell`](../examples/computer_shell.py) | A program takes typed commands | Typing at a computer's console |
-| [`linux_board`](../examples/linux_board.py) | Linux works LEDs and a switch, with a shell to type at | Booting a kernel; waiting for the console; typing at it |
-| [`pi_blink`](../examples/pi_blink.py) | A Raspberry Pi blinks an LED, faster while a button is held | A [Raspberry Pi](raspberry-pi.md); a program with nothing under it |
-| [`pi_linux`](../examples/pi_linux.py) | Linux on a Raspberry Pi works an LED and reads a switch | A Pi's kernel and its pins: pulls, interrupts, its display |
+| [`nand_led`](../examples/nand_led/) | A gate, two switches, an LED | The basics |
+| [`bcd_display`](../examples/bcd_display/) | Four switches set the digit on a seven-segment display | A decoder; the display part |
+| [`sr_latch`](../examples/sr_latch/) | Two NAND gates that remember | Feedback; pull-ups; unknown until set |
+| [`full_adder`](../examples/full_adder/) | A + B + carry, from three chips | A larger board; checking every input |
+| [`decoder_chaser`](../examples/decoder_chaser/) | One of eight LEDs, selected or running | Clock drivers; active-low outputs |
+| [`shared_bus`](../examples/shared_bus/) | Several outputs on one line | Open drain, tri-state, and contention |
+| [`hex_display`](../examples/hex_display/) | 0 to F with a chip of your own | Importing a [chip spec](chip-specs.md) |
+| [`computer_blink`](../examples/computer_blink/) | A program blinks an LED | A [computer](computers.md); flashing; its serial port |
+| [`pin_monitor`](../examples/pin_monitor/) | A program draws its pins on a screen | The screen, and reading its picture |
+| [`computer_shell`](../examples/computer_shell/) | A program takes typed commands | Typing at a computer's console |
+| [`linux_board`](../examples/linux_board/) | Linux works LEDs and a switch, with a shell to type at | Booting a kernel; waiting for the console; typing at it |
+| [`pi_blink`](../examples/pi_blink/) | A Raspberry Pi blinks an LED, faster while a button is held | A [Raspberry Pi](raspberry-pi.md); a program with nothing under it |
+| [`pi_linux`](../examples/pi_linux/) | Linux on a Raspberry Pi works an LED and reads a switch | A Pi's kernel and its pins: pulls, interrupts, its display |
 
 ## Things worth knowing
 

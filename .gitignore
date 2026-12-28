@@ -6,14 +6,14 @@ __pycache__/
 /dist
 .pytest_cache/
 
-# Built by examples/firmware/linux/build.sh: too big to keep, and not ours.
-/examples/firmware/linux/build/
-/examples/firmware/linux/fw_jump.elf
-/examples/firmware/linux/Image
-/examples/firmware/linux/rootfs.cpio
+# Built by examples/linux_board/linux/build.sh: too big to keep, and not ours.
+/examples/linux_board/linux/build/
+/examples/linux_board/linux/fw_jump.elf
+/examples/linux_board/linux/Image
+/examples/linux_board/linux/rootfs.cpio
 
-# Built by examples/firmware/pi/build.sh, likewise.
-/examples/firmware/pi/build/
-/examples/firmware/pi/Image
-/examples/firmware/pi/pi4.dtb
-/examples/firmware/pi/rootfs.cpio
+# Built by examples/pi_linux/linux/build.sh, likewise.
+/examples/pi_linux/linux/build/
+/examples/pi_linux/linux/Image
+/examples/pi_linux/linux/pi4.dtb
+/examples/pi_linux/linux/rootfs.cpio

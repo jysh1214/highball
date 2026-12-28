@@ -20,7 +20,7 @@ and the headers of glib and pixman. Where there is not, the build says so
 and goes on without it; `HIGHBALL_BUILD_QEMU=0` leaves it out.
 
 ```sh
-cargo run -p highball -- serve examples/nand_led.json
+cargo run -p highball -- serve examples/nand_led/nand_led.json
 ```
 
 Open <http://127.0.0.1:7878>. That is one NAND gate with two toggle switches
@@ -28,9 +28,13 @@ and an LED; switch to **Interact** and click the switches. The LED goes out
 while both are closed.
 
 ```sh
-uv sync                              # builds the Python package into .venv
-uv run python examples/nand_led.py   # the same circuit, built and checked by a script
+uv sync                                        # builds the Python package into .venv
+uv run python examples/nand_led/nand_led.py    # the same circuit, built and checked by a script
 ```
+
+That is the first of thirteen [examples](examples/README.md). Each is in a
+directory of its own, with a page that says what it is, what has to be
+done before it runs, and what to try.
 
 A board can hold a computer too: a RISC-V module that runs what you flash
 into it, a program of your own or Linux, with a screen and a console to
@@ -40,7 +44,7 @@ whose source is in [`third-party/`](third-party/README.md); see
 [Computers](docs/computers.md).
 
 ```sh
-cargo run -p highball -- serve examples/computer_blink.json
+cargo run -p highball -- serve examples/computer_blink/computer_blink.json
 ```
 
 And a real one: a Raspberry Pi 4, by the forty pins of its header, that
@@ -50,11 +54,12 @@ with one file of highball's added to it when it is built; see
 [A Raspberry Pi](docs/raspberry-pi.md).
 
 ```sh
-cargo run -p highball -- serve examples/pi_blink.json
+cargo run -p highball -- serve examples/pi_blink/pi_blink.json
 ```
 
 ## Docs
 
+[Examples](examples/README.md) ·
 [UI](docs/ui.md) · [Python API](docs/python.md) · [Computers](docs/computers.md) ·
 [Raspberry Pi](docs/raspberry-pi.md) ·
 [Simulation](docs/simulation.md) · [Protocol](docs/protocol.md) ·
@@ -74,7 +79,7 @@ Spike that was built with highball (or the one `HIGHBALL_SPIKE` names) and
 are skipped if there is none; the one that boots Linux is skipped until its
 files have been built. The same goes for the Raspberry Pi: its tests take
 the QEMU that was built with highball (or the one `HIGHBALL_QEMU` names),
-and its Linux the files of `examples/firmware/pi/build.sh`.
+and its Linux the files of `examples/pi_linux/linux/build.sh`.
 
 To work on the UI without rebuilding, serve it from the working tree:
 `cargo run -p highball -- serve --web-dir web`.

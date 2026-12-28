@@ -8,7 +8,8 @@
 | `crates/highball-py` | The Python extension: one function, JSON in and out |
 | `python/highball` | The Python API, a thin wrapper over the protocol |
 | `web` | The browser UI: plain ES modules and SVG, no build step |
-| `examples`, `tests` | Circuits, each as a script and a saved project, and the firmware some of them run; Python, server and browser tests |
+| `examples` | Circuits, each in a directory of its own: a script, a saved project, and a page that says how to run it. Beside them, the firmware some of them run |
+| `tests` | Python, server and browser tests, and firmware that only they run |
 | `third-party/spike` | The source of Spike, as it is upstream. Built by `highball-cosim`'s build script into `target/spike`, unless `HIGHBALL_BUILD_SPIKE=0` |
 | `third-party/qemu` | The source of QEMU, as it is released, with what its build would otherwise download beside it (`dtc`, `python-wheels`). Built by `highball-cosim`'s build script, through `third-party/build-qemu.sh`, into `target/qemu`, with highball's bridge added; unless `HIGHBALL_BUILD_QEMU=0`, or it cannot be built |
 
