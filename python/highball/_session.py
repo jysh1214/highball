@@ -92,19 +92,30 @@ _ESCAPES = re.compile(r"(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\
 # The start of one of those, at the very end: the rest is yet to come.
 _HALF_ESCAPE = re.compile(r"\x1b(?:\[[0-?]{0,32}[ -/]{0,4}|\][^\x07\x1b]{0,256}\x1b?|[ -/]{0,4})?\Z")
 # The few of them that change what the text is: rubbing out (the rest of
-# the line, its start, all of it; "the rest of the screen" is the rest of
-# the line here), and the cursor moving along the line.
-_EDIT = re.compile(r"\x1b\[(\d{0,4})([KJCD])\Z")
+# the line, its start, all of it, the rest of the screen), and the cursor
+# moving: along its row, and from row to row.
+_EDIT = re.compile(r"\x1b\[(\d{0,4})([KJABCD])\Z")
 # In the text itself: what moves the cursor, and what shows nothing.
 _MOVES = re.compile(r"([\n\r\x08])")
 _UNSHOWN = re.compile(r"[\x00-\x08\x0a-\x1f]")
+# How wide a terminal is, as far as anything that prints to one can tell
+# when nothing says otherwise (and on a serial port nothing does). A shell
+# goes by it: when what is typed reaches the last column it carries on in
+# the next row, and comes back up to change what was typed.
+_COLUMNS = 80
 
 
 def _plain(text: str) -> str:
     """Console output as the text a terminal would end up showing."""
-    lines: list[str] = []
-    line: list[str] = []  # the line the cursor is on,
-    column = 0  # and where on it
+    # A terminal's rows, as many as have been printed on; whether each
+    # carries on from the one above, which is one line of text too long for
+    # a row; and the cursor. `held` is the cursor after the last column has
+    # been printed in: it waits there, and the next character begins the
+    # next row.
+    rows: list[list[str]] = [[]]
+    carries: list[bool] = [False]
+    at = column = 0
+    held = False
     # What has been printed so far may stop in the middle of an escape
     # sequence: that is not shown by halves.
     for n, piece in enumerate(_ESCAPES.split(_HALF_ESCAPE.sub("", text))):
@@ -113,33 +124,68 @@ def _plain(text: str) -> str:
             if not edit:
                 continue
             count, what = edit[1], edit[2]
-            if what == "C":  # along to the right, over blank if there is no text
-                column += max(int(count or 1), 1)
-                line.extend(" " * (column - len(line)))
-            elif what == "D":
-                column = max(column - max(int(count or 1), 1), 0)
-            elif count in ("", "0"):  # K or J: from the cursor on
-                del line[column:]
+            times = max(int(count or 1), 1)
+            row = rows[at]
+            if what in "ABCD":
+                held = False
+                if what == "A":
+                    at = max(at - times, 0)
+                elif what == "B":  # down, as far as there are rows
+                    at = min(at + times, len(rows) - 1)
+                elif what == "C":
+                    column = min(column + times, _COLUMNS - 1)
+                else:
+                    column = max(column - times, 0)
+            elif count in ("", "0"):  # K or J: from the cursor on, and for J the rows below
+                del row[column:]
+                if what == "J":
+                    del rows[at + 1 :], carries[at + 1 :]
             elif what == "K" and count == "1":  # up to the cursor
-                line[: column + 1] = " " * min(column + 1, len(line))
-            elif what == "K" and count == "2":  # the whole line; the cursor stays
-                line[:] = " " * column
+                row[: column + 1] = " " * min(column + 1, len(row))
+            elif what == "K" and count == "2":  # the whole row; the cursor stays
+                row.clear()
+            if what in "KJ" and len(row) < _COLUMNS and at + 1 < len(rows):
+                # A row that no longer reaches the last column does not go
+                # on in the next one: that is a line of its own again.
+                carries[at + 1] = False
             continue
         for m, part in enumerate(_MOVES.split(piece)):
             if not m % 2:
-                # Text goes where the cursor is, over what is there.
+                # Text goes where the cursor is, over what is there, and on
+                # into the next row when this one is full.
                 shown = _UNSHOWN.sub("", part)
-                line[column : column + len(shown)] = shown
-                column += len(shown)
-            elif part == "\n":
-                lines.append("".join(line))
-                line, column = [], 0
-            elif part == "\r":  # back to the start of the line, which stays as it is
-                column = 0
+                done = 0
+                while done < len(shown):
+                    if held:
+                        at, column, held = at + 1, 0, False
+                        if at == len(rows):
+                            rows.append([])
+                            carries.append(True)
+                        carries[at] = True
+                    row = rows[at]
+                    if column > len(row):  # the cursor was moved out past the text
+                        row.extend(" " * (column - len(row)))
+                    some = shown[done : done + _COLUMNS - column]
+                    row[column : column + len(some)] = some
+                    done, column = done + len(some), column + len(some)
+                    if column == _COLUMNS:
+                        column, held = _COLUMNS - 1, True
+            elif part == "\n":  # down a row, a new one at the bottom, and to its start
+                at, column, held = at + 1, 0, False
+                if at == len(rows):
+                    rows.append([])
+                    carries.append(False)
+            elif part == "\r":  # back to the start of the row, which stays as it is
+                column, held = 0, False
             else:  # a backspace: one back, rubbing nothing out
-                column = max(column - 1, 0)
-    lines.append("".join(line))
-    return "\n".join(lines)
+                column, held = max(column - 1, 0), False
+    lines: list[list[str]] = []
+    for row, carried in zip(rows, carries):
+        if carried and lines:
+            lines[-1].extend(row)
+        else:
+            lines.append(row[:])
+    return "\n".join("".join(line) for line in lines)
 
 
 class _Local:
@@ -425,8 +471,10 @@ class Session:
     def console(self, id: str, *, raw: bool = False) -> str:
         """Everything a computer has printed on its serial port since it started.
 
-        Color and cursor codes are taken out, so that what is left reads as
-        text; ``raw=True`` keeps the bytes as they were sent.
+        As the text a terminal eighty columns wide would end up showing: a
+        line that was typed and rubbed out reads as it was left, and one
+        that ran on into the next row is one line. Color codes are taken
+        out. ``raw=True`` keeps the bytes as they were sent.
         """
         text = self.command("console", id=id)["text"]
         return text if raw else _plain(text)

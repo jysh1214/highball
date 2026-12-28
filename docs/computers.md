@@ -313,7 +313,7 @@ picture.save("screen.png")
 | Method | |
 |---|---|
 | `flash(id, elf, kernel=, initrd=, bootargs=)` | Name the firmware. With no file at all, wipe the computer |
-| `console(id)` | What it has printed since it started, as plain text (`raw=True` keeps color codes) |
+| `console(id)` | What it has printed since it started, as the text a terminal would end up showing (`raw=True` gives it as it was sent, color codes and all) |
 | `type(id, text)` | Type at its console: the text arrives on its serial port as time moves. `"\n"` or `"\r"` is Enter |
 | `expect(id, text, within="10s")` | Let time pass until `text` is printed, reading on from what the last `expect` found; `HighballError("timeout")` if it never is |
 | `screen(id)` | The picture on a screen, or straight out of a computer: a `Picture` with `width`, `height`, `rgba`, `pixel(x, y)`, `png()` and `save(path)` |
@@ -421,8 +421,11 @@ Besides [the usual ones](simulation.md#diagnostics):
   port. Under Linux the screen shows it all the same, because the session
   is copied there; a program without an operating system has to do its own
   drawing.
-- A terminal in the serial port's box on the page: it shows text, without
-  colors or cursor movement. The screen is the place for those.
+- A terminal in the serial port's box on the page. It shows the text a
+  terminal eighty columns wide would end up showing: a typed line can be
+  rubbed out and gone back over, and one longer than a row is still one
+  line. But it has no colors and no screen to move about on: `vi` and
+  `top` are for the screen.
 - Anything on the pins but levels: no serial port on a pin, no SPI or I2C
   devices to talk to.
 - More than one processor core, other processors than RV64 in this module

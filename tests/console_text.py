@@ -32,6 +32,43 @@ CASES = [
     ("$ cat x\x1b[D\x1b[0Ky\n", "$ cat y\n"),
     ("abc\x1b[2D\x1b[1CX\n", "abX\n"),
     ("a\x1b[3Cb\n", "a   b\n"),
+    # A terminal is eighty columns wide, as far as a program on a serial
+    # port can tell, and a line longer than that goes on in the next row:
+    # still one line. A carriage return goes back to the start of the row
+    # the cursor is in, and a backspace no further than that.
+    ("x" * 85 + "\n", "x" * 85 + "\n"),
+    ("a" * 80 + "\rb\n", "b" + "a" * 79 + "\n"),
+    ("a" * 81 + "\rb\n", "a" * 80 + "b\n"),
+    ("a" * 80 + "\b\bcd\n", "a" * 77 + "cda\n"),
+    # The cursor goes up and down between rows, and "the rest of the
+    # screen" takes the rows below with it. A row that has been cut short
+    # no longer goes on in the next one.
+    ("one\r\ntwo\x1b[Aup\r\n", "oneup\ntwo"),
+    ("top\r\nbottom\x1b[A\r\x1b[Jgone\n", "gone\n"),
+    ("a" * 80 + "bcd\x1b[A\r\x1b[Kshort\r\nnext\n", "short\nnext\n"),
+    # What shells really send, taken down from two of them: a command
+    # longer than the row, typed; and then rubbed out, back up into the row
+    # above, and ended otherwise.
+    # Bash, a line longer than its row is wide, typed.
+    (
+        'root@raspberrypi:/# echo 0123456789 123456789 223456789 323456789 423456789 52345\r56789 623456789 723456789\r\n\x1b[?2004l\r0123456789 123456789 223456789 323456789 423456789 523456789 623456789 723456789\r\n\x1b[?2004hroot@raspberrypi:/# ',
+        'root@raspberrypi:/# echo 0123456789 123456789 223456789 323456789 423456789 523456789 623456789 723456789\n0123456789 123456789 223456789 323456789 423456789 523456789 623456789 723456789\nroot@raspberrypi:/# ',
+    ),
+    # Bash, that line rubbed out back into the row above and ended otherwise.
+    (
+        'root@raspberrypi:/# echo 0123456789 123456789 223456789 323456789 423456789 52345\r56789 623456789 723456789\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x1b[Aroot@raspberrypi:/# echo 0123456789 123456789 223456789 323456789 423456789 5234 \r\x1b[K\x1b[Aroot@raspberrypi:/# echo 0123456789 123456789 223456789 323456789 423456789 523\x1b[K\r\n\r\x1b[K\x1b[Aroot@raspberrypi:/# echo 0123456789 123456789 223456789 323456789 423456789 523\x08 \x08\x08 \x08\x08 \x08\x08 \x08END\r\n\x1b[?2004l\r0123456789 123456789 223456789 323456789 423456789END\r\n\x1b[?2004hroot@raspberrypi:/# ',
+        'root@raspberrypi:/# echo 0123456789 123456789 223456789 323456789 423456789END \n0123456789 123456789 223456789 323456789 423456789END\nroot@raspberrypi:/# ',
+    ),
+    # BusyBox, which ends a full row itself.
+    (
+        '~ # echo 0123456789 123456789 223456789 323456789 423456789 523456789 623456789 \r\r\n723456789\r\n0123456789 123456789 223456789 323456789 423456789 523456789 623456789 723456789\r\n~ # ',
+        '~ # echo 0123456789 123456789 223456789 323456789 423456789 523456789 623456789 \n723456789\n0123456789 123456789 223456789 323456789 423456789 523456789 623456789 723456789\n~ # ',
+    ),
+    # BusyBox, rubbing out back into the row above.
+    (
+        '~ # echo 0123456789 123456789 223456789 323456789 423456789 523456789 623456789 \r\r\n723456789\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\r\x1b[1A\x1b[79C\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[J\x08\x1b[JEND\r\n0123456789 123456789 223456789 323456789 423456789END\r\n~ # ',
+        '~ # echo 0123456789 123456789 223456789 323456789 423456789END\n0123456789 123456789 223456789 323456789 423456789END\n~ # ',
+    ),
     # Escapes of two characters, and with something in between: save and
     # restore the cursor, keypad modes, a character set, a reset.
     ("\x1b7top\x1b8 \x1b=\x1b>\x1b(Bplain\x1bc", "top plain"),

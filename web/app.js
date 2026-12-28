@@ -819,18 +819,29 @@ const ESCAPES = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b
 // The start of one of those, at the very end: the rest is yet to come.
 const HALF_ESCAPE = /\x1b(?:\[[0-?]{0,32}[ -/]{0,4}|\][^\x07\x1b]{0,256}\x1b?|[ -/]{0,4})?$/;
 // The few of them that change what the text is: rubbing out (the rest of
-// the line, its start, all of it; "the rest of the screen" is the rest of
-// the line here), and the cursor moving along the line.
-const EDIT = /^\x1b\[(\d{0,4})([KJCD])$/;
+// the line, its start, all of it, the rest of the screen), and the cursor
+// moving: along its row, and from row to row.
+const EDIT = /^\x1b\[(\d{0,4})([KJABCD])$/;
 // In the text itself: what moves the cursor, and what shows nothing.
 const MOVES = /([\n\r\x08])/;
 const UNSHOWN = /[\x00-\x08\x0a-\x1f]/g;
+// How wide a terminal is, as far as anything that prints to one can tell
+// when nothing says otherwise (and on a serial port nothing does). A shell
+// goes by it: when what is typed reaches the last column it carries on in
+// the next row, and comes back up to change what was typed.
+const COLUMNS = 80;
 
 /** Serial output as the text a terminal would end up showing. */
 function plainText(raw) {
-  const lines = [];
-  let line = []; // the line the cursor is on,
-  let column = 0; // and where on it
+  // A terminal's rows, as many as have been printed on; whether each
+  // carries on from the one above, which is one line of text too long for a
+  // row; and the cursor. `held` is the cursor after the last column has been
+  // printed in: it waits there, and the next character begins the next row.
+  const rows = [[]];
+  const carries = [false];
+  let at = 0;
+  let column = 0;
+  let held = false;
   // What has arrived may stop in the middle of an escape sequence: that is
   // not shown by halves.
   raw.replace(HALF_ESCAPE, "").split(ESCAPES).forEach((piece, n) => {
@@ -838,36 +849,75 @@ function plainText(raw) {
       const edit = EDIT.exec(piece);
       if (!edit) return;
       const [, count, what] = edit;
-      if (what === "C") { // along to the right, over blank if there is no text
-        column += Math.max(Number(count || 1), 1);
-        while (line.length < column) line.push(" ");
-      } else if (what === "D") {
-        column = Math.max(column - Math.max(Number(count || 1), 1), 0);
-      } else if (count === "" || count === "0") { // K or J: from the cursor on
-        line.length = Math.min(line.length, column);
+      const times = Math.max(Number(count || 1), 1);
+      const row = rows[at];
+      if ("ABCD".includes(what)) {
+        held = false;
+        if (what === "A") at = Math.max(at - times, 0);
+        else if (what === "B") at = Math.min(at + times, rows.length - 1); // down, as far as there are rows
+        else if (what === "C") column = Math.min(column + times, COLUMNS - 1);
+        else column = Math.max(column - times, 0);
+      } else if (count === "" || count === "0") { // K or J: from the cursor on, and for J the rows below
+        row.length = Math.min(row.length, column);
+        if (what === "J") {
+          rows.length = at + 1;
+          carries.length = at + 1;
+        }
       } else if (what === "K" && count === "1") { // up to the cursor
-        line.fill(" ", 0, column + 1);
-      } else if (what === "K" && count === "2") { // the whole line; the cursor stays
-        line = Array(column).fill(" ");
+        row.fill(" ", 0, column + 1);
+      } else if (what === "K" && count === "2") { // the whole row; the cursor stays
+        row.length = 0;
+      }
+      if ("KJ".includes(what) && row.length < COLUMNS && at + 1 < rows.length) {
+        // A row that no longer reaches the last column does not go on in
+        // the next one: that is a line of its own again.
+        carries[at + 1] = false;
       }
       return;
     }
     piece.split(MOVES).forEach((part, m) => {
       if (m % 2 === 0) {
-        // Text goes where the cursor is, over what is there.
-        for (const character of part.replace(UNSHOWN, "")) line[column++] = character;
-      } else if (part === "\n") {
-        lines.push(line.join(""));
-        line = [];
+        // Text goes where the cursor is, over what is there, and on into
+        // the next row when this one is full.
+        for (const character of part.replace(UNSHOWN, "")) {
+          if (held) {
+            at += 1;
+            column = 0;
+            held = false;
+            if (at === rows.length) {
+              rows.push([]);
+              carries.push(true);
+            }
+            carries[at] = true;
+          }
+          const row = rows[at];
+          while (row.length < column) row.push(" "); // the cursor was moved out past the text
+          row[column] = character;
+          if (column === COLUMNS - 1) held = true;
+          else column += 1;
+        }
+      } else if (part === "\n") { // down a row, a new one at the bottom, and to its start
+        at += 1;
         column = 0;
-      } else if (part === "\r") { // back to the start of the line, which stays as it is
+        held = false;
+        if (at === rows.length) {
+          rows.push([]);
+          carries.push(false);
+        }
+      } else if (part === "\r") { // back to the start of the row, which stays as it is
         column = 0;
+        held = false;
       } else { // a backspace: one back, rubbing nothing out
         column = Math.max(column - 1, 0);
+        held = false;
       }
     });
   });
-  lines.push(line.join(""));
+  const lines = [];
+  rows.forEach((row, n) => {
+    if (carries[n] && lines.length) lines[lines.length - 1] += row.join("");
+    else lines.push(row.join(""));
+  });
   return lines.join("\n");
 }
 

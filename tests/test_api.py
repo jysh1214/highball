@@ -1031,11 +1031,11 @@ def test_console_text_is_what_a_terminal_would_show(printed, shown):
 
 def test_cleaning_a_long_console_does_not_take_long():
     # A line of backspaces used to be gone over once for every one of them.
-    # (They go back to its start and rub nothing out: "done" is written
-    # over the first four characters.)
+    # (They go back to the start of the last row of eighty and rub nothing
+    # out: "done" is written over the first four characters of that row.)
     long = "x" * 200_000 + "\b" * 200_000 + "done\n" + "\x1b[0m" * 50_000
     began = time.monotonic()
-    assert highball._session._plain(long) == "done" + "x" * 199_996 + "\n"
+    assert highball._session._plain(long) == "x" * 199_920 + "done" + "x" * 76 + "\n"
     assert time.monotonic() - began < 2.0
 
 
