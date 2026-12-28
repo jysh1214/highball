@@ -47,7 +47,8 @@ async function rules() {
 export async function boardSvg(svg, { background = null } = {}) {
   const copy = /** @type {SVGSVGElement} */ (svg.cloneNode(true));
   const viewBox = copy.getAttribute("viewBox") ?? "";
-  const [, , width, height] = viewBox.split(" ").map(Number);
+  // Not always from (0, 0): a screen above the board makes room upwards.
+  const [left, top, width, height] = viewBox.trim().split(/[\s,]+/).map(Number);
   if (!width || !height) throw new Error("there is no board to export yet");
 
   for (const name of copy.getAttributeNames()) copy.removeAttribute(name);
@@ -64,6 +65,8 @@ export async function boardSvg(svg, { background = null } = {}) {
   copy.prepend(style);
   if (background) {
     const backdrop = document.createElementNS(SVG_NS, "rect");
+    backdrop.setAttribute("x", String(left));
+    backdrop.setAttribute("y", String(top));
     backdrop.setAttribute("width", String(width));
     backdrop.setAttribute("height", String(height));
     backdrop.setAttribute("fill", background);

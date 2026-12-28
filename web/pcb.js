@@ -178,8 +178,9 @@ export class PcbView {
         break;
       }
       case "computer": {
-        // The module's socket: an outline with the notch at pin 1.
-        g.append(el("rect", { class: "silk", ...body, rx: 2 }));
+        // The module's socket: an outline, filled so that all of it is
+        // there to be double-clicked.
+        g.append(el("rect", { class: "silk silk-body", ...body, rx: 2 }));
         g.append(label("RV64", "silk-text chip-name", -0.26 * P), label(placed.id, "silk-text small", 0.3 * P));
         if (!part.state?.on) g.classList.add("unpowered");
         g.append(el("title", {}, `${placed.id}: computer, ${part.state?.status ?? "off"} (${placed.footprint}). Double-click for the console`));

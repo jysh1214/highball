@@ -280,15 +280,26 @@ function swatches(colors, current, onPick) {
   );
 }
 
+/**
+ * The firmware form that is showing, and what it is a form of. It is kept
+ * from one redraw to the next for as long as that stays the same: what has
+ * been typed into it, and a press on its button, have to outlast the state
+ * pushes that arrive several times a second while a computer runs.
+ */
+let firmwareShown = { id: null, firmware: "", node: null };
+
 function renderSelection() {
   const box = $("#selection");
-  // A state push must not pull a field out from under whoever is typing in it.
-  if (document.activeElement instanceof HTMLInputElement && box.contains(document.activeElement)
-    && document.activeElement.dataset.part === ui.selected) return;
-  box.replaceChildren(h("h2", {}, "Selection"));
+  // A state push must not pull a field out from under whoever is typing in
+  // it. (Not so the firmware form's fields, which are never rebuilt under
+  // anyone: the rest of the panel can change around them.)
+  const active = document.activeElement;
+  if (active instanceof HTMLInputElement && box.contains(active) && active.dataset.part === ui.selected
+    && !active.closest(".firmware-form")) return;
   const part = partById(ui.selected);
   if (!part) {
-    box.append(h("p", { class: "muted" }, "Nothing selected."));
+    firmwareShown = { id: null, firmware: "", node: null };
+    box.replaceChildren(h("h2", {}, "Selection"), h("p", { class: "muted" }, "Nothing selected."));
     return;
   }
   const update = (fields) => send("update", { id: part.id, ...fields });
@@ -358,14 +369,17 @@ function renderSelection() {
       row("Picture", part.state.source ? `from ${part.state.source}` : "no signal");
       break;
   }
-  box.append(h("h3", {}, `${part.id} `, h("small", {}, part.kind)), h("table", { class: "fields" }, ...rows));
-  if (part.kind === "computer") box.append(firmwareForm(part));
+  const above = [
+    h("h2", {}, "Selection"),
+    h("h3", {}, `${part.id} `, h("small", {}, part.kind)),
+    h("table", { class: "fields" }, ...rows),
+  ];
+  const below = [];
   if (part.kind === "computer" || part.kind === "screen") {
-    box.append(h("button", { class: "open-console", onclick: () => openConsole(part) }, "Open the console"));
+    below.push(h("button", { class: "open-console", onclick: () => openConsole(part) }, "Open the console"));
   }
-
   if (shapeOf(part.kind, part.chip)) {
-    box.append(
+    below.push(
       h("table", { class: "pins" },
         h("tr", {}, h("th", {}, "Pin"), h("th", {}, "Name"), h("th", {}, "Hole"), h("th", {}, "Level")),
         ...part.pins.map((pin) =>
@@ -374,7 +388,26 @@ function renderSelection() {
       ),
     );
   }
-  box.append(h("button", { class: "danger", onclick: () => send("remove", { id: part.id }) }, "Remove (Delete)"));
+  below.push(h("button", { class: "danger", onclick: () => send("remove", { id: part.id }) }, "Remove (Delete)"));
+
+  if (part.kind !== "computer") {
+    firmwareShown = { id: null, firmware: "", node: null };
+    box.replaceChildren(...above, ...below);
+    return;
+  }
+  // The same computer with the same firmware keeps the form it has, which
+  // stays where it is in the page: only what is around it is replaced.
+  const firmware = JSON.stringify(part.firmware ?? {});
+  const form = firmwareShown.node;
+  if (form?.parentNode === box && firmwareShown.id === part.id && firmwareShown.firmware === firmware) {
+    while (form.previousSibling) form.previousSibling.remove();
+    while (form.nextSibling) form.nextSibling.remove();
+    form.before(...above);
+    form.after(...below);
+  } else {
+    firmwareShown = { id: part.id, firmware, node: firmwareForm(part) };
+    box.replaceChildren(...above, firmwareShown.node, ...below);
+  }
 }
 
 /**
@@ -571,8 +604,12 @@ const POLL_MS = 150;
 /** The most serial output kept on the page, in characters. */
 const SERIAL_KEEP = 200_000;
 
-/** What the computer in the console has printed, as far as it has been fetched. */
-const serial = { computer: null, since: null, next: 0, raw: "" };
+/**
+ * What the computer in the console has printed, as far as it has been
+ * fetched: of which computer, in which of its starts (`boot`, which the
+ * server counts), and up to where.
+ */
+const serial = { computer: null, boot: null, next: 0, raw: "" };
 let connected = false;
 let polling = false;
 /** Pictures are drawn here on their way to becoming an image on the board. */
@@ -617,9 +654,28 @@ function listener() {
 
 const isTyping = () => document.activeElement === $("#console-keys");
 
+/**
+ * The computer that was given the keyboard, by id. Keys go to that one and
+ * to no other: if it stops, or the console turns to another computer, they
+ * go nowhere until the console is clicked again. (They do not go back to
+ * the page by themselves either: whoever is typing a command would find
+ * the rest of it deleting parts and pausing the clock.)
+ */
+let typingAt = null;
+
+/** The computer that keys go to right now, if there is one. */
+function typed() {
+  const computer = listener();
+  return computer && computer.id === typingAt ? computer : null;
+}
+
 /** Give the keyboard to the console, if there is a computer to type at. */
 function takeKeys() {
-  if (ui.layout !== "board" && listener()) $("#console-keys").focus({ preventScroll: true });
+  const computer = listener();
+  if (ui.layout === "board" || !computer) return;
+  typingAt = computer.id;
+  $("#console-keys").focus({ preventScroll: true });
+  renderTyping();
 }
 
 /** Give the keyboard back to the page. */
@@ -652,7 +708,7 @@ function keyBytes(event) {
 
 /** Type at the console's computer: the text goes to its serial port. */
 async function typeAt(text) {
-  const computer = listener();
+  const computer = typed();
   if (!computer || !text) return;
   try {
     await api.send("type", { id: computer.id, text });
@@ -667,6 +723,15 @@ async function typeAt(text) {
 }
 
 function onConsoleKeyDown(event) {
+  // A key that an input method is using to put a character together (to
+  // pick a candidate, to rub out part of it) is the input method's.
+  if (event.isComposing || event.keyCode === 229) return;
+  // With nobody listening, Escape is the way out.
+  if (event.key === "Escape" && !typed()) {
+    event.preventDefault();
+    giveKeysBack();
+    return;
+  }
   const bytes = keyBytes(event);
   if (bytes === null) return; // a character: it arrives as text
   event.preventDefault();
@@ -688,7 +753,15 @@ function renderTyping() {
   $("#console").classList.toggle("typing", typing);
   const computer = partById(consoleTarget().computer);
   const hint = $("#console-hint");
-  if (!computer) hint.textContent = "";
+  if (typing && !typed()) {
+    // The keyboard is still here, and what it was given to is not.
+    const was = partById(typingAt);
+    const what = !typingAt ? "There is no computer to type at"
+      : !was ? `${typingAt} is gone`
+        : was.state.status !== "running" ? `${typingAt} is not running` : `${typingAt} is not the one showing`;
+    hint.textContent = `${what}: what you type goes nowhere. Press Esc to have the keys back`
+      + (listener() ? `, or click the console to type at ${listener().id}.` : ".");
+  } else if (!computer) hint.textContent = "";
   else if (computer.state.status !== "running") hint.textContent = `${computer.id} is not running: there is nothing to type at.`;
   else if (!typing) hint.textContent = `Click the console to type at ${computer.id}.`;
   else if (!state.running) hint.textContent = `The clock is paused: what you type at ${computer.id} waits.`;
@@ -717,15 +790,25 @@ function consoleTarget() {
   return { screen: screen?.id ?? null, computer: computer?.id ?? null };
 }
 
-// What a terminal would not show as text: color and cursor sequences.
-const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\^_]/g;
+// What a terminal would not show as text: color and cursor sequences, a
+// window title, and the other things that start with an escape.
+const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-Z\\^-~]/g;
+// The start of one of those, at the very end: the rest is yet to come.
+const HALF_ESCAPE = /\x1b(?:\[[0-?]{0,32}[ -/]{0,4}|\][^\x07\x1b]{0,256}\x1b?|[ -/]{0,4})?$/;
 
 /** Serial output as the text a terminal would end up showing. */
 function plainText(raw) {
-  return raw.replace(ESCAPES, "").replace(/\r\n/g, "\n").split("\n").map((line) => {
-    line = line.slice(line.lastIndexOf("\r") + 1); // a carriage return starts the line over
-    while (line.includes("\x08")) line = line.replace(/[^\x08]?\x08/, ""); // a backspace rubs out the character before it
-    return line.replace(/[\x00-\x08\x0b-\x1f]/g, "");
+  // What has arrived may stop in the middle of something: an escape
+  // sequence, or the two characters that end a line. Neither is shown by
+  // halves.
+  const whole = raw.replace(HALF_ESCAPE, "").replace(/\r+$/, "");
+  return whole.replace(ESCAPES, "").replace(/\r\n/g, "\n").split("\n").map((line) => {
+    const shown = [];
+    for (const character of line.slice(line.lastIndexOf("\r") + 1)) { // a carriage return starts the line over
+      if (character === "\x08") shown.pop(); // a backspace rubs out the character before it
+      else if (character >= " " || character === "\t") shown.push(character);
+    }
+    return shown.join("");
   }).join("\n");
 }
 
@@ -765,8 +848,6 @@ function renderConsole() {
         : !screen.state.source ? `${screen.id} has no signal.`
           : "Waiting for the picture…";
   $("#console-screen-name").textContent = screen ? `${screen.id}${screen.state.source ? `, showing ${screen.state.source}` : ""}` : "";
-  // A computer that has stopped is not listening any more.
-  if (isTyping() && !listener()) giveKeysBack();
   renderTyping();
   renderSerial();
 }
@@ -815,15 +896,24 @@ async function fetchPicture(id) {
 /** Fetch what the console's computer has printed since the last look. */
 async function fetchSerial() {
   const computer = partById(consoleTarget().computer);
-  const since = computer?.state.since_ps ?? null;
-  if (serial.computer !== (computer?.id ?? null) || serial.since !== since) {
-    Object.assign(serial, { computer: computer?.id ?? null, since, next: 0, raw: "" });
+  const boot = computer?.state.boot ?? null;
+  if (serial.computer !== (computer?.id ?? null) || serial.boot !== boot) {
+    Object.assign(serial, { computer: computer?.id ?? null, boot, next: 0, raw: "" });
   }
-  if (computer && since !== null) {
-    const reply = await api.send("console", { id: computer.id, from: serial.next });
-    if (reply.from !== serial.next) serial.raw = ""; // some of it is gone: start from what there is
-    serial.raw = (serial.raw + reply.text).slice(-SERIAL_KEEP);
-    serial.next = reply.next;
+  if (computer && boot !== null) {
+    const asked = { computer: computer.id, boot, from: serial.next };
+    const reply = await api.send("console", { id: asked.computer, from: asked.from });
+    // The console may have been turned to something else while this was on
+    // its way, and the computer may have started over: then the answer is
+    // to a question nobody is asking any more.
+    if (serial.computer !== asked.computer || serial.boot !== asked.boot || serial.next !== asked.from) return;
+    if (reply.boot !== asked.boot) {
+      Object.assign(serial, { next: 0, raw: "" });
+    } else {
+      if (reply.from !== asked.from) serial.raw = ""; // some of it is gone: start from what there is
+      serial.raw = (serial.raw + reply.text).slice(-SERIAL_KEEP);
+      serial.next = reply.next;
+    }
   }
   renderSerial();
 }
@@ -1076,7 +1166,7 @@ async function finishWire(from, to) {
 // --------------------------------------------------------------- pointer and keys
 
 /** The last press on a part: which part, and when. */
-let lastPress = { id: null, time: 0 };
+let lastPress = { id: null, time: -Infinity };
 
 /**
  * Whether this press is the second of a double click on a screen or a
@@ -1086,7 +1176,8 @@ let lastPress = { id: null, time: 0 };
  */
 function opensConsole(part, event) {
   const twice = Boolean(part) && lastPress.id === part.id && event.timeStamp - lastPress.time < 450;
-  lastPress = { id: part?.id ?? null, time: twice ? 0 : event.timeStamp };
+  // The second press of a pair is not the first of another.
+  lastPress = { id: part?.id ?? null, time: twice ? -Infinity : event.timeStamp };
   if (!twice || (part.kind !== "screen" && part.kind !== "computer")) return false;
   cancelGesture();
   openConsole(part);
@@ -1153,7 +1244,9 @@ function onPointerDown(event) {
     send("set_switch", { id: part.id, closed: !part.state.closed });
     return;
   }
-  if (part?.kind === "screen") return; // a click on the panel is not a click on a hole
+  // A click on a screen's panel or on a computer is not a click on a hole:
+  // the first press of a double click would leave a signal clipped on.
+  if (part?.kind === "screen" || part?.kind === "computer") return;
   const hole = view.holeAt(event, 0.6);
   if (!hole) return;
   const driver = state.drivers.find((candidate) => candidate.hole === hole);
@@ -1407,6 +1500,10 @@ const api = connect({
 
 function setConnected(now) {
   connected = now;
+  // The server that comes back may be another one, whose computers count
+  // their starts from one again: nothing fetched so far says anything
+  // about what it has. (What is showing stays until there is something new.)
+  if (!now) Object.assign(serial, { computer: null, boot: null, next: 0, raw: "" });
 }
 
 const board = $("#board");
@@ -1440,7 +1537,12 @@ const consoleKeys = $("#console-keys");
 consoleKeys.addEventListener("keydown", onConsoleKeyDown);
 consoleKeys.addEventListener("input", onConsoleInput);
 consoleKeys.addEventListener("compositionend", onConsoleInput);
-consoleKeys.addEventListener("focus", renderTyping);
+consoleKeys.addEventListener("focus", () => {
+  // Reached some other way than by a click on the console (the Tab key):
+  // then it is the computer that is showing that is typed at.
+  if (!typed()) typingAt = listener()?.id ?? null;
+  renderTyping();
+});
 consoleKeys.addEventListener("blur", renderTyping);
 // A click anywhere in the console gives it the keyboard, unless the click
 // was the end of selecting some of its text, or was on the computer picker.
@@ -1496,6 +1598,7 @@ Object.assign(window, {
     get state() { return state; },
     get view() { return view; },
     get pcb() { return pcb; },
-    get console() { return { ...consoleTarget(), text: plainText(serial.raw), typing: isTyping() }; },
+    get console() { return { ...consoleTarget(), text: plainText(serial.raw), typing: isTyping(), typed: typed()?.id ?? null }; },
+    plainText,
   },
 });

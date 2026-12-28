@@ -6,6 +6,7 @@ with (through the same HTTP API an agent would use), or how the page restyled
 itself. Skipped when Firefox is not installed.
 """
 
+import json
 import pathlib
 import shutil
 import struct
@@ -14,6 +15,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
+import console_text
 import firefox
 import highball as hb
 import machines
@@ -769,6 +771,7 @@ def test_a_double_click_on_the_screen_opens_the_console(monitor):
         "computer": "CPU1",
         "text": "paint: color bars, and a lamp for each pin\n",
         "typing": True,
+        "typed": "CPU1",
     }
 
     # Side by side, the board is live and the console follows it: close the
@@ -828,6 +831,22 @@ def test_an_exported_board_shows_what_is_on_its_screen(monitor):
     assert png[:8] == b"\x89PNG\r\n\x1a\n"
     width, height = struct.unpack(">II", png[16:24])
     assert height > 1200, f"{width}x{height}: board and screen, at twice the size"
+
+    # A JPEG has a white page behind all of it: behind the part of the
+    # drawing that is above the board, where the screen is, as well.
+    corners = page.browser.js_async(
+        "const blob = await highball.exportBoard('jpeg');"
+        "const picture = await createImageBitmap(blob);"
+        "const canvas = document.createElement('canvas');"
+        "[canvas.width, canvas.height] = [picture.width, picture.height];"
+        "const context = canvas.getContext('2d');"
+        "context.drawImage(picture, 0, 0);"
+        "const at = (x, y) => [...context.getImageData(x, y, 1, 1).data].slice(0, 3);"
+        "const [right, bottom] = [picture.width - 4, picture.height - 4];"
+        "return [[picture.width, picture.height], at(3, 3), at(right, 3), at(3, bottom), at(right, bottom)];"
+    )
+    assert corners[0] == [width, height]
+    assert all(min(corner) > 245 for corner in corners[1:]), corners
 
 
 @pytest.fixture
@@ -915,13 +934,270 @@ def test_typing_at_the_console(shell):
     page.session.run()
     page.wait("highball.state.parts.find((part) => part.id === 'LED_0').state.lit")
 
-    # A computer that stops is no longer listening.
+    # A computer that stops is no longer listening. The keys stay where
+    # they are all the same, and go nowhere: the rest of what was being
+    # typed must not turn into shortcuts of the page, where a Backspace
+    # removes the selected part and the space bar stops the clock.
+    browser.js("highball.ui.selected = 'LED_0';")
     page.session.flash("CPU1", "firmware/hello.elf")
     page.wait("highball.state.parts.find((part) => part.id === 'CPU1').state.status === 'halted'")
+    gone_deaf = "CPU1 is not running: what you type goes nowhere. Press Esc to have the keys back."
+    page.wait(f"document.querySelector('#console-hint').textContent === '{gone_deaf}'")
+    assert browser.js("return [highball.console.typing, highball.console.typed];") == [True, None]
+    browser.keys(*"off 0", firefox.BACKSPACE, " ", "p", "1", firefox.DELETE)
+    time.sleep(0.3)
+    state = page.session.state()
+    assert state["running"] is True and [part["id"] for part in state["parts"]].count("LED_0") == 1
+    assert browser.js("return [highball.ui.view, highball.ui.layout, highball.console.typing];") == ["breadboard", "console", True]
+    # With nobody listening, Escape is the way out; and then the way back.
+    browser.keys(firefox.ESCAPE)
     page.wait("!highball.console.typing")
+    assert layout_of(page) == "console"
     assert hint(page) == "CPU1 is not running: there is nothing to type at."
     page.click("#console-text")
     assert browser.js("return highball.console.typing;") is False
-    # Without a listener the keys are the page's, and Escape leads back.
     browser.keys(firefox.ESCAPE)
     page.wait("document.body.dataset.layout === 'board'")
+
+    # It starts again, and is typed at again: but only when asked.
+    page.session.flash("CPU1", "firmware/shell.elf")
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').state.status === 'running'")
+    browser.keys("3")
+    page.wait("document.body.dataset.layout === 'console' && highball.console.typed === 'CPU1'")
+    browser.keys(*"on 8", firefox.ENTER)
+    page.wait("highball.state.parts.find((part) => part.id === 'LED_8').state.lit")
+
+
+@machines.needs_spike
+def test_the_console_starts_over_when_the_computer_does(shell):
+    page, browser = shell, shell.browser
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').state.status === 'running'")
+    page.click(".layouts [data-layout='split']")
+    page.wait("document.querySelector('#console-text').textContent.endsWith('> ')")
+    banner = serial(page)
+    assert banner.startswith("shell: type a command") and banner.count("> ") == 1
+    page.click("#console-text")
+    page.wait("highball.console.typing")
+    browser.keys(*"on 0", firefox.ENTER)
+    page.wait("document.querySelector('#console-text').textContent.endsWith('GP0 drives 1\\n> ')")
+
+    # A script starts the board over. Time is at zero again and the
+    # computer starts at the very moment it did before: another start all
+    # the same, with a console of its own, of which none is to be missing
+    # and into which none of the old one is to be mixed.
+    showing_only_the_banner = f"document.querySelector('#console-text').textContent === {json.dumps(banner)}"
+    page.session.reset()
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').state.boot === 2")
+    page.wait(showing_only_the_banner)
+    assert not page.part("LED_0")["state"]["lit"]
+
+    # And by reflashing: the same, without time going back.
+    browser.keys(*"on 8", firefox.ENTER)
+    page.wait("document.querySelector('#console-text').textContent.endsWith('GP8 drives 1\\n> ')")
+    page.session.flash("CPU1", "firmware/shell.elf")
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').state.boot === 3")
+    page.wait(showing_only_the_banner)
+    assert not page.part("LED_8")["state"]["lit"]
+
+
+@machines.needs_spike
+def test_a_double_click_on_a_computer_opens_its_console_in_every_mode(shell):
+    page, browser = shell, shell.browser
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').state.status === 'running'")
+    untouched = page.session.save()
+
+    def quiet() -> None:
+        # Nothing was clipped onto a hole under the module, no wire was
+        # begun, nothing moved, and the computer runs on.
+        state = page.session.state()
+        assert state["drivers"] == [], state["drivers"]
+        assert page.session.save() == untouched
+        assert page.part("CPU1")["state"]["status"] == "running"
+        assert browser.js("return [highball.ui.wireFrom, highball.ui.drag, highball.ui.tool];") == [None, None, None]
+
+    for mode in ("interact", "wire", "component"):
+        page.mode(mode)
+        # Over the column of its reset pin, of all places.
+        x, y = page.centre("[data-part='CPU1'] .computer-chip")
+        hx, hy = page.hole("E4")
+        browser.double_click(hx, hy)
+        page.wait("document.body.dataset.layout === 'console'")
+        assert browser.js("return highball.console.computer;") == "CPU1"
+        quiet()
+        page.click(".layouts [data-layout='board']")
+        page.wait("document.body.dataset.layout === 'board'")
+        browser.double_click(x, y)
+        page.wait("document.body.dataset.layout === 'console'")
+        quiet()
+        page.click(".layouts [data-layout='board']")
+        page.wait("document.body.dataset.layout === 'board'")
+
+    # One click on it, live, is a click on the module and on nothing below.
+    page.mode("interact")
+    browser.click(*page.hole("E4"))
+    time.sleep(0.25)
+    quiet()
+    assert layout_of(page) == "board"
+    # The holes beside it are the board's as ever.
+    page.click_hole("A28")
+    page.wait("highball.state.drivers.length === 1")
+    page.click_hole("A28")
+    page.wait("highball.state.drivers[0]?.value === '0'")
+    page.click_hole("A28")
+    page.wait("highball.state.drivers.length === 0")
+
+    # On the circuit board, anywhere in its socket: not only on the line
+    # around it.
+    browser.keys("p")
+    page.wait("document.body.dataset.view === 'pcb' && document.querySelector(\"#pcb [data-part='CPU1'] rect.silk\")")
+    left, top, width, height = browser.js(
+        "const box = document.querySelector(\"#pcb [data-part='CPU1'] rect.silk\").getBoundingClientRect();"
+        "return [box.x, box.y, box.width, box.height];"
+    )
+    browser.double_click(left + width * 0.3, top + height * 0.3)
+    page.wait("document.body.dataset.layout === 'console'")
+    assert browser.js("return highball.console.computer;") == "CPU1"
+    quiet()
+
+
+@machines.needs_spike
+def test_the_firmware_form_outlasts_what_happens_around_it(shell):
+    page, browser = shell, shell.browser
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').state.status === 'running'")
+    page.mode("component")
+    page.click("[data-part='CPU1'] .computer-chip")
+    page.wait("highball.ui.selected === 'CPU1' && document.querySelector('#selection input.firmware')")
+    program = "#selection input.firmware[data-field='elf']"
+    read = (
+        "const field = document.querySelector(arguments[0]);"
+        "const button = document.querySelector('#selection button.flash');"
+        "return [field.value, field.dataset.mark ?? null, button.dataset.mark ?? null];"
+    )
+    assert browser.js(read, program) == ["firmware/shell.elf", None, None]
+
+    # Another program is typed in...
+    browser.js(
+        "const field = document.querySelector(arguments[0]);"
+        "field.focus(); field.value = 'firmware/hello.elf'; field.dataset.mark = 'same';"
+        "document.querySelector('#selection button.flash').dataset.mark = 'same';",
+        program,
+    )
+    # ...and the mouse goes down on the button, which takes the keyboard
+    # from the field. Before it comes up again the board changes, as it
+    # does several times a second while a computer runs. The form is the
+    # very same form after that: with what was typed, and with the button
+    # that is being pressed.
+    browser.press(*page.centre("#selection button.flash"))
+    for change in (page.session.pause, page.session.run):
+        version = browser.js("return highball.state.version;")
+        running = browser.js("return highball.state.running;")
+        change()
+        page.wait(f"highball.state.running !== {str(running).lower()}")
+        assert browser.js("return highball.state.version;") == version
+    page.session.set_switch("SW1", True)
+    page.wait("highball.state.parts.find((part) => part.id === 'SW1').state.closed")
+    assert browser.js(read, program) == ["firmware/hello.elf", "same", "same"]
+    browser.release()
+
+    # So the press lands, and the computer is flashed with what was typed.
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').firmware.elf === 'firmware/hello.elf'")
+    assert "Flashed CPU1" in page.toast()
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').state.status === 'halted'")
+    # The form now is one of what the computer has: a new one.
+    page.wait("document.querySelector('#selection .fields').textContent.includes('stopped')")
+    assert browser.js(read, program) == ["firmware/hello.elf", None, None]
+
+    # What is typed and not flashed stays through a redraw too, without
+    # the keyboard being anywhere near it...
+    browser.js(
+        "const field = document.querySelector(arguments[0]); field.value = 'firmware/blink.elf'; field.blur();",
+        program,
+    )
+    page.session.set_switch("SW1", False)
+    page.wait("!highball.state.parts.find((part) => part.id === 'SW1').state.closed")
+    assert browser.js(read, program)[0] == "firmware/blink.elf"
+    # ...and is forgotten when the selection moves on.
+    page.click("[data-part='SW1']")
+    page.wait("highball.ui.selected === 'SW1'")
+    assert page.count("#selection .firmware-form") == 0
+    page.click("[data-part='CPU1'] .computer-chip")
+    page.wait("highball.ui.selected === 'CPU1' && document.querySelector('#selection input.firmware')")
+    assert browser.js(read, program)[0] == "firmware/hello.elf"
+    assert page.session.part("CPU1")["firmware"]["elf"] == "firmware/hello.elf"
+
+
+@pytest.fixture
+def pair(browser, serve, tmp_path) -> Page:
+    """Two computers that take typed commands, and a screen on the second."""
+    shutil.copytree(ROOT / "examples" / "firmware", tmp_path / "firmware", ignore=shutil.ignore_patterns("linux"))
+    project = tmp_path / "pair.json"
+    s = hb.Session("full")
+    s.place("power", vcc="T+1", gnd="T-1")
+    for at, first in (("G3", 3), ("G33", 33)):
+        s.place("computer", at=at, firmware={"elf": "firmware/shell.elf"})
+        s.wire(f"A{first}", f"T+{first}", "red")
+        s.wire(f"J{first + 9}", f"T-{first + 9}", "black")
+    # The screen between the two, where it is in sight on a board this long.
+    s.place("screen", at="A17")
+    s.wire("B17", "T+17", "red")
+    s.wire("B18", "T-18", "black")
+    s.wire("H41", "B19", "yellow")  # the second computer's VIDEO
+    s.save(project)
+    return Page(browser, serve(project), project, parts=4)
+
+
+@machines.needs_spike
+def test_keys_stay_with_the_computer_they_were_given_to(pair):
+    page, browser = pair, pair.browser
+    running = "highball.state.parts.filter((part) => part.state?.status === 'running').length"
+    page.wait(f"{running} === 2")
+    page.wait("highball.state.parts.find((part) => part.id === 'SCR1').state.source === 'CPU2'")
+
+    # The console of the screen: that of the computer the screen shows.
+    browser.double_click(*page.centre("[data-part='SCR1'] .screen-glass"))
+    page.wait("document.body.dataset.layout === 'console' && highball.console.typed === 'CPU2'")
+    browser.keys(*"on 0", firefox.ENTER)
+    page.wait("document.querySelector('#console-text').textContent.endsWith('GP0 drives 1\\n> ')")
+    assert page.session.console("CPU2").endswith("> on 0\nGP0 drives 1\n> ")
+    first = page.session.console("CPU1")
+    assert first.endswith("> ") and "on 0" not in first
+
+    # That computer stops. The console turns to the one that still runs,
+    # there being nothing else to show; the keyboard does not go with it.
+    page.session.flash("CPU2", "firmware/hello.elf")
+    page.wait("highball.console.computer === 'CPU1'")
+    told = (
+        "CPU2 is not running: what you type goes nowhere. "
+        "Press Esc to have the keys back, or click the console to type at CPU1."
+    )
+    page.wait(f"document.querySelector('#console-hint').textContent === '{told}'")
+    assert browser.js("return [highball.console.typing, highball.console.typed];") == [True, None]
+    browser.keys(*"on 3", firefox.ENTER)
+    browser.js(
+        "const field = document.querySelector('#console-keys');"
+        "field.value = 'on 5\\n'; field.dispatchEvent(new InputEvent('input'));"
+    )
+    time.sleep(0.4)
+    assert page.session.console("CPU1") == first
+    assert browser.js("return document.querySelector('#console-keys').value;") == ""
+
+    # Asked for, it does: a click on the console is that.
+    page.click("#console-text")
+    page.wait("highball.console.typed === 'CPU1'")
+    assert hint(page) == "Keys go to CPU1. Click outside the console to have them back."
+    browser.keys(*"on 3", firefox.ENTER)
+    page.wait("document.querySelector('#console-text').textContent.endsWith('> on 3\\nGP3 drives 1\\n> ')")
+    assert page.session.console("CPU1").endswith("> on 3\nGP3 drives 1\n> ")
+
+
+def test_the_page_cleans_console_text_as_the_python_api_does(page):
+    # One list for the two of them: see tests/console_text.py.
+    shown = page.browser.js("return arguments[0].map((printed) => highball.plainText(printed));", [printed for printed, _ in console_text.CASES])
+    assert shown == [expected for _, expected in console_text.CASES]
+    took = page.browser.js(
+        "const long = 'x'.repeat(200000) + '\\b'.repeat(200000) + 'done\\n' + '\\x1b[0m'.repeat(50000);"
+        "const began = performance.now();"
+        "const shown = highball.plainText(long);"
+        "return [shown, performance.now() - began];"
+    )
+    assert took[0] == "done\n" and took[1] < 2000, took[1]

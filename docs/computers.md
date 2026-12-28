@@ -253,7 +253,9 @@ keys `1`, `2` and `3`:
 The console is a computer's screen at full size and, under it, everything
 the computer has printed on its serial port. **Double-click a screen** to
 open the console on it; double-clicking a computer, or **Open the console**
-in its panel, does the same.
+in its panel, does the same. That works in every mode and on the circuit
+board too: a press on a computer is a press on the computer, never on a
+hole under it.
 
 **The console can be typed at.** Click it (opened by a double click, or
 alone on the page, it is ready at once) and the keys go to the computer's
@@ -265,8 +267,16 @@ anything outside the console, gives them back; so do **Board** and
 **Split** in the toolbar.
 
 What is typed shows only when the computer sends it back, as a shell does
-and as `shell.c` does. A computer that is not running takes nothing, and
-with the clock paused what is typed waits until it runs again.
+and as `shell.c` does. With the clock paused what is typed waits until it
+runs again.
+
+The keys belong to the computer that had the console when it took them. If
+that computer stops, or the console turns to another one (a screen shows
+whichever computer sends it a picture), what is typed goes nowhere, and the
+line at the top says so: the rest of a command does not land in another
+computer, nor turn into shortcuts of the page. `Esc` gives the keys back
+then, and a click on the console gives them to the computer that is
+showing.
 
 ## From a script
 

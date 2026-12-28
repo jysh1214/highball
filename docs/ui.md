@@ -29,9 +29,10 @@ there, but buttons and switches work and LEDs light.
 shows: the board with its palette and panels, a
 [computer's console](computers.md#the-console) alone, or the two side by
 side with the board on the left. The console is a computer's screen at full
-size and what it prints on its serial port. Double-clicking a screen on the
-board opens it, and it can be typed at: while it has the keyboard, the keys
-below are the computer's, not the page's.
+size and what it prints on its serial port. Double-clicking a screen or a
+computer opens it, in any mode and on the circuit board as well, and it can
+be typed at: while it has the keyboard, the keys below are the computer's,
+not the page's.
 
 ## Modes
 
@@ -64,7 +65,9 @@ recolor it in the panel or press `Delete`.
 **Interact.** Hold a push button, click a toggle switch (it looks like a
 push button, and its cap stays down while it is closed). Click a hole to
 clip a signal onto it: `1`, then `0`, then released. Shift-click clips on a
-1 Hz clock. Holes are tinted with their live level: red for 1, blue for 0,
+1 Hz clock. (A click on a computer or on a screen's panel is not a click on
+a hole under it: to work one of a computer's pins, click another hole of
+its strip.) Holes are tinted with their live level: red for 1, blue for 0,
 orange for unknown, paler when the level is only weakly held.
 
 ## Keys
@@ -83,7 +86,8 @@ orange for unknown, paler when the level is only weakly held.
 
 None of these apply while a [console is being typed at](computers.md#the-console):
 every key then goes to the computer. Click outside the console to have
-them back.
+them back. (If the computer stops meanwhile, the keys go nowhere rather
+than back to the page, and `Esc` is what gives them back.)
 
 ## Toolbar and panels
 
@@ -110,7 +114,9 @@ The right-hand panel shows:
   an LED's or wire's color). For a chip, every pin with its hole and live
   level. For a computer, what it is doing, and its
   [firmware](computers.md#firmware): the files it boots from, with a button
-  that flashes them and starts it afresh. In the PCB view its place is taken
+  that flashes them and starts it afresh. What is typed there stays until
+  it is flashed or another part is selected, whatever the board does
+  meanwhile. In the PCB view its place is taken
   by **Circuit board**: the
   board's size, how much track and how many vias it took, and whether
   everything could be routed.
