@@ -2,6 +2,7 @@
 
 import pathlib
 import re
+import signal
 import subprocess
 
 import pytest
@@ -30,7 +31,11 @@ def serve(binary):
         command = [str(binary), "serve", "--port", "0", *flags]
         if project is not None:
             command.append(str(project))
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # A server leaves a hangup ignored if it found it ignored, as it is
+        # under `nohup`. These are to behave the same however the tests
+        # themselves were started.
+        heeding = lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=heeding)
         started.append(process)
         start.lines = []
         for line in process.stdout:
