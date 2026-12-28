@@ -1200,4 +1200,4 @@ def test_the_page_cleans_console_text_as_the_python_api_does(page):
         "const shown = highball.plainText(long);"
         "return [shown, performance.now() - began];"
     )
-    assert took[0] == "done\n" and took[1] < 2000, took[1]
+    assert took[0] == "done" + "x" * 199_996 + "\n" and took[1] < 2000, took[1]

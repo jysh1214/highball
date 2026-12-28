@@ -88,27 +88,57 @@ class Picture:
 
 # What a terminal would not show as text: color and cursor sequences, a
 # window title, and the other things that start with an escape.
-_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-Z\\^-~]")
+_ESCAPES = re.compile(r"(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-Z\\^-~])")
 # The start of one of those, at the very end: the rest is yet to come.
 _HALF_ESCAPE = re.compile(r"\x1b(?:\[[0-?]{0,32}[ -/]{0,4}|\][^\x07\x1b]{0,256}\x1b?|[ -/]{0,4})?\Z")
+# The few of them that change what the text is: rubbing out (the rest of
+# the line, its start, all of it; "the rest of the screen" is the rest of
+# the line here), and the cursor moving along the line.
+_EDIT = re.compile(r"\x1b\[(\d{0,4})([KJCD])\Z")
+# In the text itself: what moves the cursor, and what shows nothing.
+_MOVES = re.compile(r"([\n\r\x08])")
+_UNSHOWN = re.compile(r"[\x00-\x08\x0a-\x1f]")
 
 
 def _plain(text: str) -> str:
     """Console output as the text a terminal would end up showing."""
-    # What has been printed so far may stop in the middle of something: an
-    # escape sequence, or the two characters that end a line. Neither is
-    # shown by halves.
-    text = _HALF_ESCAPE.sub("", text).rstrip("\r")
-    lines = []
-    for line in _ESCAPES.sub("", text).replace("\r\n", "\n").split("\n"):
-        shown: list[str] = []
-        for character in line.rsplit("\r", 1)[-1]:  # a carriage return starts the line over
-            if character == "\x08":  # a backspace rubs out the character before it
-                if shown:
-                    shown.pop()
-            elif character == "\t" or character >= " ":
-                shown.append(character)
-        lines.append("".join(shown))
+    lines: list[str] = []
+    line: list[str] = []  # the line the cursor is on,
+    column = 0  # and where on it
+    # What has been printed so far may stop in the middle of an escape
+    # sequence: that is not shown by halves.
+    for n, piece in enumerate(_ESCAPES.split(_HALF_ESCAPE.sub("", text))):
+        if n % 2:
+            edit = _EDIT.match(piece)
+            if not edit:
+                continue
+            count, what = edit[1], edit[2]
+            if what == "C":  # along to the right, over blank if there is no text
+                column += max(int(count or 1), 1)
+                line.extend(" " * (column - len(line)))
+            elif what == "D":
+                column = max(column - max(int(count or 1), 1), 0)
+            elif count in ("", "0"):  # K or J: from the cursor on
+                del line[column:]
+            elif what == "K" and count == "1":  # up to the cursor
+                line[: column + 1] = " " * min(column + 1, len(line))
+            elif what == "K" and count == "2":  # the whole line; the cursor stays
+                line[:] = " " * column
+            continue
+        for m, part in enumerate(_MOVES.split(piece)):
+            if not m % 2:
+                # Text goes where the cursor is, over what is there.
+                shown = _UNSHOWN.sub("", part)
+                line[column : column + len(shown)] = shown
+                column += len(shown)
+            elif part == "\n":
+                lines.append("".join(line))
+                line, column = [], 0
+            elif part == "\r":  # back to the start of the line, which stays as it is
+                column = 0
+            else:  # a backspace: one back, rubbing nothing out
+                column = max(column - 1, 0)
+    lines.append("".join(line))
     return "\n".join(lines)
 
 

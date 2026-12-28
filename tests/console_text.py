@@ -12,10 +12,26 @@ CASES = [
     ("progress 10%\rprogress 100%\n", "progress 100%\n"),
     ("typo\b\b\bext\n", "text\n"),
     ("bell\x07 and tab\there", "bell and tab\there"),
-    # More backspaces than there is to rub out; and the shell's own way of
-    # rubbing out, a space over the character.
-    ("ab\b\b\b\bc\n", "c\n"),
+    # A backspace moves back and rubs nothing out, and stops at the start of
+    # the line; the shell's own way of rubbing out is a space over the
+    # character.
+    ("ab\b\b\b\bc\n", "cb\n"),
     ("> ofx\b \bf 0\r\n", "> off 0\n"),
+    # A carriage return goes back to the start of the line and leaves the
+    # line as it is: what follows is written over it. A terminal's line ends
+    # with two of them at times (what `login` makes of Enter).
+    ("raspberrypi login: root\r\r\nPassword: ", "raspberrypi login: root\nPassword: "),
+    ("abcdef\rxy\n", "xycdef\n"),
+    # The escapes that change the text: rub out the rest of the line (or
+    # "of the screen", which a shell says when it writes its line again),
+    # its start, all of it; and the cursor moved along the line.
+    ("loading 100%\rdone\x1b[K\n", "done\n"),
+    ("$ old command\r\x1b[J$ new\n", "$ new\n"),
+    ("12345\x1b[1Kab\n", "     ab\n"),
+    ("12345\r\x1b[2Kab\n", "ab\n"),
+    ("$ cat x\x1b[D\x1b[0Ky\n", "$ cat y\n"),
+    ("abc\x1b[2D\x1b[1CX\n", "abX\n"),
+    ("a\x1b[3Cb\n", "a   b\n"),
     # Escapes of two characters, and with something in between: save and
     # restore the cursor, keypad modes, a character set, a reset.
     ("\x1b7top\x1b8 \x1b=\x1b>\x1b(Bplain\x1bc", "top plain"),

@@ -792,24 +792,60 @@ function consoleTarget() {
 
 // What a terminal would not show as text: color and cursor sequences, a
 // window title, and the other things that start with an escape.
-const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-Z\\^-~]/g;
+const ESCAPES = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-Z\\^-~])/;
 // The start of one of those, at the very end: the rest is yet to come.
 const HALF_ESCAPE = /\x1b(?:\[[0-?]{0,32}[ -/]{0,4}|\][^\x07\x1b]{0,256}\x1b?|[ -/]{0,4})?$/;
+// The few of them that change what the text is: rubbing out (the rest of
+// the line, its start, all of it; "the rest of the screen" is the rest of
+// the line here), and the cursor moving along the line.
+const EDIT = /^\x1b\[(\d{0,4})([KJCD])$/;
+// In the text itself: what moves the cursor, and what shows nothing.
+const MOVES = /([\n\r\x08])/;
+const UNSHOWN = /[\x00-\x08\x0a-\x1f]/g;
 
 /** Serial output as the text a terminal would end up showing. */
 function plainText(raw) {
-  // What has arrived may stop in the middle of something: an escape
-  // sequence, or the two characters that end a line. Neither is shown by
-  // halves.
-  const whole = raw.replace(HALF_ESCAPE, "").replace(/\r+$/, "");
-  return whole.replace(ESCAPES, "").replace(/\r\n/g, "\n").split("\n").map((line) => {
-    const shown = [];
-    for (const character of line.slice(line.lastIndexOf("\r") + 1)) { // a carriage return starts the line over
-      if (character === "\x08") shown.pop(); // a backspace rubs out the character before it
-      else if (character >= " " || character === "\t") shown.push(character);
+  const lines = [];
+  let line = []; // the line the cursor is on,
+  let column = 0; // and where on it
+  // What has arrived may stop in the middle of an escape sequence: that is
+  // not shown by halves.
+  raw.replace(HALF_ESCAPE, "").split(ESCAPES).forEach((piece, n) => {
+    if (n % 2) {
+      const edit = EDIT.exec(piece);
+      if (!edit) return;
+      const [, count, what] = edit;
+      if (what === "C") { // along to the right, over blank if there is no text
+        column += Math.max(Number(count || 1), 1);
+        while (line.length < column) line.push(" ");
+      } else if (what === "D") {
+        column = Math.max(column - Math.max(Number(count || 1), 1), 0);
+      } else if (count === "" || count === "0") { // K or J: from the cursor on
+        line.length = Math.min(line.length, column);
+      } else if (what === "K" && count === "1") { // up to the cursor
+        line.fill(" ", 0, column + 1);
+      } else if (what === "K" && count === "2") { // the whole line; the cursor stays
+        line = Array(column).fill(" ");
+      }
+      return;
     }
-    return shown.join("");
-  }).join("\n");
+    piece.split(MOVES).forEach((part, m) => {
+      if (m % 2 === 0) {
+        // Text goes where the cursor is, over what is there.
+        for (const character of part.replace(UNSHOWN, "")) line[column++] = character;
+      } else if (part === "\n") {
+        lines.push(line.join(""));
+        line = [];
+        column = 0;
+      } else if (part === "\r") { // back to the start of the line, which stays as it is
+        column = 0;
+      } else { // a backspace: one back, rubbing nothing out
+        column = Math.max(column - 1, 0);
+      }
+    });
+  });
+  lines.push(line.join(""));
+  return lines.join("\n");
 }
 
 function renderConsole() {
