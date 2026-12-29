@@ -1,0 +1,6 @@
+[wrap-git]
+url = https://gitlab.freedesktop.org/slirp/libslirp.git
+revision = dd76415fce457e319d665eb8210d05c5731360ba
+
+[provide]
+slirp = libslirp_libdep

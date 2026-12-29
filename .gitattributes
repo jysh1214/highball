@@ -2,5 +2,6 @@
 # diffs in reviews.
 third-party/spike/** linguist-vendored
 third-party/qemu/** linguist-vendored
+third-party/qemu-esp32/** linguist-vendored
 third-party/dtc/** linguist-vendored
 third-party/python-wheels/** linguist-vendored
