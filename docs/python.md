@@ -44,6 +44,9 @@ project to open in the browser, and a page that says what it takes to run.
 | [`pi_blink`](../examples/pi_blink/) | A Raspberry Pi blinks an LED, faster while a button is held | A [Raspberry Pi](raspberry-pi.md); a program with nothing under it |
 | [`pi_linux`](../examples/pi_linux/) | Linux on a Raspberry Pi works an LED and reads a switch | A Pi's kernel and its pins: pulls, interrupts, its display |
 | [`pi_raspios`](../examples/pi_raspios/) | Raspberry Pi OS itself, with a Python program that waits for a switch | The system a real Pi runs; `pinctrl` and gpiozero on the board |
+| [`esp32_blink`](../examples/esp32_blink/) | An ESP32 blinks an LED, faster while a button is held | An [ESP32](esp32.md); a program with nothing under it; wires under its board |
+| [`esp32_micropython`](../examples/esp32_micropython/) | MicroPython on an ESP32: typed at, and then running a `main.py` of its own | The firmware a real board is given; its flash, kept through a press of EN |
+| [`esp32_idf`](../examples/esp32_idf/) | A program built with ESP-IDF, on both processors of an ESP32 | Firmware of your own building; a count kept in flash, an interrupt, typed lines |
 
 ## Things worth knowing
 
@@ -61,6 +64,10 @@ project to open in the browser, and a page that says what it takes to run.
 - `read()` returns `"0"`, `"1"`, `"X"` (unknown) or `"Z"` (nothing is
   driving the net). `probe()` adds the net name and the
   [strength](simulation.md#levels-and-strengths).
+- **Under the board of an [ESP32](esp32.md#the-part)** and its antenna a hole
+  takes the end of a wire and nothing else. `connect` goes there only where a
+  pin's strip has no hole in the open; `wire("C5", "T-5")` goes where it is
+  told.
 
 ## Methods
 
@@ -72,8 +79,12 @@ project to open in the browser, and a page that says what it takes to run.
 | Time | `step` `settle` `reset`; properties `time`, `time_ps` |
 | Look | `read` `probe` `state` `part` `lit` `diagnostics` `netlist` `library` `layout` `pcb` |
 | Waveforms | `watch` `unwatch` `trace` `vcd` |
-| [Computers](computers.md#from-a-script), [a Raspberry Pi](raspberry-pi.md#from-a-script) | `flash` `console` `type` `expect` `screen` `set_dir` |
+| [Computers](computers.md#from-a-script), [a Raspberry Pi](raspberry-pi.md#from-a-script), [an ESP32](esp32.md#from-a-script) | `flash` `console` `type` `expect` `screen` `set_dir` |
 | Anything else | `command(cmd, **args)` sends a raw [protocol command](protocol.md) |
+
+`press()` and `release()` hold a push button and let it go; with
+`button="en"` or `button="boot"` it is one of the two on the board of an
+ESP32.
 
 `watch()` records a net. `trace()` returns the changes as
 `{name: [(time_ps, level), ...]}`, and `vcd()` writes them for GTKWave or

@@ -20,3 +20,11 @@ __pycache__/
 
 # Fetched by examples/pi_raspios/fetch.py: Raspberry Pi OS, gigabytes of it.
 /examples/pi_raspios/image/
+
+# Fetched by examples/esp32_micropython/fetch.py: MicroPython, which is not
+# ours.
+/examples/esp32_micropython/image/
+
+# Built by examples/esp32_idf/firmware/build.sh: mostly ESP-IDF, likewise.
+/examples/esp32_idf/firmware/build/
+/examples/esp32_idf/firmware/flash.bin

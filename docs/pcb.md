@@ -51,6 +51,7 @@ everything else becomes a through-hole footprint on a 0.1" lattice:
 | `power` | `terminal-2x5.08mm` | A two-way screw terminal; pad 1 is + |
 | `computer` | `DIP-20W` | A socket for the module, rows 0.6" apart |
 | `raspberry_pi` | `header-2x20` | The forty-pin header that a Pi's ribbon cable plugs into: two rows 0.1" apart, pin 1 square. The Pi itself is not on the board |
+| `esp32` | `socket-2x19-25.4mm` | Two rows of nineteen sockets 1.0" apart, which the ESP32's board plugs into: pin 1 square, at the antenna's end. The outline is that board's, 27.94 mm by 48.26 mm. Its antenna hangs over the end, 18 mm wide and 6 mm out, and no other part is put under it |
 | `screen` | `header-1x3` | Three pins for the screen's ribbon: the screen itself is not on the board |
 
 ## How it is laid out
@@ -123,7 +124,7 @@ looks like this:
 
 | Field | |
 |---|---|
-| `parts` | Every part of the project except the wires. `x`, `y` is the footprint's origin and `rotation` its turn, clockwise, in degrees; `body` is the outline printed on the board. A pad's `net` is `null` if it joins nothing |
+| `parts` | Every part of the project except the wires. `x`, `y` is the footprint's origin and `rotation` its turn, clockwise, in degrees; `body` is the outline printed on the board; an ESP32 has an `antenna` too, the outline of what hangs over its end. A pad's `net` is `null` if it joins nothing |
 | `nets` | The nets that join two pads or more, under the names the [netlist](protocol.md) gives them |
 | `tracks` | Runs of track: a line through `points` on one `layer` |
 | `vias` | Where a net changes layer |

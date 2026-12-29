@@ -8,7 +8,7 @@
 //
 // The three modes exist to make every click unambiguous:
 //   component  parts react (place, move, remove); wires fade out of the way
-//   wire       holes react (start and end wires); parts fade
+//   wire       holes react (start and end wires, move an end); parts fade
 //   interact   the circuit reacts (buttons, switches, signal drivers)
 //
 // There are two views of the one circuit. The breadboard is where it is
@@ -16,9 +16,10 @@
 // from it by the server: it cannot be edited, but it is just as live.
 //
 // And there are three layouts of the page: the board alone, the console of
-// a computer on the board alone (its screen, and what it prints on its
-// serial port), or the two side by side. The console can be typed at: while
-// it has the keyboard, keys are for the computer and not for the page.
+// a computer on the board alone (what it prints on its serial port, and its
+// screen if it is of a kind that has one), or the two side by side. The
+// console can be typed at: while it has the keyboard, keys are for the
+// computer and not for the page.
 
 import { connect } from "./api.js";
 import { exportBoard } from "./export.js";
@@ -36,6 +37,14 @@ const LEADS = {
   power: ["vcc", "gnd"],
 };
 
+/**
+ * The two ends of a wire, by the names of its fields. An end is dragged to
+ * another hole in Wire mode, as a lead of a part is in Component mode.
+ */
+const WIRE_ENDS = ["from", "to"];
+/** The leads of a part that can be moved one at a time, by their field names. */
+const leadsOf = (part) => LEADS[part.kind] ?? (part.kind === "wire" ? WIRE_ENDS : undefined);
+
 const BASIC_PARTS = [
   ["power", "Power supply", "5 V and ground, one lead each"],
   ["resistor", "Resistor", "1 kΩ; change the value after placing"],
@@ -45,21 +54,35 @@ const BASIC_PARTS = [
   ["switch", "Toggle switch", "Stays where you put it"],
   ["computer", "Computer", "A 64-bit RISC-V module: flash a program into it, or Linux"],
   ["raspberry_pi", "Raspberry Pi 4", "A real one, by the 40 pins of its header: Linux, or a program of its own. It brings its own power"],
+  // Named as the library names it: an ESP32-DevKitC V4.
+  ["esp32", null, "A real one, on its two rows of 19 pins: the image of its flash, or a program of its own. It brings its own power, and wires go under its board"],
   ["screen", "Screen", "640 × 480, for a computer's VIDEO pin. Double-click it for the console"],
 ];
 
 const HINTS = {
   component: "Pick a part on the left and click the board to place it. Drag a part to move it. R turns the selected chip around; Delete removes the selected part.",
-  wire: "Click a hole, then another, to run a wire between them. Click a wire to select it; Delete removes it.",
+  wire: "Click a hole, then another, to run a wire between them. Click a wire to select it; Delete removes it, and dragging one of its ends moves that end.",
   interact: "Press buttons and flip switches. Click a hole to drive it to 1, again for 0, again to let go. Shift-click for a 1 Hz clock.",
   pcb: "A circuit board laid out from the circuit: press buttons, flip switches, point at copper to see its net. Edit on the Breadboard.",
   console: "The console of a computer on the board: its screen, and what it prints on its serial port. Click it to type. Board and Split, in the toolbar, bring the board back.",
+  // The same for an ESP32, which has no screen.
+  serial: "The console of a computer on the board: what it prints on its serial port. Click it to type. Board and Split, in the toolbar, bring the board back.",
 };
 
-/** Whether a part is a computer of some kind: the module, or a Raspberry Pi. */
-const isComputer = (part) => part?.kind === "computer" || part?.kind === "raspberry_pi";
+/** The kinds of part that are computers: the module, a Raspberry Pi, an ESP32. */
+const COMPUTERS = ["computer", "raspberry_pi", "esp32"];
+/** Whether a part is a computer of some kind. */
+const isComputer = (part) => COMPUTERS.includes(part?.kind);
 /** A Raspberry Pi shows its picture by itself: it has no pin for a screen. */
 const isPi = (part) => part?.kind === "raspberry_pi";
+/** An ESP32 has no picture at all: its console is its serial port. */
+const isEsp32 = (part) => part?.kind === "esp32";
+
+/** The two buttons on an ESP32's own board, by the names that `press` has for them: what each does. */
+const ESP32_BUTTONS = {
+  en: "EN button: holds it in reset",
+  boot: "Boot button: puts GPIO0 at ground",
+};
 
 /** What a computer is doing, in words. */
 const STATUS = {
@@ -82,7 +105,11 @@ const ui = {
   consoleComputer: null,
   /** @type {Map<string, {frame: string, url: string, pixels: ImageData}>} screen id → the picture it shows */
   pictures: new Map(),
-  /** @type {{computer?: any, screen?: any}} the shapes of the parts that are not chips */
+  /**
+   * The library's entries for the parts that are not chips: their pins, and
+   * how wide they are.
+   * @type {{computer?: any, raspberry_pi?: any, esp32?: any, screen?: any}}
+   */
   shapes: {},
   mode: "component",
   /** @type {string | null} id of the selected part */
@@ -93,8 +120,14 @@ const ui = {
   drag: null,
   /** @type {string | null} hole a wire is being drawn from */
   wireFrom: null,
-  /** @type {string | null} id of the button being held down */
-  pressed: null,
+  /**
+   * The buttons being held down, each by the pointer that holds it: one
+   * finger may hold Boot while another presses EN. As `press` and `release`
+   * name them: a push button by its id, one of the two on an ESP32's own
+   * board by its name too.
+   * @type {Map<number, {id: string, button?: string}>}
+   */
+  pressed: new Map(),
   /** @type {Map<string, any>} chip name → library entry */
   library: new Map(),
 };
@@ -108,6 +141,13 @@ let pcb = null;
 /** @type {number | null} the `version` of the state that `pcb` was laid out for */
 let pcbFor = null;
 let pcbSeq = 0;
+/**
+ * Where the pointer is, in the window's own pixels, on a view or not: a view
+ * can come to be under a pointer that rests. Null while there is none on the
+ * page.
+ * @type {null | {clientX: number, clientY: number}}
+ */
+let pointer = null;
 
 // --------------------------------------------------------------- helpers
 
@@ -120,6 +160,50 @@ function h(tag, attrs = {}, ...children) {
     else if (value !== false && value !== null && value !== undefined) node.setAttribute(key, String(value));
   }
   node.append(...children.filter((child) => child !== null && child !== undefined));
+  return node;
+}
+
+/**
+ * Give an element the contents that it is to have now. What it has of them
+ * already stays where it is, and is only brought up to date.
+ *
+ * The panels are drawn afresh at every state push, which is many times a
+ * second while a circuit runs. A button that is replaced by its like loses
+ * what was going on with it: a press (the browser makes no click of it when
+ * the pointer is let go), the keyboard, text that is marked.
+ *
+ * Something old is taken for something new if both have the same tag and the
+ * same `data-key`, and it keeps the handlers that it has. So a key is needed
+ * wherever the next redraw may have something else in the same place: it says
+ * what the button there does, and to what, or what the line is about.
+ */
+function fill(node, ...wanted) {
+  const old = [...node.childNodes];
+  const now = wanted.map((next) => {
+    const n = old.findIndex((one) => one.nodeName === next.nodeName && one.dataset?.key === next.dataset?.key);
+    return n < 0 ? next : renew(old.splice(n, 1)[0], next);
+  });
+  for (const gone of old) gone.remove();
+  now.forEach((one, n) => {
+    if (node.childNodes[n] !== one) node.insertBefore(one, node.childNodes[n] ?? null);
+  });
+}
+
+/** Make an element, or a piece of text, look the same as another, which it stands in for from now on. */
+function renew(node, next) {
+  if (node instanceof Text) {
+    // (To set it to what it is already would unmark what is marked in it.)
+    if (node.data !== next.data) node.data = next.data;
+    return node;
+  }
+  for (const name of node.getAttributeNames()) if (!next.hasAttribute(name)) node.removeAttribute(name);
+  for (const name of next.getAttributeNames()) {
+    const value = next.getAttribute(name);
+    if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+  }
+  // (What has been typed into a field is not in its attribute.)
+  if (node instanceof HTMLInputElement && node.value !== next.value) node.value = next.value;
+  fill(node, ...next.childNodes);
   return node;
 }
 
@@ -149,6 +233,8 @@ function shortTime(ps) {
 }
 
 const isFree = (hole) => Boolean(view) && !view.occupied.has(hole);
+/** The part that a hole is under, by its id, if only the end of a wire fits there: an ESP32's board or its antenna. */
+const boardOver = (hole) => view?.under.get(hole) ?? null;
 const partById = (id) => state?.parts.find((part) => part.id === id) ?? null;
 const clamp = (value, low, high) => Math.min(Math.max(value, low), high);
 
@@ -166,9 +252,9 @@ function clearGhost() {
 }
 
 /**
- * Show where a placement would go and ask the server (with a dry run)
- * whether it is allowed. The outline is drawn straight away from a local
- * guess; its color follows when the verdict arrives.
+ * Show where a placement or a wire would go and ask the server (with a dry
+ * run) whether it is allowed. The outline is drawn straight away from a
+ * local guess; its color follows when the verdict arrives.
  */
 async function preview(cmd, args, ghost) {
   const key = JSON.stringify([cmd, args]);
@@ -179,16 +265,18 @@ async function preview(cmd, args, ghost) {
   let verdict;
   try {
     const result = await api.send(cmd, { ...args, dry_run: true });
-    verdict = { valid: true, holes: result.holes ?? ghost.holes, message: "" };
+    // (`wire_only`: the holes that an ESP32's board would stand over.)
+    verdict = { valid: true, holes: result.holes ?? ghost.holes, under: result.wire_only, message: "" };
   } catch (error) {
     verdict = { valid: false, holes: ghost.holes, message: error.message };
   }
   if (seq !== previewSeq) return; // the pointer has moved on
   previewValid = verdict.valid;
-  view.drawGhost({ ...ghost, holes: verdict.holes, valid: verdict.valid });
+  view.drawGhost({ ...ghost, holes: verdict.holes, under: verdict.under, valid: verdict.valid });
   const hover = $("#hover");
   hover.classList.toggle("error", !verdict.valid);
   if (!verdict.valid) hover.textContent = verdict.message;
+  else showPointed(); // (why the last place was refused may still stand there)
 }
 
 // --------------------------------------------------------------- rendering
@@ -199,7 +287,7 @@ function render() {
   $("#board").dataset.mode = ui.mode;
   $("#board").classList.toggle("placing", Boolean(ui.tool));
   view.update(state, ui);
-  if (ui.view === "pcb") pcbView?.update(state);
+  if (ui.view === "pcb") pcbView?.update(state, ui.shapes);
   renderToolbar();
   renderPaletteState();
   renderSelection();
@@ -207,13 +295,36 @@ function render() {
   renderDiagnostics();
   renderSignals();
   renderConsole();
-  $("#hint").textContent = ui.layout === "console" ? HINTS.console : ui.view === "pcb" ? HINTS.pcb : ui.tool
+  const hint = ui.layout === "console" ? (canHaveScreen() ? HINTS.console : HINTS.serial) : ui.view === "pcb" ? HINTS.pcb : ui.tool
     ? `Placing ${ui.tool.chip ?? ui.tool.kind}: ${placingHint(ui.tool)}. Esc cancels; Shift-click places several.`
-    : HINTS[ui.mode];
+    : modeHint();
+  $("#hint").textContent = hint;
+  // The status bar has one line, which cuts a long hint short in a narrow
+  // window: all of it is here.
+  $("#hint").title = hint;
+  showPointed();
+  // All of the parts have been drawn anew. A finger that is put down goes, in
+  // Firefox, by what has been laid out, and finds none of them until they have
+  // been: which is done here and now, by asking for their place.
+  showing().getBoundingClientRect();
+}
+
+/**
+ * The hint for the mode, and what the look of an ESP32 does not say by
+ * itself: that the holes that show through its board are there to be
+ * clicked, and that its two buttons are.
+ */
+function modeHint() {
+  const hint = HINTS[ui.mode];
+  if (!state.parts.some((part) => part.wire_only)) return hint;
+  if (ui.mode === "wire") return `${hint} The holes under an ESP32's board take the end of a wire as well.`;
+  if (ui.mode === "interact") return `${hint} The holes under an ESP32's board work too, and so do its EN and Boot buttons.`;
+  return hint;
 }
 
 function placingHint(tool) {
   const shape = shapeOf(tool.kind, tool.chip);
+  if (shape?.board) return `click to drop it across the board, pin 1 in row ${pinRows(shape).join(" or ")}; the holes under it stay open to wires`;
   if (shape?.rows === 2) return "click to drop it across the centre channel";
   if (shape?.rows === 1) return "click where its pins go; the panel hangs off the nearer edge of the board";
   return tool.first ? "click the hole for the second lead" : "click the hole for the first lead";
@@ -226,6 +337,8 @@ function renderToolbar() {
   for (const button of document.querySelectorAll(".layouts button")) {
     button.setAttribute("aria-pressed", String(button.dataset.layout === ui.layout));
   }
+  $(".layouts [data-layout='console']").title =
+    `The console of a computer on the board: ${canHaveScreen() ? "its screen and its serial port" : "its serial port"} (3)`;
   // The modes are ways of editing the breadboard.
   for (const button of document.querySelectorAll(".modes button")) {
     button.setAttribute("aria-pressed", String(ui.view === "breadboard" && button.dataset.mode === ui.mode));
@@ -235,8 +348,7 @@ function renderToolbar() {
   $("#redo").disabled = !state.can_redo;
   $("#run").textContent = state.running ? "Pause" : "Run";
   $("#run").classList.toggle("paused", !state.running);
-  $("#time").textContent = shortTime(state.time_ps);
-  $("#time").title = `Simulated time: ${state.time}`;
+  renderTime();
   const speed = $("#speed");
   const match = [...speed.options].find((option) => Number(option.value) === state.speed);
   if (match) speed.value = match.value;
@@ -244,16 +356,24 @@ function renderToolbar() {
   document.title = state.file ? `${state.file.split("/").pop()} · highball` : "highball";
 }
 
+/** The simulated time: the first digits of it, and in the tooltip all of them. */
+function renderTime() {
+  const time = $("#time");
+  time.textContent = shortTime(state.time_ps);
+  time.title = `Simulated time: ${state.time}`;
+}
+
 function renderPalette() {
-  const palette = $("#palette");
-  palette.replaceChildren(h("h2", {}, "Parts"));
+  const palette = h("div", {}, h("h2", {}, "Parts"));
   for (const [kind, label, about] of BASIC_PARTS) {
-    palette.append(h("button", { class: "palette-item", "data-kind": kind, title: about, onclick: () => startTool({ kind }) }, label));
+    const name = label ?? ui.shapes[kind]?.title ?? kind;
+    palette.append(h("button", { class: "palette-item", "data-kind": kind, title: about, onclick: () => startTool({ kind }) }, name));
   }
   palette.append(h("h2", {}, "Chips"));
   for (const chip of ui.library.values()) {
     palette.append(
       h("button", {
+        "data-key": `chip ${chip.name}`,
         class: "palette-item chip",
         "data-kind": "chip",
         "data-chip": chip.name,
@@ -265,6 +385,7 @@ function renderPalette() {
   palette.append(
     h("button", { class: "palette-import", title: "Add a chip from a spec file (.toml)", onclick: () => $("#chip-file").click() }, "Import chip spec…"),
   );
+  fill($("#palette"), ...palette.childNodes);
 }
 
 function renderPaletteState() {
@@ -287,27 +408,27 @@ function swatches(colors, current, onPick) {
 }
 
 /**
- * The firmware form that is showing, and what it is a form of. It is kept
- * from one redraw to the next for as long as that stays the same: what has
- * been typed into it, and a press on its button, have to outlast the state
- * pushes that arrive several times a second while a computer runs.
+ * How many projects have been opened, or begun, while the page was open. A
+ * part is told from another by its name, but only within one project: the
+ * next has a PWR1 of its own, as like as not in the same holes.
  */
-let firmwareShown = { id: null, firmware: "", node: null };
+let projects = 0;
 
 function renderSelection() {
   const box = $("#selection");
-  // A state push must not pull a field out from under whoever is typing in
-  // it. (Not so the firmware form's fields, which are never rebuilt under
-  // anyone: the rest of the panel can change around them.)
-  const active = document.activeElement;
-  if (active instanceof HTMLInputElement && box.contains(active) && active.dataset.part === ui.selected
-    && !active.closest(".firmware-form")) return;
   const part = partById(ui.selected);
   if (!part) {
-    firmwareShown = { id: null, firmware: "", node: null };
-    box.replaceChildren(h("h2", {}, "Selection"), h("p", { class: "muted" }, "Nothing selected."));
+    const said = !typedAbout ? "Nothing selected."
+      : `${typedAbout} went while you were typing about it: what you type goes nowhere. Press Esc to have the keys back.`;
+    fill(box, h("h2", {}, "Selection"), h("p", { class: "muted" }, said));
     return;
   }
+  // Which part this is about, for the keys of what does something to it.
+  const about = `${projects} ${part.id}`;
+  // A state push must not put anything else in a field that somebody is
+  // typing in. (Not so the firmware form's fields, which keep what is typed
+  // into them: the rest of the panel can change around them.)
+  if (document.activeElement?.dataset.key === `ohms ${about}`) return;
   const update = (fields) => send("update", { id: part.id, ...fields });
   const rows = [];
   const row = (label, value) => rows.push(h("tr", {}, h("th", {}, label), h("td", {}, value)));
@@ -322,7 +443,8 @@ function renderSelection() {
       row("Leads", `${part.a} – ${part.b}`);
       row("Value", h("span", {},
         h("input", {
-          type: "number", min: "0.1", step: "any", value: part.ohms, class: "ohms", "data-part": part.id,
+          "data-key": `ohms ${about}`,
+          type: "number", min: "0.1", step: "any", value: part.ohms, class: "ohms",
           onchange: (event) => {
             event.target.blur();
             update({ ohms: Number(event.target.value) });
@@ -378,6 +500,15 @@ function renderSelection() {
       if (now.message) row("", h("span", { class: "detail" }, now.message));
       break;
     }
+    case "esp32": {
+      const now = part.state;
+      row("Board", ui.shapes.esp32?.title ?? "ESP32");
+      row("Pin 1", part.at);
+      row("Power", now.on ? "its own: 3.3 V, 5 V and ground are on its pins" : "its own; held in reset while EN reads 0");
+      row("Status", STATUS[now.status] ?? now.status);
+      if (now.message) row("", h("span", { class: "detail" }, now.message));
+      break;
+    }
     case "screen":
       row("Pin 1", part.at);
       row("Power", part.state.powered ? "on" : "not powered");
@@ -387,49 +518,64 @@ function renderSelection() {
   const above = [
     h("h2", {}, "Selection"),
     h("h3", {}, `${part.id} `, h("small", {}, part.kind)),
-    h("table", { class: "fields" }, ...rows),
+    h("table", { "data-key": `fields ${about}`, class: "fields" }, ...rows),
   ];
   const below = [];
   if (isComputer(part) || part.kind === "screen") {
-    below.push(h("button", { class: "open-console", onclick: () => openConsole(part) }, "Open the console"));
+    below.push(h("button", { "data-key": `console ${about}`, class: "open-console", onclick: () => openConsole(part) }, "Open the console"));
   }
   if (shapeOf(part.kind, part.chip)) {
+    // What is printed beside a pin on the board, where that is another
+    // word than the pin's name (an ESP32's GPIO36 is marked VP).
+    const printed = (pin) => {
+      const label = ui.shapes[part.kind]?.pins?.[pin.n - 1]?.label;
+      return label && !pin.name.includes(label) ? `${pin.name} (${label})` : pin.name;
+    };
     below.push(
       h("table", { class: "pins" },
         h("tr", {}, h("th", {}, "Pin"), h("th", {}, "Name"), h("th", {}, "Hole"), h("th", {}, "Level")),
         ...part.pins.map((pin) =>
-          h("tr", {}, h("td", {}, String(pin.n)), h("td", {}, pin.name), h("td", {}, pin.hole),
+          h("tr", {}, h("td", {}, String(pin.n)), h("td", {}, printed(pin)), h("td", {}, pin.hole),
             h("td", { class: `level lv-${pin.level.toLowerCase()}` }, pin.level))),
       ),
     );
   }
-  below.push(h("button", { class: "danger", onclick: () => send("remove", { id: part.id }) }, "Remove (Delete)"));
+  below.push(h("button", { "data-key": `remove ${about}`, class: "danger", onclick: () => send("remove", { id: part.id }) }, "Remove (Delete)"));
 
   if (!isComputer(part)) {
-    firmwareShown = { id: null, firmware: "", node: null };
-    box.replaceChildren(...above, ...below);
+    fill(box, ...above, ...below);
     return;
   }
-  // The same computer with the same firmware keeps the form it has, which
-  // stays where it is in the page: only what is around it is replaced.
-  const firmware = JSON.stringify(part.firmware ?? {});
-  const form = firmwareShown.node;
-  if (form?.parentNode === box && firmwareShown.id === part.id && firmwareShown.firmware === firmware) {
-    while (form.previousSibling) form.previousSibling.remove();
-    while (form.nextSibling) form.nextSibling.remove();
-    form.before(...above);
-    form.after(...below);
-  } else {
-    firmwareShown = { id: part.id, firmware, node: firmwareForm(part) };
-    box.replaceChildren(...above, firmwareShown.node, ...below);
+  // The same computer with the same firmware keeps the form that is showing,
+  // as it is: with what has been typed into it, which is not to be lost to
+  // the state pushes that arrive while a computer runs. And so does one that
+  // somebody else has flashed meanwhile, for as long as the keyboard is in
+  // the form: the rest of what is typed would go to the page, as shortcuts.
+  // (With nothing typed yet, it names what the computer has now.)
+  const key = `firmware ${about} ${JSON.stringify(part.firmware ?? {})}`;
+  const shown = box.querySelector(".firmware-form");
+  const same = shown?.dataset.key === key;
+  const field = shown?.contains(document.activeElement) ? document.activeElement : null;
+  const typing = field && shown.dataset.key.startsWith(`firmware ${about} `);
+  if (typing && !same && !hasBeenTypedIn(shown)) {
+    // All of a name may be marked, for another to be typed in its place.
+    const marked = field.value && field.selectionStart === 0 && field.selectionEnd === field.value.length;
+    renew(shown, firmwareForm(part, key));
+    if (marked) field.select();
   }
+  fill(box, ...above, same || typing ? shown : firmwareForm(part, key), ...below);
+}
+
+/** Whether a form says anything else than what it was made with. */
+function hasBeenTypedIn(form) {
+  return [...form.querySelectorAll("input")].some((input) => input.value !== input.defaultValue);
 }
 
 /**
  * What a computer runs: the names of the files, as the server will look
  * for them, and a button that flashes them and starts the computer afresh.
  */
-function firmwareForm(part) {
+function firmwareForm(part, key) {
   const firmware = part.firmware ?? {};
   const fields = isPi(part) ? [
     ["kernel", "Kernel", "A Linux kernel image for the Pi to start in (kernel8.img, Image)"],
@@ -438,6 +584,9 @@ function firmwareForm(part) {
     ["bootargs", "Boot args", "The kernel's command line (optional)"],
     ["sd", "SD card", "The image of the card in its slot (optional). It is read, never written"],
     ["elf", "Program", "Instead of a kernel: an ELF file, a program with no system under it"],
+  ] : isEsp32(part) ? [
+    ["image", "Image", "The image of its flash, as ESP-IDF, Arduino or MicroPython make it (merged-binary.bin, NAME.ino.merged.bin)"],
+    ["elf", "Program", "Instead of an image: an ELF file, a program with nothing under it"],
   ] : [
     ["elf", "Program", "An ELF file: a bare-metal program, or the boot firmware (OpenSBI) for a kernel"],
     ["kernel", "Kernel", "A kernel image for the boot firmware to start (optional)"],
@@ -449,13 +598,13 @@ function firmwareForm(part) {
     const args = { id: part.id };
     for (const [name, input] of inputs) if (input.value.trim()) args[name] = input.value.trim();
     document.activeElement?.blur?.();
-    const something = args.elf || args.kernel;
+    const something = args.elf || args.kernel || args.image;
     if (await send("flash", args)) toast(something ? `Flashed ${part.id}; it starts from the beginning.` : `Wiped ${part.id}.`);
   };
   const rows = fields.map(([name, label, about]) => {
     const input = h("input", {
       type: "text", class: "firmware", value: firmware[name] ?? "", title: about, spellcheck: "false",
-      "data-part": part.id, "data-field": name,
+      "data-field": name,
       onkeydown: (event) => {
         if (event.key === "Enter") flash();
       },
@@ -463,26 +612,29 @@ function firmwareForm(part) {
     inputs.set(name, input);
     return h("tr", {}, h("th", {}, label), h("td", {}, input));
   });
-  return h("div", { class: "firmware-form" },
+  return h("div", { "data-key": key, class: "firmware-form" },
     h("h4", {}, "Firmware"),
     h("table", { class: "fields" }, ...rows),
     h("p", { class: "muted" }, "File names on the server's side; a relative one is looked for next to the project."),
     h("button", { class: "flash", onclick: flash }, "Flash and restart"));
 }
 
-/** What the circuit board came to: its size and how much copper it took. */
 function renderPcbInfo() {
-  const box = $("#pcb-info");
-  box.replaceChildren(h("h2", {}, "Circuit board"));
-  if (ui.view !== "pcb") return;
+  fill($("#pcb-info"), ...pcbInfo().childNodes);
+}
+
+/** What the circuit board came to: its size and how much copper it took. */
+function pcbInfo() {
+  const box = h("div", {}, h("h2", {}, "Circuit board"));
+  if (ui.view !== "pcb") return box;
   if (!pcb) {
     box.append(h("p", { class: "muted" }, "Laying out the board…"));
-    return;
+    return box;
   }
   const stats = pcb.stats;
   if (stats.parts === 0) {
     box.append(h("p", { class: "muted" }, "Nothing to lay out yet: put some parts on the breadboard first."));
-    return;
+    return box;
   }
   const rows = [
     ["Size", `${pcb.width} × ${pcb.height} mm`],
@@ -499,25 +651,27 @@ function renderPcbInfo() {
   } else {
     box.append(h("p", { class: "muted" }, "Every net is routed."));
   }
+  return box;
 }
 
 function renderDiagnostics() {
-  const box = $("#diagnostics");
   const serious = state.diagnostics.filter((d) => d.severity !== "info").length;
-  box.replaceChildren(h("h2", {}, "Diagnostics", serious ? h("span", { class: "count" }, String(serious)) : null));
+  const heading = h("h2", {}, "Diagnostics", serious ? h("span", { class: "count" }, String(serious)) : null);
   if (state.diagnostics.length === 0) {
-    box.append(h("p", { class: "muted" }, "No problems found."));
+    fill($("#diagnostics"), heading, h("p", { class: "muted" }, "No problems found."));
     return;
   }
-  box.append(
+  fill($("#diagnostics"), heading,
     h("ul", {},
       ...state.diagnostics.map((diagnostic) =>
         h("li", {
+          // What it is about, and not what it says: there can be levels in that.
+          "data-key": JSON.stringify([diagnostic.code, diagnostic.parts, diagnostic.nets]),
           class: `sev-${diagnostic.severity}`,
           title: diagnostic.code,
           onclick: () => {
             const target = (diagnostic.parts ?? [])[0];
-            if (!target) return;
+            if (!partById(target)) return;
             ui.selected = target;
             render();
           },
@@ -527,17 +681,16 @@ function renderDiagnostics() {
 }
 
 function renderSignals() {
-  const box = $("#signals");
-  box.replaceChildren(h("h2", {}, "Signals"));
+  const heading = h("h2", {}, "Signals");
   if (state.drivers.length === 0 && state.probes.length === 0) {
-    box.append(h("p", { class: "muted" }, "No drivers or probes. In Interact mode, click a hole to drive it."));
+    fill($("#signals"), heading, h("p", { class: "muted" }, "No drivers or probes. In Interact mode, click a hole to drive it."));
     return;
   }
   const list = h("ul", {});
   for (const driver of state.drivers) {
     const what = driver.kind === "clock" ? `clock, period ${driver.period}` : `driving ${driver.value}`;
     list.append(
-      h("li", {},
+      h("li", { "data-key": `driver ${driver.hole}` },
         h("span", { class: `level lv-${driver.value.toLowerCase()}` }, driver.value),
         ` ${driver.hole} (${driver.net}): ${what} `,
         h("button", { class: "small", title: "Stop driving", onclick: () => send("drive", { target: driver.hole, value: null }) }, "×")),
@@ -545,13 +698,40 @@ function renderSignals() {
   }
   for (const probe of state.probes) {
     list.append(
-      h("li", {},
+      h("li", { "data-key": `probe ${probe.name} ${probe.hole}` },
         h("span", { class: `level lv-${probe.level.toLowerCase()}` }, probe.level),
         ` ${probe.name} at ${probe.hole} (${probe.net}) `,
         h("button", { class: "small", title: "Stop watching", onclick: () => send("unwatch", { name: probe.name }) }, "×")),
     );
   }
-  box.append(list);
+  fill($("#signals"), heading, list);
+}
+
+/**
+ * Say what the pointer is on, and mark the net of it. Done when the pointer
+ * moves, and again after every update: the circuit goes on under a pointer
+ * that rests, a net changes its level, and the holes and the parts are
+ * drawn afresh.
+ */
+function showPointed() {
+  if (!view || !state) return;
+  // What is there now, which need not be what the pointer came to.
+  const target = pointer ? document.elementFromPoint(pointer.clientX, pointer.clientY) : null;
+  const event = target && showing().contains(target) ? { ...pointer, target } : null;
+  if (ui.view === "pcb") {
+    const copper = event && pcbView ? pcbView.copperAt(event) : null;
+    pcbView?.highlightNet(copper?.dataset.net ?? null);
+    // The hand is for a part that can be pressed, and is one over its pads too.
+    $("#pcb").classList.toggle("on-part", Boolean(event && pcbView?.partAt(event)));
+    showPcbHover(copper);
+    return;
+  }
+  // Over an ESP32 what is shown is what a press there would be on.
+  const esp32 = event && onEsp32(event);
+  const hole = !event ? null : esp32 ? esp32.hole : view.holeAt(event, 0.8);
+  if (esp32 && !hole) showEsp32Hover(esp32.part, esp32.button);
+  else showHover(hole);
+  view.highlightNet(ui.mode === "component" ? null : hole);
 }
 
 function showHover(hole) {
@@ -563,15 +743,27 @@ function showHover(hole) {
   }
   const net = view.netOfHole.get(hole);
   const lead = state.parts.flatMap((part) => (part.pins ?? []).filter((pin) => pin.hole === hole).map((pin) => `${part.id}.${pin.name}`))[0];
+  // A hole under an ESP32 is said to be: it takes the end of a wire, and
+  // no other lead.
+  const under = boardOver(hole) ? `under ${boardOver(hole)}` : null;
   const level = net ? `${net.level}${net.strength === "weak" ? " (weak)" : net.strength === "supply" ? " (supply)" : ""}` : "Z";
-  hover.textContent = [hole, lead, net ? `net ${net.name}` : "empty strip", level].filter(Boolean).join(" · ");
+  hover.textContent = [hole, lead, under, net ? `net ${net.name}` : "empty strip", level].filter(Boolean).join(" · ");
 }
 
-/** What is under the pointer on the circuit board: a pad, and its net. */
-function showPcbHover(event) {
+/** What of an ESP32 is under the pointer where that is on no hole: a button, or its board. */
+function showEsp32Hover(part, button) {
+  const what = button ? ESP32_BUTTONS[button] : "double-click for the console";
+  $("#hover").textContent = `${part.id} · ${what}`;
+}
+
+/**
+ * What is under the pointer on the circuit board: a pad and its net, or the
+ * net of a track.
+ * @param {SVGElement | null} node
+ */
+function showPcbHover(node) {
   const hover = $("#hover");
   hover.classList.remove("error");
-  const node = event?.target.closest?.("[data-net], [data-pad]");
   if (!node || !pcb || !state) {
     hover.textContent = "";
     return;
@@ -613,9 +805,10 @@ function setView(next) {
   ui.view = next;
   ui.selected = null;
   document.body.dataset.view = next;
+  // (The view that has gone out of sight keeps no marks; `render` marks
+  // what the pointer is on in the other one.)
   view?.highlightNet(null);
   pcbView?.highlightNet(null);
-  $("#hover").textContent = "";
   if (next === "pcb" && state && pcbFor !== state.version) refreshPcb();
   render();
 }
@@ -813,6 +1006,9 @@ function consoleTarget() {
   return { screen: screen?.id ?? null, computer: computer?.id ?? null };
 }
 
+/** Whether the console is that of a computer that can have a screen. (With no computer on the board, one is still to come.) */
+const canHaveScreen = () => !isEsp32(partById(consoleTarget().computer));
+
 // What a terminal would not show as text: color and cursor sequences, a
 // window title, and the other things that start with an escape.
 const ESCAPES = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-Z\\^-~])/;
@@ -940,6 +1136,10 @@ function renderConsole() {
     : "There is no computer on the board.";
   status.title = computer?.state.message ?? "";
 
+  // An ESP32 has no picture to show and no pin to send one from: with no
+  // screen beside it, its console is its serial port and nothing else.
+  const serialOnly = !screen && isEsp32(computer);
+  $("#console-screen").hidden = serialOnly;
   // A screen shows what it is sent; a Raspberry Pi shows its own display,
   // which is not wired through the board.
   const own = !screen && isPi(computer);
@@ -955,12 +1155,13 @@ function renderConsole() {
     canvas.height = picture.pixels.height;
     canvas.getContext("2d").putImageData(picture.pixels, 0, 0);
   }
-  words.textContent = !screen && !computer ? "Put a computer and a screen on the board."
-    : own ? (computer.state.status === "running" ? "Waiting for the picture…" : `${computer.id} is not running: its display is dark.`)
-      : !screen ? `No screen is wired to the VIDEO pin of ${computer.id}.`
-        : !screen.state.powered ? `${screen.id} has no power.`
-          : !screen.state.source ? `${screen.id} has no signal.`
-            : "Waiting for the picture…";
+  words.textContent = serialOnly ? ""
+    : !screen && !computer ? "Put a computer and a screen on the board."
+      : own ? (computer.state.status === "running" ? "Waiting for the picture…" : `${computer.id} is not running: its display is dark.`)
+        : !screen ? `No screen is wired to the VIDEO pin of ${computer.id}.`
+          : !screen.state.powered ? `${screen.id} has no power.`
+            : !screen.state.source ? `${screen.id} has no signal.`
+              : "Waiting for the picture…";
   $("#console-screen-name").textContent = own ? `${computer.id}'s own display`
     : screen ? `${screen.id}${screen.state.source ? `, showing ${screen.state.source}` : ""}` : "";
   renderTyping();
@@ -1057,11 +1258,26 @@ async function pollMachines() {
 
 // --------------------------------------------------------------- modes and tools
 
-function cancelGesture() {
-  if (ui.pressed) {
-    send("release", { id: ui.pressed });
-    ui.pressed = null;
+/** Hold a button down, until the pointer that has pressed it is let go: see `letGo`. */
+function holdDown(event, button) {
+  letGo(event.pointerId);
+  ui.pressed.set(event.pointerId, button);
+  send("press", button);
+}
+
+/** Let go of the button that this pointer holds down, if it does; or of every one that is held. */
+function letGo(pointerId = null) {
+  for (const [holder, button] of ui.pressed) {
+    if (pointerId !== null && holder !== pointerId) continue;
+    ui.pressed.delete(holder);
+    // (Two fingers may be on one button, which goes up with the last.)
+    const held = [...ui.pressed.values()].some(({ id, button: name }) => id === button.id && name === button.button);
+    if (!held) send("release", button);
   }
+}
+
+function cancelGesture() {
+  letGo();
   ui.tool = null;
   ui.drag = null;
   ui.wireFrom = null;
@@ -1074,7 +1290,6 @@ function setMode(mode) {
   // A wire can only be selected in wire mode, a part only in component mode.
   const selected = partById(ui.selected);
   if (selected && (mode === "interact" || (selected.kind === "wire") !== (mode === "wire"))) ui.selected = null;
-  view?.highlightNet(null);
   render();
 }
 
@@ -1092,13 +1307,15 @@ const isTerminal = (id) => /^[A-J]\d+$/.test(id);
  * The shape of a part that is placed whole, by the hole of its pin 1,
  * rather than lead by lead. Two rows of pins across the centre channel (a
  * chip, a display, a computer: `pins` in all, `width` hole pitches apart),
- * or one row of `pins` (a screen). Null for two-lead parts.
+ * or one row of `pins` (a screen). An ESP32 is a `board` besides: it stands
+ * over the holes between its rows and leaves them to wires, where a chip
+ * or a module blocks the holes under it. Null for two-lead parts.
  */
 function shapeOf(kind, chipName) {
   // A seven-segment display sits like a 10-pin, 0.6" wide DIP.
   if (kind === "seven_segment") return { rows: 2, pins: 10, width: 6 };
-  if ((kind === "computer" || kind === "raspberry_pi") && ui.shapes[kind]) {
-    return { rows: 2, pins: ui.shapes[kind].pins.length, width: ui.shapes[kind].width };
+  if (COMPUTERS.includes(kind) && ui.shapes[kind]) {
+    return { rows: 2, pins: ui.shapes[kind].pins.length, width: ui.shapes[kind].width, board: kind === "esp32" };
   }
   if (kind === "screen" && ui.shapes.screen) return { rows: 1, pins: ui.shapes.screen.pins.length };
   if (kind !== "chip") return null;
@@ -1112,7 +1329,17 @@ function shapeHoles(shape, at) {
 }
 
 /** What the preview of a shape is drawn as. */
-const ghostKind = (shape) => (shape.rows === 2 ? "chip" : "row");
+const ghostKind = (shape) => (shape.rows === 1 ? "row" : shape.board ? "board" : "chip");
+
+/**
+ * The rows that pin 1 of a two-row shape is offered when it is dropped:
+ * those of the lower block from which its other row, `width` pitches away,
+ * is a row of the upper block. A 0.3" package has only row F, a 0.6" one F
+ * to I, and an ESP32, whose rows are a whole inch apart, I and J.
+ */
+function pinRows(shape) {
+  return [...layout.rows].slice(5).filter((row) => dipHoles(layout, `${row}1`, 2, shape.width));
+}
 
 /** The `place` arguments for dropping a shaped part with pin 1 in `at`. */
 function shapePlacement(tool, at) {
@@ -1127,8 +1354,9 @@ function shapeAnchor(event, shape) {
     const column = clamp(Number(under.slice(1)) - Math.floor((shape.pins - 1) / 2), 1, layout.cols - shape.pins + 1);
     return `${under[0]}${column}`;
   }
-  // Pin 1 goes in the lower block; a 0.3" package has only row F to offer.
-  const rows = shape.width === 3 ? ["F"] : ["F", "G", "H", "I"];
+  // Pin 1 goes in the lower block, in the nearest of the rows from which
+  // the part reaches across.
+  const rows = pinRows(shape);
   const under = view.holeAt(event, Infinity, (id) => rows.includes(id[0]) && isTerminal(id));
   if (!under) return null;
   const half = shape.pins / 2;
@@ -1150,7 +1378,9 @@ function moveTool(event) {
   const [first, second] = LEADS[tool.kind];
   if (!tool.first) {
     clearGhost();
-    view.drawGhost({ kind: tool.kind, holes: [hole], valid: isFree(hole) });
+    // A lead goes neither where another is nor under a board that takes
+    // only wires: the server would refuse both.
+    view.drawGhost({ kind: tool.kind, holes: [hole], valid: isFree(hole) && !boardOver(hole) });
   } else if (hole === tool.first) {
     clearGhost();
     view.drawGhost({ kind: tool.kind, holes: [hole], valid: true });
@@ -1175,6 +1405,10 @@ async function clickTool(event) {
         toast(`Hole ${hole} is already taken.`, "error");
         return;
       }
+      if (boardOver(hole)) {
+        toast(`Hole ${hole} is under ${boardOver(hole)}, where only the end of a wire fits.`, "error");
+        return;
+      }
       tool.first = hole;
       render();
       moveTool(event);
@@ -1197,9 +1431,21 @@ async function clickTool(event) {
 
 // --------------------------------------------------------------- component mode: move
 
-function startDrag(event, part) {
+/**
+ * How far from a hole, in hole pitches, a lead that is let go still goes in
+ * it. That is anywhere on the board but its bare corners, and a little way
+ * beyond its edge. Farther off there is no hole, and the part stays as it was.
+ */
+const LEAD_REACH = 2;
+
+/**
+ * Take hold of a part, or of one of its leads.
+ * @param {string | null} [hole] the hole that a press in Wire mode was on:
+ *   an end of the wire that is in it is what the press took hold of
+ */
+function startDrag(event, part, hole = null) {
   let grab = "body";
-  const leads = LEADS[part.kind];
+  const leads = leadsOf(part);
   if (leads) {
     // Grabbing near a lead moves just that lead; elsewhere, the whole part.
     const point = view.toBoard(event);
@@ -1207,16 +1453,29 @@ function startDrag(event, part) {
       const lead = view.pos(part[name]);
       if (Math.hypot(lead.x - point.x, lead.y - point.y) < 0.55 * P) grab = index;
     });
+    const end = leads.findIndex((name) => part[name] === hole);
+    if (end >= 0) grab = end;
   }
   ui.drag = { part, grab, start: view.toBoard(event), moved: false, args: null };
 }
 
-function moveDrag(event) {
+/** @param {boolean} [onBoard] false when the pointer has left the board: no lead goes anywhere from there */
+function moveDrag(event, onBoard = true) {
   const drag = ui.drag;
   const now = view.toBoard(event);
   const [dx, dy] = [now.x - drag.start.x, now.y - drag.start.y];
-  if (!drag.moved && Math.hypot(dx, dy) < 0.3 * P) return;
-  drag.moved = true;
+  if (!drag.moved) {
+    if (Math.hypot(dx, dy) < 0.3 * P) return;
+    drag.moved = true;
+    if (ui.wireFrom) {
+      // The press was on a hole with an end of a wire in it, and has begun
+      // another wire there. It was not a click, though: it is that end that
+      // is being moved.
+      ui.wireFrom = null;
+      ui.selected = drag.part.id;
+      render();
+    }
+  }
   const part = drag.part;
   let args;
   let holes;
@@ -1240,16 +1499,18 @@ function moveDrag(event) {
     holes = shapeHoles(shape, args.at) ?? [];
     if (args.at === part.at) args = null;
   } else {
-    const leads = LEADS[part.kind];
+    const leads = leadsOf(part);
+    const under = (point) => (onBoard ? view.nearest(point, LEAD_REACH) : null);
     const target = leads.map((name, index) => {
       if (drag.grab !== "body" && drag.grab !== index) return part[name];
-      if (drag.grab === index) return view.nearest(now);
+      if (drag.grab === index) return under(now);
       const from = view.pos(part[name]);
-      return view.nearest({ x: from.x + dx, y: from.y + dy });
+      return under({ x: from.x + dx, y: from.y + dy });
     });
     holes = target;
     args = { [leads[0]]: target[0], [leads[1]]: target[1] };
-    if (target[0] === part[leads[0]] && target[1] === part[leads[1]]) args = null;
+    // A lead that is over no hole has nowhere to go, and neither has the part.
+    if (target.includes(null) || (target[0] === part[leads[0]] && target[1] === part[leads[1]])) args = null;
   }
 
   drag.args = args;
@@ -1263,56 +1524,162 @@ function moveDrag(event) {
 async function endDrag() {
   const drag = ui.drag;
   ui.drag = null;
+  // A press that has not been moved was a click, and a wire that it has
+  // begun goes on.
+  if (!drag.moved && ui.wireFrom) return;
   clearGhost();
   if (drag.moved && drag.args) await send("update", { id: drag.part.id, ...drag.args });
   render();
 }
 
+/** Give up a drag: the part stays where it is, whatever the pointer does next. */
+function dropDrag() {
+  const drag = ui.drag;
+  ui.drag = null;
+  if (drag?.moved) clearGhost();
+}
+
+/** What a part is and which holes it is in, to be compared. */
+const placeOf = (part) => JSON.stringify([part.kind, part.chip, part.at, ...(leadsOf(part) ?? []).map((name) => part[name])]);
+
+/**
+ * Whether the part that is being dragged is no longer where it was taken
+ * hold of: removed, or moved, by an undo or by another client. (That there
+ * is a part of its name says nothing: a file that has been opened has a W1
+ * of its own.)
+ */
+function dragIsOver() {
+  const part = partById(ui.drag.part.id);
+  return !part || placeOf(part) !== placeOf(ui.drag.part);
+}
+
 // --------------------------------------------------------------- wire mode
 
+/** The wire that has an end in a hole, if one has. */
+const wireAt = (hole) => state.parts.find((part) => part.kind === "wire" && WIRE_ENDS.some((end) => part[end] === hole)) ?? null;
+
+/**
+ * The command that runs a wire from one hole to another, and its arguments.
+ * Between two free holes the wire goes exactly there. Otherwise the server
+ * is let find free holes on the same strips, as `connect` does for scripts.
+ */
+function wireCommand(from, to) {
+  return isFree(from) && isFree(to) ? ["place", { kind: "wire", from, to }] : ["connect", { a: from, b: to }];
+}
+
+/**
+ * Draw a wire that has been begun and has no second hole yet, as far as `to`.
+ * There is nothing in it that could be refused.
+ */
+function drawBegun(to) {
+  clearGhost();
+  previewValid = true;
+  view.drawGhost({ kind: "wire", holes: [ui.wireFrom], valid: true, to });
+}
+
+function moveWire(event) {
+  const hole = view.holeAt(event, 0.8);
+  if (!hole || hole === ui.wireFrom) drawBegun(view.toBoard(event));
+  else preview(...wireCommand(ui.wireFrom, hole), { kind: "wire", holes: [ui.wireFrom, hole] });
+}
+
 async function finishWire(from, to) {
-  // Two free holes: the wire goes exactly there. Otherwise let the server
-  // find free holes on the same strips, as `connect` does for scripts.
-  if (isFree(from) && isFree(to)) {
-    const placed = await send("place", { kind: "wire", from, to });
-    if (placed) ui.selected = placed.id;
-  } else {
-    const wire = await send("connect", { a: from, b: to });
-    if (wire && wire.id === null) toast(`${from} and ${to} are already connected (net ${wire.net}).`);
-    else if (wire) ui.selected = wire.id;
-  }
+  const wire = await send(...wireCommand(from, to));
+  if (wire && wire.id === null) toast(`${from} and ${to} are already connected (net ${wire.net}).`);
+  else if (wire) ui.selected = wire.id;
   render();
 }
 
 // --------------------------------------------------------------- pointer and keys
 
-/** The last press on a part: which part, and when. */
-let lastPress = { id: null, time: -Infinity };
+/** No press that another could make a double click of. */
+const NO_PRESS = { id: null, time: -Infinity, x: 0, y: 0 };
+/** The last press on a part: which part, when, and where in the window. */
+let lastPress = NO_PRESS;
 
 /**
  * Whether this press is the second of a double click on a screen or a
  * computer, which opens its console. (Told from the presses themselves:
  * the board is redrawn between them, so the browser's own double click
  * would have to find the same element twice, and there is none.)
+ *
+ * The two presses of a double click are in one place: within half a hole
+ * of each other. Two quick presses in two places are two clicks, though
+ * both be on the same part: on the board of an ESP32 they are the two ends
+ * of a wire that runs under it.
  */
 function opensConsole(part, event) {
-  const twice = Boolean(part) && lastPress.id === part.id && event.timeStamp - lastPress.time < 450;
+  // (How many of the window's pixels a hole pitch comes to, as drawn.)
+  const scale = /** @type {SVGSVGElement} */ (event.currentTarget).getScreenCTM?.()?.a ?? 1;
+  const apart = Math.hypot(event.clientX - lastPress.x, event.clientY - lastPress.y);
+  const twice = Boolean(part) && lastPress.id === part.id && event.timeStamp - lastPress.time < 450
+    && apart <= Math.max(0.5 * P * scale, 4);
   // The second press of a pair is not the first of another.
-  lastPress = { id: part?.id ?? null, time: twice ? -Infinity : event.timeStamp };
+  lastPress = { id: part?.id ?? null, time: twice ? -Infinity : event.timeStamp, x: event.clientX, y: event.clientY };
   if (!twice || (part.kind !== "screen" && !isComputer(part))) return false;
   cancelGesture();
   openConsole(part);
   return true;
 }
 
+/**
+ * What of an ESP32 the pointer is on while the circuit is live: a hole, one
+ * of the two buttons on its board, or neither, and then it is on the board
+ * itself. Null if it is not on an ESP32, or in another mode.
+ *
+ * The holes under the board show through it, and are there to be driven as
+ * any other is: one of its two rows of pins has none in the open. But only
+ * the hole itself is the hole; between them is the board. A button is over
+ * the corners of four holes, and leaves them what is theirs.
+ */
+function onEsp32(event) {
+  if (ui.mode !== "interact") return null;
+  const part = partById(event.target.closest?.("[data-part]")?.dataset.part);
+  if (!isEsp32(part)) return null;
+  const point = view.toBoard(event);
+  const hole = view.holeOn(point);
+  return { part, hole, button: hole ? null : view.buttonAt(point) };
+}
+
+/** A click on a hole of the live circuit: drive it to 1, to 0, let it go; or clip a clock onto it. */
+function clickHole(hole, shift) {
+  const driver = state.drivers.find((candidate) => candidate.hole === hole);
+  if (shift) send("clock", { target: hole, freq: 1 });
+  else if (!driver) send("drive", { target: hole, value: 1 });
+  else if (driver.kind === "level" && driver.value === "1") send("drive", { target: hole, value: 0 });
+  else send("drive", { target: hole, value: null });
+}
+
+/**
+ * A press on the board is for the board: the console lets go of the keys,
+ * and so does a field of the panel. (A resistor's then has the board take
+ * what was typed into it; the names of a firmware wait for their button. It
+ * has to be said, because the board keeps the browser from doing anything
+ * of its own about a press.)
+ */
+function leaveField() {
+  document.activeElement?.blur?.();
+}
+
 function onPointerDown(event) {
   if (!view || !state || event.button !== 0) return;
   event.preventDefault();
-  // A press on the board is for the board: the console lets go of the keys.
-  // (Said here, because preventDefault above keeps the browser from saying it.)
-  giveKeysBack();
+  leaveField();
+  // A press on a hole under an ESP32 or on one of its buttons is just that,
+  // and no half of a double click on its board.
+  const esp32 = onEsp32(event);
+  if (esp32?.hole || esp32?.button) {
+    lastPress = NO_PRESS;
+    if (esp32.hole) clickHole(esp32.hole, event.shiftKey);
+    else holdDown(event, { id: esp32.part.id, button: esp32.button });
+    return;
+  }
   const node = event.target.closest?.("[data-part]");
-  const part = node ? partById(node.dataset.part) : null;
+  // In Wire mode the board of an ESP32 lets a press through to the holes
+  // and the wires under it. One that lands on no part and no wire is a
+  // press on that board all the same: it may be half of a double click.
+  const part = node ? partById(node.dataset.part)
+    : ui.mode === "wire" ? partById(view.boardAt(view.toBoard(event))) : null;
   if (opensConsole(part, event)) return;
 
   if (ui.mode === "component") {
@@ -1330,12 +1697,16 @@ function onPointerDown(event) {
   }
 
   if (ui.mode === "wire") {
+    const hole = view.holeAt(event, 0.8);
     if (part?.kind === "wire" && !ui.wireFrom) {
       ui.selected = part.id;
+      // Taken by one of its ends, that end can be dragged to another hole.
+      // A wire is not moved whole.
+      startDrag(event, part, hole);
+      if (ui.drag.grab === "body") ui.drag = null;
       render();
       return;
     }
-    const hole = view.holeAt(event, 0.8);
     if (!hole) {
       ui.wireFrom = null;
       ui.selected = null;
@@ -1344,8 +1715,12 @@ function onPointerDown(event) {
     } else if (!ui.wireFrom) {
       ui.wireFrom = hole;
       ui.selected = null;
+      // The end of a wire is much smaller than the reach of its hole. If
+      // this press turns out to be a drag, it is of that end: see `moveDrag`.
+      const there = wireAt(hole);
+      if (there) startDrag(event, there, hole);
       render();
-      view.drawGhost({ kind: "wire", holes: [hole], valid: true });
+      drawBegun();
     } else {
       const from = ui.wireFrom;
       ui.wireFrom = null;
@@ -1357,8 +1732,7 @@ function onPointerDown(event) {
 
   // Interact mode.
   if (part?.kind === "button") {
-    ui.pressed = part.id;
-    send("press", { id: part.id });
+    holdDown(event, { id: part.id });
     return;
   }
   if (part?.kind === "switch") {
@@ -1367,66 +1741,94 @@ function onPointerDown(event) {
   }
   // A click on a screen's panel or on a computer is not a click on a hole:
   // the first press of a double click would leave a signal clipped on.
+  // (A press on a hole under an ESP32 has been dealt with above.)
   if (part?.kind === "screen" || isComputer(part)) return;
   const hole = view.holeAt(event, 0.6);
-  if (!hole) return;
-  const driver = state.drivers.find((candidate) => candidate.hole === hole);
-  if (event.shiftKey) send("clock", { target: hole, freq: 1 });
-  else if (!driver) send("drive", { target: hole, value: 1 });
-  else if (driver.kind === "level" && driver.value === "1") send("drive", { target: hole, value: 0 });
-  else send("drive", { target: hole, value: null });
+  if (hole) clickHole(hole, event.shiftKey);
+}
+
+/** Keep in mind where the pointer is. */
+function notePointer(event) {
+  pointer = { clientX: event.clientX, clientY: event.clientY };
 }
 
 function onPointerMove(event) {
   if (!view || !state) return;
-  const hole = view.holeAt(event, 0.8);
-  showHover(hole);
-  if (ui.mode !== "component") view.highlightNet(hole);
-
   if (ui.mode === "component") {
     if (ui.drag) moveDrag(event);
     else if (ui.tool) moveTool(event);
+  } else if (ui.mode === "wire" && ui.drag) {
+    moveDrag(event);
   } else if (ui.mode === "wire" && ui.wireFrom) {
-    const holes = hole && hole !== ui.wireFrom ? [ui.wireFrom, hole] : [ui.wireFrom];
-    view.drawGhost({ kind: "wire", holes, valid: true, to: view.toBoard(event) });
+    moveWire(event);
   }
+  showPointed();
+}
+
+function onPointerLeave(event) {
+  notePointer(event);
+  // A lead or the end of a wire that is dragged off the board has no hole to
+  // go to there, and none that it passed on the way.
+  if (ui.drag && leadsOf(ui.drag.part)) moveDrag(event, false);
+  showPointed();
 }
 
 // On the circuit board only the circuit reacts: there is nothing to move.
 function onPcbPointerDown(event) {
   if (!state || event.button !== 0) return;
   event.preventDefault();
-  giveKeysBack();
-  const node = event.target.closest?.("[data-part]");
-  const part = node ? partById(node.dataset.part) : null;
+  leaveField();
+  const part = partById(pcbView?.partAt(event));
   if (opensConsole(part, event)) return;
   if (part?.kind === "button") {
-    ui.pressed = part.id;
-    send("press", { id: part.id });
+    holdDown(event, { id: part.id });
   } else if (part?.kind === "switch") {
     send("set_switch", { id: part.id, closed: !part.state.closed });
   }
 }
 
-function onPcbPointerMove(event) {
-  if (!pcbView) return;
-  pcbView.highlightNet(pcbView.netAt(event));
-  showPcbHover(event);
+function onPointerUp(event) {
+  letGo(event.pointerId);
+  if (ui.drag) endDrag();
 }
 
-function onPointerUp() {
-  if (ui.pressed) {
-    send("release", { id: ui.pressed });
-    ui.pressed = null;
-  }
-  if (ui.drag) endDrag();
+/**
+ * The part that somebody was typing about in the panel when it went, by
+ * itself or with the whole project. The rest of what is typed is for nobody:
+ * as shortcuts it would stop the clock, or open the console and go on at a
+ * computer. So the keys go nowhere until there is an end to it, which is
+ * Enter or Esc, or until something is pressed; and the panel says so.
+ * @type {string | null}
+ */
+let typedAbout = null;
+
+function setTypedAbout(id) {
+  if (id === typedAbout) return;
+  typedAbout = id;
+  renderSelection();
+  // (Somebody may have scrolled down the panel to the field.)
+  if (id) $("#selection").scrollIntoView({ block: "nearest" });
 }
 
 function onKeyDown(event) {
   const target = event.target;
-  if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement) return;
+  if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement) {
+    // In a field of the panel, Esc gives up what has been typed into it.
+    // (Not an input method's Esc, as in the console.)
+    if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229 && target.closest("#selection")) {
+      target.value = target.defaultValue;
+      target.blur();
+    }
+    return;
+  }
   const key = event.key.toLowerCase();
   if (event.ctrlKey || event.metaKey) {
+    if (typedAbout) {
+      // In a field, an undo is of what was typed. Here it would be of what
+      // was last done to the board, by whoever did it.
+      if (key === "z" || key === "y" || key === "s") event.preventDefault();
+      return;
+    }
     if (key === "z") {
       event.preventDefault();
       send(event.shiftKey ? "redo" : "undo");
@@ -1440,6 +1842,12 @@ function onKeyDown(event) {
     return;
   }
   if (event.altKey) return;
+  if (typedAbout) {
+    // (Nor to the browser, whose quick find a "/" would open.)
+    if (key.length === 1 || key === "tab") event.preventDefault();
+    if (key === "enter" || key === "escape") setTypedAbout(null);
+    return;
+  }
   if (key === "1" || key === "2" || key === "3") {
     // The console may take the keyboard as it opens: this key is not for it.
     event.preventDefault();
@@ -1481,10 +1889,62 @@ function onKeyDown(event) {
     case "backspace":
       if (ui.selected) {
         event.preventDefault();
+        if (ui.drag?.part.id === ui.selected) dropDrag();
         send("remove", { id: ui.selected });
       }
       break;
   }
+}
+
+// --------------------------------------------------------------- clicks in the panels
+
+/** The button, or the line of a list, that an event is on. */
+const controlOf = (event) => event.target.closest("button, li");
+
+/**
+ * What the pointer was put down on last, if it was one of those, and where
+ * that was in the window.
+ * @type {{control: HTMLElement | null, box: DOMRect | null}}
+ */
+let pressedOn = { control: null, box: null };
+
+function onAnyPointerDown(event) {
+  const control = controlOf(event);
+  pressedOn = { control, box: control && control.getBoundingClientRect() };
+  setTypedAbout(null);
+}
+
+/** Whether the pointer is over the place where that was then. */
+function isOnTheSpot(event) {
+  const { box } = pressedOn;
+  return box !== null && event.clientX >= box.left && event.clientX <= box.right
+    && event.clientY >= box.top && event.clientY <= box.bottom;
+}
+
+/**
+ * A click is for what the pointer was put down on. The browser goes by what
+ * is under the pointer when it is let go, and by then a redraw may have moved
+ * what is in the panel: the warning about an LED without a resistor is there
+ * only while the LED is lit, and all that is below it goes up and down with
+ * that. Then a mouse clicks on nothing, and a finger on whatever is there now.
+ */
+function onPanelClick(event) {
+  const { control } = pressedOn;
+  // (A click by a key, by a script or by a screen reader is no pointer's.)
+  if (!event.pointerType || controlOf(event) === control) return;
+  event.stopPropagation();
+  if (control?.isConnected && isOnTheSpot(event)) control.click();
+}
+
+/**
+ * That warning can itself be what was pressed, and be over by now. No click
+ * follows on a line that has gone, but the part that it names is still there
+ * to be shown. (A button that has gone does nothing: what it was about has
+ * gone too.)
+ */
+function onPanelPointerUp(event) {
+  const { control } = pressedOn;
+  if (event.button === 0 && control?.localName === "li" && !control.isConnected && isOnTheSpot(event)) control.click();
 }
 
 // --------------------------------------------------------------- toolbar actions
@@ -1566,7 +2026,7 @@ async function importChip(file) {
 async function loadLibrary() {
   const library = await api.send("library");
   ui.library = new Map(library.chips.map((chip) => [chip.name, chip]));
-  ui.shapes = { computer: library.computer, raspberry_pi: library.raspberry_pi, screen: library.screen };
+  ui.shapes = Object.fromEntries([...COMPUTERS, "screen"].map((kind) => [kind, library[kind]]));
   renderPalette();
 }
 
@@ -1577,11 +2037,27 @@ let applying = Promise.resolve();
 
 async function applyState(next) {
   const boardChanged = !state || state.board !== next.board;
+  // After an edit there is something to undo, and after an undo something to
+  // redo. Where there is neither, the project has just been opened, or begun.
+  // (A server that is started anew counts its versions from nothing again:
+  // then it is by the file that one project is told from another.)
+  const begun = next.version !== state?.version && !next.can_undo && !next.can_redo;
+  // The part that somebody is typing about in the panel, if somebody is.
+  const typing = document.activeElement?.closest("#selection input") ? ui.selected : null;
+  if (begun || next.file !== state?.file) {
+    projects += 1;
+    // What is being typed is not for the part of that name in this project.
+    if (typing) ui.selected = null;
+  }
   state = next;
   // Forget a selection whose part is gone. This is checked only against a
   // fresh state: the reply to "place" arrives just before the push that
   // contains the new part, and that part is selected in between.
   if (ui.selected && !partById(ui.selected)) ui.selected = null;
+  // (At once: further down there are things to wait for, and until then that
+  // field would still be there to type in.)
+  if (typing && !ui.selected) setTypedAbout(typing);
+  if (ui.drag && dragIsOver()) dropDrag();
   if (boardChanged || !view) {
     layout = await api.send("layout");
     view = new BoardView(/** @type {SVGSVGElement} */ ($("#board")), layout);
@@ -1603,11 +2079,15 @@ async function applyState(next) {
 
 const api = connect({
   onState: (next) => {
-    applying = applying.then(() => applyState(next)).catch((error) => console.error(error));
+    // What goes wrong in applying one state must not stop the next from
+    // being applied. It is reported as any uncaught error is: to the
+    // browser's console, where a test can find it too.
+    applying = applying.then(() => applyState(next)).catch((error) => reportError(error));
   },
   onTime: (tick) => {
-    if (state) Object.assign(state, { time: tick.time, time_ps: tick.time_ps });
-    $("#time").textContent = shortTime(tick.time_ps);
+    if (!state) return;
+    Object.assign(state, { time: tick.time, time_ps: tick.time_ps });
+    renderTime();
   },
   onStatus: (connected) => {
     // The server may come back with another circuit under the same version
@@ -1632,20 +2112,43 @@ function setConnected(now) {
 const board = $("#board");
 board.addEventListener("pointerdown", onPointerDown);
 board.addEventListener("pointermove", onPointerMove);
-board.addEventListener("pointerleave", () => {
-  view?.highlightNet(null);
-  showHover(null);
-});
+board.addEventListener("pointerleave", onPointerLeave);
 const circuitBoard = $("#pcb");
 circuitBoard.addEventListener("pointerdown", onPcbPointerDown);
-circuitBoard.addEventListener("pointermove", onPcbPointerMove);
-circuitBoard.addEventListener("pointerleave", () => {
-  pcbView?.highlightNet(null);
-  showPcbHover(null);
+// A finger that rests on a button holds it down, for as long as it likes. For
+// the browser it is a long press: it would open a menu, and take the finger
+// from the page.
+for (const drawing of [board, circuitBoard]) {
+  drawing.addEventListener("contextmenu", (event) => {
+    if (event.pointerType === "touch") event.preventDefault();
+  });
+}
+circuitBoard.addEventListener("pointermove", () => showPointed());
+circuitBoard.addEventListener("pointerleave", (event) => {
+  notePointer(event);
+  showPointed();
+});
+// (On its way down to whatever the pointer is on, so that a view that hears
+// of a move finds it noted.)
+window.addEventListener("pointermove", notePointer, { capture: true });
+document.documentElement.addEventListener("pointerleave", () => {
+  pointer = null;
+  showPointed();
 });
 window.addEventListener("pointerup", onPointerUp);
 window.addEventListener("pointercancel", onPointerUp);
 window.addEventListener("keydown", onKeyDown);
+// (Anywhere: a press on the board is not one on what was pressed before it.)
+window.addEventListener("pointerdown", onAnyPointerDown, { capture: true });
+// (A screen reader may press something without a pointer.)
+window.addEventListener("click", () => setTypedAbout(null), { capture: true });
+for (const panel of [$("#palette"), $("#inspector")]) {
+  panel.addEventListener("pointerup", onPanelPointerUp);
+  // (On its way down: before the button that it is on has it.)
+  panel.addEventListener("click", onPanelClick, { capture: true });
+  // What is scrolled away from under the pointer has not been moved by a redraw.
+  panel.addEventListener("wheel", () => { pressedOn.box = null; }, { passive: true });
+}
 
 for (const button of document.querySelectorAll(".views button")) {
   button.addEventListener("click", () => setView(button.dataset.view));
@@ -1656,6 +2159,9 @@ for (const button of document.querySelectorAll(".modes button")) {
 for (const button of document.querySelectorAll(".layouts button")) {
   button.addEventListener("click", () => setLayout(button.dataset.layout));
 }
+// A form that was kept because the keyboard was in it is kept no longer when
+// the keyboard has gone somewhere else (which it has not yet at this moment).
+$("#selection").addEventListener("focusout", () => setTimeout(render));
 const consoleKeys = $("#console-keys");
 consoleKeys.addEventListener("keydown", onConsoleKeyDown);
 consoleKeys.addEventListener("input", onConsoleInput);

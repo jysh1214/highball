@@ -1,0 +1,90 @@
+A quad read of the flash at 80 MHz begins at the byte that was asked for.
+
+Between the address of a fast read and its data a flash chip wants a few
+clock cycles with nothing in them. ESP-IDF and the ESP32's ROM have the SPI
+controller make some more than that, to allow for the time that the chip's
+answer takes through the pads: one more at 40 MHz, two at 80. QEMU's flash
+chips know nothing of pads. They count the bytes that come after a command,
+and behind the last one that the command has, they send data. So Espressif's
+controller sends them the whole bytes that address and dummy cycles come to
+and leaves out the rest, which is right as long as what was added is less
+than a byte.
+
+On four lines two cycles are a byte. A quad I/O read at 80 MHz began one byte
+late, and that is the flash mode that the Arduino core builds for a plain
+ESP32 board when it is told nothing else. Such firmware starts, since the
+program is read through the cache, which does not come this way; but all that
+it reads of its flash itself is off by one. Settings that it stored are not
+found at the next start, and file systems do not mount.
+
+A quad I/O read has 24 bits of address, 8 bits of mode and 4 dummy cycles
+before its data: 6 bytes. The command for one with a 32-bit address, 0xEC,
+has 7. With this patch no more are sent, however the firmware divides them
+between the address phase and the dummy phase (ESP-IDF puts 28 bits in the
+first, the ROM 32), and whatever it adds.
+
+That is right for the flash chips of 4 MB and more that this machine has. The
+one that it takes for a file of 2 MB wants every dummy cycle as a whole byte,
+and its fast reads begin at the wrong one, with this patch as without it.
+
+--- a/hw/ssi/esp32_spi.c
++++ b/hw/ssi/esp32_spi.c
+@@ -36,10 +36,19 @@
+     CMD_WRDI = 0x4,
+     CMD_WREN = 0x6,
+     CMD_READ = 0x03,
++    CMD_QIOR4 = 0xec, /* quad I/O read with a 32-bit address */
+ };
+ 
+ 
+ #define ESP32_SPI_REG_SIZE    0x1000
++
++/*
++ * What a quad I/O read sends between its command and its data: 24 bits of
++ * address, 8 of mode, and 4 dummy cycles on four lines. The one with a 32-bit
++ * address sends a byte more.
++ */
++#define ESP32_SPI_QIO_READ_BYTES    6
++#define ESP32_SPI_QIOR4_READ_BYTES  7
+ 
+ static void esp32_spi_do_command(Esp32SpiState* state, uint32_t cmd_reg);
+ 
+@@ -197,19 +206,26 @@
+  * The dummy phase in the bytes the emulated flash counts. A DIO or QIO read has
+  * 4 mode bits at the end of a 28-bit address phase, so the two phases share a
+  * byte. Round down: IDF adds cycles to compensate for input delay, which the
+- * flash does not see as data.
++ * flash does not see as data. For a QIO read at 80 MHz these are a whole byte,
++ * which rounding leaves in: so no more is counted than such a read has.
+  */
+-static int esp32_spi_dummy_bytes(Esp32SpiState *s, int addr_bits, int addr_bytes)
++static int esp32_spi_dummy_bytes(Esp32SpiState *s, uint8_t cmd, int addr_bits, int addr_bytes)
+ {
+     const int cycles = FIELD_EX32(s->user1_reg, SPI_USER1, DUMMY_CYCLELEN) + 1;
+     int lines = 1;
++    int bytes;
+ 
+     if (FIELD_EX32(s->ctrl_reg, SPI_CTRL, FREAD_QIO)) {
+         lines = 4;
+     } else if (FIELD_EX32(s->ctrl_reg, SPI_CTRL, FREAD_DIO)) {
+         lines = 2;
+     }
+-    return MAX((addr_bits + cycles * lines) / 8 - addr_bytes, 0);
++    bytes = (addr_bits + cycles * lines) / 8;
++    if (lines == 4) {
++        bytes = MIN(bytes, cmd == CMD_QIOR4 ? ESP32_SPI_QIOR4_READ_BYTES
++                                            : ESP32_SPI_QIO_READ_BYTES);
++    }
++    return MAX(bytes - addr_bytes, 0);
+ }
+ 
+ static void maybe_encrypt_data(Esp32SpiState *s)
+@@ -311,7 +327,7 @@
+         if (FIELD_EX32(s->user_reg, SPI_USER, DUMMY)) {
+             const int addr_bits = t.addr_bytes ?
+                 FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN) + 1 : 0;
+-            t.dummy_bytes = esp32_spi_dummy_bytes(s, addr_bits, t.addr_bytes);
++            t.dummy_bytes = esp32_spi_dummy_bytes(s, t.cmd, addr_bits, t.addr_bytes);
+         }
+         if (FIELD_EX32(s->user_reg, SPI_USER, MOSI)) {
+             t.data = &s->data_reg[0];

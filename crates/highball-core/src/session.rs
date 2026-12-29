@@ -25,8 +25,8 @@ use crate::logic::{Signal, Value};
 use crate::netlist::{NetId, Netlist, SEGMENTS};
 use crate::pcb;
 use crate::project::{
-    COMPUTER_PINS, Firmware, KINDS, LED_COLORS, Occupancy, PI_PINS, Part, PartSpec, Project,
-    SCREEN_PINS, SCREEN_SIZE, WIRE_COLORS,
+    COMPUTER_PINS, ComputerKind, ESP32_LABELS, ESP32_PINS, Firmware, KINDS, LED_COLORS, Occupancy,
+    PI_PINS, Part, PartSpec, Placed, Project, SCREEN_PINS, SCREEN_SIZE, WIRE_COLORS,
 };
 use crate::sim::{DriverKind, Sim};
 use crate::time::{Dur, MS, Time, format_time, parse_frequency, period_of_hz};
@@ -83,7 +83,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "place",
-        "Add a part. Args: kind plus its fields, optional id, dry_run. Kinds: power {vcc, gnd}, chip {chip, at}, computer {at, firmware}, raspberry_pi {at, firmware}, screen {at}, resistor {a, b, ohms}, led {anode, cathode, color}, seven_segment {at, color}, button {a, b}, switch {a, b}, wire {from, to, color}. A chip name works as kind: {kind: \"74HC00\", at: \"F10\"}. With dry_run: true the placement is only checked.",
+        "Add a part. Args: kind plus its fields, optional id, dry_run. Kinds: power {vcc, gnd}, chip {chip, at}, computer {at, firmware}, raspberry_pi {at, firmware}, esp32 {at, firmware}, screen {at}, resistor {a, b, ohms}, led {anode, cathode, color}, seven_segment {at, color}, button {a, b}, switch {a, b}, wire {from, to, color}. A chip name works as kind: {kind: \"74HC00\", at: \"F10\"}. With dry_run: true the placement is only checked.",
     ),
     (
         "update",
@@ -92,7 +92,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("remove", "Remove parts. Args: id, or ids (list)."),
     (
         "connect",
-        "Add a wire between two nets, choosing free holes. Args: a, b (hole, rail or pin), color, dry_run.",
+        "Add a wire between two nets, choosing free holes (one under the board of an ESP32 only where a strip has no other). Args: a, b (hole, rail or pin), color, dry_run.",
     ),
     ("undo", "Undo the last edit."),
     ("redo", "Redo the last undone edit."),
@@ -102,7 +102,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "flash",
-        "Say what a computer runs, by file name: its firmware. Args: id, elf (a bare-metal program, or the computer module's boot firmware), and for an operating system kernel, initrd, bootargs; a Raspberry Pi starts in the kernel itself and also takes dtb (its device tree) and sd (an SD card image). With only an id the computer is wiped.",
+        "Say what a computer runs, by file name: its firmware. Args: id, elf (a bare-metal program, or the computer module's boot firmware), and for an operating system kernel, initrd, bootargs; a Raspberry Pi starts in the kernel itself and also takes dtb (its device tree) and sd (an SD card image); an ESP32 takes either elf (a program with nothing under it) or image (the image of its flash, as ESP-IDF, Arduino or MicroPython make it), and none of the others. With only an id the computer is wiped.",
     ),
     (
         "drive",
@@ -112,11 +112,17 @@ const COMMANDS: &[(&str, &str)] = &[
         "clock",
         "Clip a square wave onto a net. Args: target, period (\"1us\") or freq (\"1MHz\"), duty (0-1).",
     ),
-    ("press", "Hold a button down, or close a switch. Args: id."),
-    ("release", "Let a button go, or open a switch. Args: id."),
+    (
+        "press",
+        "Hold a button down, or close a switch. Args: id, button (for an ESP32, which has two on its board: \"en\" or \"boot\").",
+    ),
+    (
+        "release",
+        "Let a button go, or open a switch. Args: id, button (for an ESP32: \"en\" or \"boot\").",
+    ),
     (
         "set_switch",
-        "Open or close a button or switch. Args: id, closed (bool).",
+        "Open or close a button or switch. Args: id, closed (bool), button (for an ESP32: \"en\" or \"boot\").",
     ),
     (
         "step",
@@ -308,6 +314,8 @@ struct FlashArgs {
     bootargs: String,
     #[serde(default)]
     sd: String,
+    #[serde(default)]
+    image: String,
 }
 
 #[derive(Deserialize)]
@@ -331,8 +339,10 @@ struct ClockArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IdArgs {
+struct ButtonArgs {
     id: String,
+    #[serde(default)]
+    button: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -340,6 +350,8 @@ struct IdArgs {
 struct SwitchArgs {
     id: String,
     closed: bool,
+    #[serde(default)]
+    button: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -663,16 +675,16 @@ impl Session {
         let placed = part.placed(self.project.board, &self.library)?;
         let pin = pin.trim();
         let by_number = !pin.is_empty() && pin.bytes().all(|b| b.is_ascii_digit());
-        // By name, an exact match wins over one that differs in case: a chip
-        // may well have both an input `A` and a segment output `a`.
-        let named = |exact: bool| {
+        let is_esp32 = matches!(part.spec, PartSpec::Esp32 { .. });
+        // What an ESP32 has printed beside a pin is a name of it as well:
+        // `TX` is `GPIO1`. (Where that is a number it is none: a number
+        // alone is that of the pin.)
+        let printed: &[&str] = if is_esp32 { &ESP32_LABELS } else { &[] };
+        let named = |matches: &dyn Fn(&str) -> bool| {
             placed.pins.iter().find(|candidate| {
-                candidate.name != "NC"
-                    && if exact {
-                        candidate.name == pin
-                    } else {
-                        candidate.name.eq_ignore_ascii_case(pin)
-                    }
+                let label = printed.get(candidate.number - 1);
+                (candidate.name != "NC" && matches(&candidate.name))
+                    || label.is_some_and(|label| matches(label))
             })
         };
         let found = if by_number {
@@ -681,13 +693,22 @@ impl Session {
                 .iter()
                 .find(|candidate| pin.parse() == Ok(candidate.number))
         } else {
-            named(true).or_else(|| named(false))
+            // An exact match wins over one that differs in case: a chip may
+            // well have both an input `A` and a segment output `a`.
+            named(&|name| name == pin).or_else(|| named(&|name| name.eq_ignore_ascii_case(pin)))
         };
         found.map(|pin| pin.hole).ok_or_else(|| {
             let names: Vec<&str> = placed.pins.iter().map(|p| p.name.as_str()).collect();
+            let hint = match gpio_meant(pin).filter(|_| is_esp32) {
+                Some(name) => format!(
+                    ": did you mean {name}? A number alone is a pin number, 1 to {}",
+                    names.len()
+                ),
+                None => String::new(),
+            };
             err!(
                 "unknown_pin",
-                "{} has no pin {pin:?} (its pins: {})",
+                "{} has no pin {pin:?}{hint} (its pins: {})",
                 part.id,
                 names.join(", ")
             )
@@ -749,16 +770,20 @@ impl Session {
 
     /// Choose the hole a new wire end goes into: the hole asked for if it is
     /// free, otherwise the free hole on the same strip nearest to `toward`.
+    /// A hole out in the open comes before any that is under the board of
+    /// an ESP32 or its antenna: those are for when the strip has no other.
     fn pick_hole(&self, end: &Endpoint, toward: Option<Hole>) -> Result<Hole> {
         if let Some(hole) = end.exact.filter(|hole| self.occupancy.is_free(*hole)) {
             return Ok(hole);
         }
         let board = self.project.board;
-        let mut free = end
+        let (open, under): (Vec<Hole>, Vec<Hole>) = end
             .strip
             .holes(board)
             .into_iter()
-            .filter(|hole| self.occupancy.is_free(*hole));
+            .filter(|hole| self.occupancy.is_free(*hole))
+            .partition(|hole| self.occupancy.is_open(*hole));
+        let mut free = if open.is_empty() { under } else { open }.into_iter();
         let best = match toward.or(end.anchor) {
             Some(reference) => {
                 let (rx, ry) = reference.pos(board);
@@ -866,15 +891,28 @@ impl Session {
         Ok(hole)
     }
 
-    /// Open or close a button or a toggle switch.
-    pub fn set_switch(&mut self, id: &str, closed: bool) -> Result<()> {
+    /// Open or close a button or a toggle switch: a button is closed for as
+    /// long as it is held. An ESP32 has two buttons on its board, and there
+    /// `button` says which of them is meant, by name.
+    pub fn set_switch(&mut self, id: &str, button: Option<&str>, closed: bool) -> Result<()> {
         let index = self.project.position(id)?;
         let part = &mut self.project.parts[index];
+        if let Some(name) = button {
+            let place = own_button(part, name)?;
+            self.sim.set_computer_button(&part.id, place, closed);
+            return Ok(());
+        }
         match &mut part.spec {
             // A toggle switch remembers its position in the project, but
             // flipping it is not an edit: no undo step, no rebuild.
             PartSpec::Switch { closed: saved, .. } => *saved = closed,
             PartSpec::Button { .. } => {}
+            PartSpec::Esp32 { .. } => bail!(
+                "bad_request",
+                "{} is an ESP32, which has two buttons: say which one with \"button\", \"en\" or \
+                 \"boot\"",
+                part.id
+            ),
             other => bail!(
                 "bad_target",
                 "{} is a {}, not a button or switch",
@@ -959,6 +997,9 @@ impl Session {
             })
             .collect();
         entry.insert("pins".to_string(), Json::Array(pins));
+        if let Some(holes) = wire_only_json(&placed) {
+            entry.insert("wire_only".to_string(), holes);
+        }
         let state = match &part.spec {
             PartSpec::Led { .. } => self
                 .sim
@@ -986,10 +1027,24 @@ impl Session {
                 }
                 state
             }),
-            PartSpec::Computer { .. } | PartSpec::RaspberryPi { .. } => {
-                self.sim.computer(&part.id).map(
-                |state| json!({ "powered": state.powered, "reset": state.held, "on": state.on() }),
-            )
+            PartSpec::Computer { .. } | PartSpec::RaspberryPi { .. } | PartSpec::Esp32 { .. } => {
+                self.sim.computer(&part.id).map(|state| {
+                    let mut state = json!({
+                        "powered": state.powered,
+                        "reset": state.held,
+                        "on": state.on(),
+                    });
+                    // One with buttons on its board shows which are held.
+                    let buttons = self.sim.computer_buttons(&part.id).unwrap_or_default();
+                    if !buttons.is_empty() {
+                        let held: Map<String, Json> = buttons
+                            .into_iter()
+                            .map(|(button, held)| (button.name.to_string(), json!(held)))
+                            .collect();
+                        state["buttons"] = Json::Object(held);
+                    }
+                    state
+                })
             }
             PartSpec::Screen { .. } => self.sim.screen(&part.id).map(|(powered, source)| {
                 json!({
@@ -1024,7 +1079,9 @@ impl Session {
     }
 
     /// Where a part's pins are (or, for a dry run, would be): its id, the
-    /// holes in pin order, and the same holes by pin name.
+    /// holes in pin order, and the same holes by pin name. Of an ESP32
+    /// also the holes under its board and its antenna, which a wire can
+    /// still be put in.
     fn placement_json(&self, part: &Part) -> Result<Json> {
         let placed = part.placed(self.project.board, &self.library)?;
         let holes: Vec<String> = placed.pins.iter().map(|pin| pin.hole.to_string()).collect();
@@ -1034,7 +1091,11 @@ impl Session {
             .filter(|pin| pin.name != "NC")
             .map(|pin| (pin.name.clone(), json!(pin.hole.to_string())))
             .collect();
-        Ok(json!({ "id": part.id, "holes": holes, "pins": pins }))
+        let mut placement = json!({ "id": part.id, "holes": holes, "pins": pins });
+        if let Some(holes) = wire_only_json(&placed) {
+            placement["wire_only"] = holes;
+        }
+        Ok(placement)
     }
 
     /// The circuit board for the project as it stands.
@@ -1175,6 +1236,12 @@ impl Session {
                 .map(|(i, name)| json!({ "n": i + 1, "name": name }))
                 .collect()
         };
+        let labelled: Vec<Json> = ESP32_PINS
+            .iter()
+            .zip(ESP32_LABELS)
+            .enumerate()
+            .map(|(i, (name, label))| json!({ "n": i + 1, "name": name, "label": label }))
+            .collect();
         json!({
             "kinds": KINDS,
             "wire_colors": WIRE_COLORS,
@@ -1191,6 +1258,12 @@ impl Session {
                 "width": crate::project::PI_WIDTH,
                 // Pins 1 and 2 face each other: they count across the rows.
                 "across": true,
+            },
+            "esp32": {
+                "title": "ESP32-DevKitC V4",
+                // With what the board has printed beside each pin.
+                "pins": labelled,
+                "width": crate::project::ESP32_WIDTH,
             },
             "screen": {
                 "title": "Screen for a computer's video output",
@@ -1396,6 +1469,7 @@ impl Session {
                     initrd,
                     bootargs,
                     sd,
+                    image,
                 } = parse(cmd, args)?;
                 let firmware = Firmware {
                     elf,
@@ -1404,6 +1478,7 @@ impl Session {
                     initrd,
                     bootargs,
                     sd,
+                    image,
                 };
                 self.flash(&id, firmware)
             }
@@ -1434,13 +1509,13 @@ impl Session {
                 Ok(json!({ "hole": hole.to_string(), "period": format_time(period) }))
             }
             "press" | "release" => {
-                let IdArgs { id } = parse(cmd, args)?;
-                self.set_switch(&id, cmd == "press")?;
+                let ButtonArgs { id, button } = parse(cmd, args)?;
+                self.set_switch(&id, button.as_deref(), cmd == "press")?;
                 Ok(json!({}))
             }
             "set_switch" => {
-                let SwitchArgs { id, closed } = parse(cmd, args)?;
-                self.set_switch(&id, closed)?;
+                let SwitchArgs { id, closed, button } = parse(cmd, args)?;
+                self.set_switch(&id, button.as_deref(), closed)?;
                 Ok(json!({}))
             }
             "step" => {
@@ -1509,6 +1584,58 @@ impl Session {
         };
         envelope(reply).to_string()
     }
+}
+
+/// The pin of an ESP32 that a name which none of them has was meant for, if
+/// it is the number of a GPIO that has one: `"IO2"`, or `"0"`, which cannot
+/// be the number of a pin.
+fn gpio_meant(text: &str) -> Option<&'static str> {
+    let letters = text.trim_end_matches(|c: char| c.is_ascii_digit());
+    if !"GPIO".ends_with(&letters.to_ascii_uppercase()) {
+        return None;
+    }
+    let line = text[letters.len()..].parse().ok()?;
+    ComputerKind::Esp32
+        .line_pin(line)
+        .map(|pin| ESP32_PINS[pin])
+}
+
+/// Which of the buttons on a part's own board is called `name`: its place
+/// among them. The name may be in upper or lower case, as that of a pin may.
+fn own_button(part: &Part, name: &str) -> Result<usize> {
+    let buttons = match part.spec.computer() {
+        Some((kind, ..)) => kind.buttons(),
+        None => &[],
+    };
+    let wanted = name.trim();
+    let place = buttons
+        .iter()
+        .position(|button| button.name.eq_ignore_ascii_case(wanted));
+    place.ok_or_else(|| {
+        let id = &part.id;
+        if buttons.is_empty() {
+            return err!(
+                "unknown_button",
+                "{id} has no button {name:?}: only an ESP32 has buttons to choose from, \"en\" and \
+                 \"boot\". Leave \"button\" out for any other part"
+            );
+        }
+        let names: Vec<&str> = buttons.iter().map(|button| button.name).collect();
+        err!(
+            "unknown_button",
+            "{id} has no button {name:?} (its buttons: {})",
+            names.join(", ")
+        )
+    })
+}
+
+/// The holes under a part that take the end of a wire and nothing else, in
+/// reading order; `None` for a part that has no such holes.
+fn wire_only_json(placed: &Placed) -> Option<Json> {
+    let mut holes: Vec<Hole> = placed.wire_only.iter().map(|(hole, _)| *hole).collect();
+    holes.sort();
+    let names: Vec<String> = holes.iter().map(Hole::to_string).collect();
+    (!names.is_empty()).then(|| json!(names))
 }
 
 /// The character a seven-segment display is showing, if its lit segments

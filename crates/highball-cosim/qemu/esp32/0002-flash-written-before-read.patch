@@ -1,0 +1,33 @@
+What was written to the flash is there when it is read back.
+
+An ESP32 reads its flash in two ways: through the SPI controller, and
+through a cache that maps pages of it into memory. QEMU's flash chip keeps
+its contents in memory and sends every erase and every program on to the
+image file without waiting for it to arrive; the cache is filled by reading
+the image file there and then. So a page mapped straight after it was
+written (which is how ESP-IDF checks a firmware update, for one) could be
+read as it was before, depending on how fast the host got the write done:
+wrong, and not the same from run to run. It is rare (not seen in thousands
+of tries here), and certain once writes are slow (QEMU's own throttling of
+the drive shows it every time).
+
+With this patch the cache is not filled before the writes that are on their
+way have arrived.
+
+--- a/hw/misc/esp32_dport.c
++++ b/hw/misc/esp32_dport.c
+@@ -241,6 +241,14 @@
+         return;
+     }
+ 
++    /*
++     * The flash chip (m25p80) sends what the guest erases and programs to
++     * the image without waiting for it to arrive, and the pages below are
++     * read from the image there and then. Let the writes that are still on
++     * their way arrive first: a page read sooner is the page as it was.
++     */
++    blk_drain(crs->cache->dport->flash_blk);
++
+     Esp32FlashEncryptionState * flash_enc = esp32_flash_encryption_find();
+     bool decrypt = (flash_enc != NULL && esp32_flash_decryption_enabled(flash_enc));
+ 

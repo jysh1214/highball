@@ -1,8 +1,8 @@
 # Computers
 
 (This page is about the computer module, which is highball's own. A
-[Raspberry Pi](raspberry-pi.md) is the other computer there is: a real
-one.)
+[Raspberry Pi](raspberry-pi.md) and an [ESP32](esp32.md) are the other
+computers there are: real ones.)
 
 A **computer** is placed and wired like any other part: a module that sits
 across the centre channel, with sixteen pins to wire to LEDs, switches and
@@ -264,7 +264,9 @@ the computer has printed on its serial port. **Double-click a screen** to
 open the console on it; double-clicking a computer, or **Open the console**
 in its panel, does the same. That works in every mode and on the circuit
 board too: a press on a computer is a press on the computer, never on a
-hole under it.
+hole under it. (But for an [ESP32](esp32.md), which shows the holes under it:
+in Interact mode a press on one of those is for the hole, and a double click
+has to be between them.)
 
 **The console can be typed at.** Click it (opened by a double click, or
 alone on the page, it is ready at once) and the keys go to the computer's
@@ -394,8 +396,9 @@ to let 5 µs pass in between (as `blink.c` does after switching on a
 pull-up). Everything is exact and repeatable: the same board and firmware
 give the same picture and the same waveforms every time, however the time
 is cut into steps. A computer that the board itself switches on (a chip
-lets go of `RST`) starts at that moment, and a program that ends lets go of
-its pins at the end of the slice it ended in.
+lets go of `RST`) starts at that moment, unless the chips are going to switch
+it off again within a microsecond. A program that ends lets go of its pins at
+the end of the slice it ended in.
 
 In real time it depends on what the software does. Asleep, waiting for its
 timer or for a pin, a computer costs next to nothing; computing flat out, it
@@ -407,6 +410,13 @@ computer what time there is. A busy moment is made up for in the quiet ones
 after it; when the computer cannot keep up at all, simulated time falls
 behind real time, and the page stays responsive.
 
+**Two computers on one board are much slower than one.** What either does to
+its pins can reach the other, so neither may run further than the other has
+got, and they go forward together, a slice at a time. One that is asleep has
+to be asked at every slice too: two that do nothing but wait run at a third
+of real time, where one alone runs many times faster than it. They are no
+less exact for that.
+
 ## Diagnostics
 
 Besides [the usual ones](simulation.md#diagnostics):
@@ -416,6 +426,7 @@ Besides [the usual ones](simulation.md#diagnostics):
 | `unpowered` | warning | A computer's or a screen's power pins are not connected |
 | `emulator_failed` | warning | A computer cannot run: Spike or a firmware file was not found, a file does not fit in its memory, or Spike would not start |
 | `halted` | warning, info | A computer's program has ended (info if it ended with 0) |
+| `reset_loop` | warning | A computer is started over and over, more than ten times, each within 200 µs of the last: something puts it in reset, or takes its power, as soon as it runs (a pin of its own by way of a gate, say); or, on a Raspberry Pi, its own program restarts it |
 | `in_reset` | info | A computer's `RST` is held low |
 | `no_firmware` | info | A computer is on with nothing flashed into it |
 | `no_signal` | info | A powered screen has no picture |
@@ -434,7 +445,8 @@ Besides [the usual ones](simulation.md#diagnostics):
 - Anything on the pins but levels: no serial port on a pin, no SPI or I2C
   devices to talk to.
 - More than one processor core, other processors than RV64 in this module
-  (a [Raspberry Pi](raspberry-pi.md) has an Arm one), other systems than
+  (a [Raspberry Pi](raspberry-pi.md) has an Arm one, and an
+  [ESP32](esp32.md) two Xtensa ones that both run), other systems than
   Linux to run it all on.
 - A device tree of your own, for the kernel to drive an LED or a button on
   a pin itself.

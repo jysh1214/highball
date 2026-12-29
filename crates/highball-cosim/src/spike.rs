@@ -675,7 +675,7 @@ impl Emulator {
     /// Let the machine run for `ticks`, its inputs reading `inputs` (bit
     /// `n` is `GPn`) all the while. It stops sooner, at the end of the time
     /// slice in which that happens, if its pins change.
-    pub fn run(&mut self, ticks: u64, inputs: u32) -> Ran {
+    pub fn run(&mut self, ticks: u64, inputs: u64) -> Ran {
         if let Some(code) = self.exited {
             return Ran::Exited { code, ran: None };
         }
@@ -1059,8 +1059,30 @@ mod tests {
         // The lock is let go with the file: then that one goes too.
         drop(lock);
         aged(&in_use);
-        sweep(base);
-        assert!(!there(&in_use));
+        let swept = before_long(|| {
+            sweep(base);
+            !there(&in_use)
+        });
+        assert!(swept);
+    }
+
+    /// Whether something comes true before long: tried until it does. A
+    /// lock is let go with the file that it was taken on; but a process
+    /// that is started from here has a copy of every file that is open
+    /// here, locks and all, from the moment it is split off to the moment
+    /// it has become what it is to be, and other tests start processes
+    /// whenever they like.
+    fn before_long(mut does: impl FnMut() -> bool) -> bool {
+        let waiting = Instant::now();
+        loop {
+            if does() {
+                return true;
+            }
+            if waiting.elapsed() > STARTUP {
+                return false;
+            }
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -1073,7 +1095,10 @@ mod tests {
         let again = File::open(dir.join("lock")).unwrap();
         assert!(!try_lock(&again), "held by whoever made it");
         drop(lock);
-        assert!(try_lock(&again), "and free when they are done");
+        assert!(
+            before_long(|| try_lock(&again)),
+            "and free when they are done"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

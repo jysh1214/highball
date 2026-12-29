@@ -1,0 +1,24 @@
+An erase begins where the sector does.
+
+A flash chip that is told to erase a sector or a block takes any address in
+it for the whole of it. QEMU's began at the address that it was given, and
+cleared as many bytes from there on as a sector has: with an address inside a
+sector, the end of that one and the beginning of the next. In the last sector
+or block of the flash it went on behind the flash, over QEMU's own memory, for
+up to 4 KB or 64 KB; the second of these ends QEMU.
+
+With this patch the address is first taken back to where the sector or the
+block begins.
+
+--- a/hw/block/m25p80.c
++++ b/hw/block/m25p80.c
+@@ -639,6 +639,9 @@
+         abort();
+     }
+ 
++    /* Any address in a sector or a block names the whole of it */
++    offset = QEMU_ALIGN_DOWN(offset, len);
++
+     trace_m25p80_flash_erase(s, offset, len);
+ 
+     if ((s->pi->flags & capa_to_assert) != capa_to_assert) {

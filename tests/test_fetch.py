@@ -1,9 +1,15 @@
-"""examples/pi_raspios/fetch.py, on a card made up here.
+"""The scripts that fetch what an example runs, on files made up here.
 
-The script fetches three gigabytes of Raspberry Pi OS, which no test does.
-What it does with them once they are there is tried on a card of a few
-kilobytes: one with a partition table and a FAT32 partition, written out
-below field by field, as the formats' descriptions have them.
+examples/pi_raspios/fetch.py fetches three gigabytes of Raspberry Pi OS,
+which no test does. What it does with them once they are there is tried on
+a card of a few kilobytes: one with a partition table and a FAT32
+partition, written out below field by field, as the formats' descriptions
+have them.
+
+examples/esp32_micropython/fetch.py fetches MicroPython for an ESP32. That
+is two megabytes, and no test asks the network for those either: the
+script is tried on a release of thirty kilobytes, made up the same way,
+and its download on a file of this machine.
 """
 
 import hashlib
@@ -12,6 +18,7 @@ import lzma
 import pathlib
 import runpy
 import struct
+import urllib.request
 
 import pytest
 
@@ -254,3 +261,178 @@ def test_the_script_names_the_release_that_the_example_boots():
     named = {pathlib.PurePosixPath(name).name for key, name in example["FIRMWARE"].items() if key != "bootargs"}
     assert named <= left
     assert {path.name for path in machines.PI_OS} <= left
+
+
+# MicroPython for the ESP32.
+
+MICROPYTHON = machines.EXAMPLES / "esp32_micropython" / "fetch.py"
+# Where a release goes in a board's flash, and where the flash has its
+# table of partitions: so the table is this far into the file.
+TABLE_IN_RELEASE = 0x8000 - 0x1000
+INTERPRETER = b"MicroPython, as far as a test needs it" * 40
+
+
+def release(chip: int = 0, megabytes: int = 4, table: bool = True, magic: int = 0xE9) -> bytes:
+    """A release for a board's flash, as far as the script looks at one:
+    the header of the bootloader that it begins with, which says what chip
+    and how big a flash it is for, the table of partitions, and after that
+    the interpreter. A real one is fifty times the size."""
+    size = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4}[megabytes]
+    header = struct.pack("<BBBBIB3xH10x", magic, 3, 2, size << 4, 0x400805A8, 0xEE, chip)
+    assert len(header) == 24
+    bootloader = header + b"a bootloader" * 20
+    partition = struct.pack("<2sBBII16sI", b"\xaa\x50", 0, 0, 0x10000, 0x1F0000, b"factory", 0)
+    blank = b"\xff" * 32
+    return bootloader.ljust(TABLE_IN_RELEASE, b"\xff") + (partition if table else blank) + blank * 127 + INTERPRETER
+
+
+@pytest.fixture
+def micropython() -> dict:
+    """The script, read anew for every test: each tells it about a release
+    of its own."""
+    return runpy.run_path(str(MICROPYTHON))
+
+
+def test_a_release_of_micropython_is_checked_and_left_as_the_image(micropython, tmp_path, capsys):
+    """The whole of it but the download: from a file that is there already."""
+    given = tmp_path / "release.bin"
+    given.write_bytes(release())
+    # The script is told about this release in place of the real one.
+    names = micropython["fetch"].__globals__
+    names.update(SHA256=hashlib.sha256(given.read_bytes()).hexdigest(), RELEASE="a test")
+    image = tmp_path / "image"
+
+    micropython["fetch"](image, given)
+    assert (image / "micropython.bin").read_bytes() == release()
+    assert sorted(path.name for path in image.iterdir()) == ["fetched", "micropython.bin"]
+    assert given.exists(), "a file that was given is not the script's to remove"
+    said = capsys.readouterr().out
+    assert f"micropython.bin: {len(release())} bytes, for an ESP32 with 4 MB of flash" in said
+    assert "MicroPython (a test) is in" in said
+
+    # Again: there is nothing to do, and nothing is done.
+    before = (image / "micropython.bin").stat().st_mtime_ns
+    micropython["fetch"](image, given)
+    assert "has it already" in capsys.readouterr().out
+    assert (image / "micropython.bin").stat().st_mtime_ns == before
+    # With the image gone, it is done again.
+    (image / "micropython.bin").unlink()
+    micropython["fetch"](image, given)
+    assert (image / "micropython.bin").read_bytes() == release()
+
+    # So it is when the script names another release than the one that is
+    # there: one for a module with more flash, here.
+    other = tmp_path / "other.bin"
+    other.write_bytes(release(megabytes=16))
+    names["SHA256"] = hashlib.sha256(other.read_bytes()).hexdigest()
+    micropython["fetch"](image, other)
+    assert (image / "micropython.bin").read_bytes() == release(megabytes=16)
+    assert "with 16 MB of flash" in capsys.readouterr().out
+
+    # A file that is not the release it is taken for is not left as the
+    # image: what was there stays, and is no longer said to be whole.
+    names["SHA256"] = "0" * 64
+    with pytest.raises(micropython["Refused"], match="not the file that was expected") as refused:
+        micropython["fetch"](image, given)
+    assert "Delete it" not in str(refused.value), "a file that was given is not the script's to have deleted"
+    assert not (image / "fetched").exists()
+    assert (image / "micropython.bin").read_bytes() == release(megabytes=16)
+
+
+def test_what_is_not_a_release_for_an_esp32_is_said_to_be_none(micropython, tmp_path):
+    Refused, megabytes = micropython["Refused"], micropython["flash_megabytes"]
+    assert [megabytes(release(megabytes=size)) for size in (1, 2, 4, 8, 16)] == [1, 2, 4, 8, 16]
+    wrong = lambda message: pytest.raises(Refused, match=message)
+    with wrong("does not begin as an image"):
+        megabytes(b"")
+    with wrong("does not begin as an image"):
+        megabytes(b"\xe9 and then too little")
+    with wrong("does not begin as an image"):
+        megabytes(release(magic=0x7F))
+    # The release for an ESP32-S3, which is chip 9 to the tools.
+    with wrong("another chip than the ESP32 .number 9 "):
+        megabytes(release(chip=9))
+    # The interpreter alone, which is published beside the release: it
+    # begins as the bootloader does, and has no table where one belongs.
+    with wrong("no table of partitions"):
+        megabytes(release(table=False))
+    with wrong("no table of partitions"):
+        megabytes(release()[:TABLE_IN_RELEASE])
+    damaged = bytearray(release())
+    damaged[3] = 0x70
+    with wrong("how big a flash"):
+        megabytes(bytes(damaged))
+
+    # The script itself only gets to such a file when it has been told the
+    # wrong one's checksum. It says which file, and leaves nothing.
+    given = tmp_path / "interpreter.bin"
+    given.write_bytes(release(table=False))
+    micropython["fetch"].__globals__.update(SHA256=hashlib.sha256(given.read_bytes()).hexdigest())
+    with pytest.raises(Refused, match="interpreter.bin: it has no table of partitions"):
+        micropython["fetch"](tmp_path / "image", given)
+    assert list((tmp_path / "image").iterdir()) == []
+
+
+def test_a_release_of_micropython_is_downloaded_under_its_own_name_first(micropython, tmp_path, capsys, monkeypatch):
+    """The download, from an address that is a file here."""
+    served = tmp_path / "served.bin"
+    served.write_bytes(release())
+    names = micropython["fetch"].__globals__
+    names.update(URL=served.as_uri(), NAME="ESP32_GENERIC-a-test.bin", SHA256=hashlib.sha256(release()).hexdigest())
+    image = tmp_path / "image"
+    # What a download that was cut short left behind goes first.
+    image.mkdir()
+    (image / "ESP32_GENERIC-an-older-one.bin.part").write_bytes(b"half of it")
+
+    micropython["fetch"](image, None)
+    assert (image / "micropython.bin").read_bytes() == release()
+    assert sorted(path.name for path in image.iterdir()) == ["fetched", "micropython.bin"]
+    assert f"downloading {served.as_uri()}" in capsys.readouterr().out
+    assert (image / "fetched").read_text() == f"{served.as_uri()}\n{names['SHA256']}\n"
+
+    # What comes from the address is not always what was expected: then it
+    # stays, under the name it was fetched by, to be looked at or deleted,
+    # and is not asked for a second time.
+    served.write_bytes(b"<html>moved</html>")
+    (image / "micropython.bin").unlink()
+    for _ in range(2):
+        with pytest.raises(micropython["Refused"], match="Delete it to download it again"):
+            micropython["fetch"](image, None)
+        assert sorted(path.name for path in image.iterdir()) == ["ESP32_GENERIC-a-test.bin"]
+    assert capsys.readouterr().out.count("downloading") == 1
+    # Deleted, it is fetched again; and an address with nothing at it is an
+    # error of the system's, which the script reports as it is.
+    (image / "ESP32_GENERIC-a-test.bin").unlink()
+    served.unlink()
+    with pytest.raises(OSError):
+        micropython["fetch"](image, None)
+    assert not (image / "fetched").exists() and not (image / "micropython.bin").exists()
+
+    # A download that is cut short leaves nothing under the release's name,
+    # where the next run would take it for the whole: that run starts again.
+    class CutShort(io.BytesIO):
+        def read(self, *size):
+            if self.tell():
+                raise ConnectionResetError("the line went dead")
+            return super().read(1000)
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: CutShort(release()))
+    with pytest.raises(OSError, match="the line went dead"):
+        micropython["fetch"](image, None)
+    assert not (image / "ESP32_GENERIC-a-test.bin").exists()
+    monkeypatch.undo()
+    served.write_bytes(release())
+    micropython["fetch"](image, None)
+    assert (image / "micropython.bin").read_bytes() == release()
+    assert sorted(path.name for path in image.iterdir()) == ["fetched", "micropython.bin"]
+
+
+def test_the_script_for_micropython_names_one_release_throughout():
+    """The release is in the file's name, in its address and in what
+    MicroPython says of itself when it starts: here it is made sure they
+    are one."""
+    script = runpy.run_path(str(MICROPYTHON))
+    assert script["URL"].endswith("/" + script["NAME"])
+    assert script["RELEASE"] in script["NAME"] and script["BUILT"].replace("-", "") in script["NAME"]
+    assert script["BANNER"].startswith(f"MicroPython {script['RELEASE']} on {script['BUILT']}; ")
+    assert len(script["SHA256"]) == 64 and int(script["SHA256"], 16) >= 0

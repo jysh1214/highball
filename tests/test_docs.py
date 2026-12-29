@@ -39,7 +39,11 @@ def test_python_examples_run(tmp_path, monkeypatch):
             continue  # boots Linux, which has to be built first
         if "raspberry_pi" in code and "step(" in code and machines.pi_missing():
             continue  # runs a Raspberry Pi, which takes QEMU with highball's bridge
-        if "flash(" in code and "raspberry_pi" not in code and machines.missing():
+        if '"esp32"' in code and machines.esp32_missing():
+            continue  # runs an ESP32, which takes Espressif's QEMU with highball's bridge
+        if "micropython" in code and machines.esp32_micropython_missing():
+            continue  # starts MicroPython, which has to be fetched first
+        if "flash(" in code and "raspberry_pi" not in code and '"esp32"' not in code and machines.missing():
             continue  # runs a computer, which takes Spike
         exec(compile(code, page, "exec"), {})
         ran += 1

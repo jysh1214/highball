@@ -46,7 +46,8 @@ and `B-` along the bottom) is one strip from end to end.
 
 The rules a project has to follow are the physical ones: a lead goes in a
 hole that exists, a hole takes one lead, and nothing can be plugged in under
-a chip body.
+a chip body. (Under the board of an ESP32 and its antenna the end of a wire
+can. No two ESP32s are over one hole.)
 
 ## Parts
 
@@ -59,6 +60,7 @@ a chip body.
 | `seven_segment` | `at` (the hole of pin 1), `color` as for an LED. One digit, common cathode; sits like a 0.6" wide chip, e.g. with pin 1 in row H |
 | `computer` | `at` (the hole of pin 1), `firmware`: `elf`, `kernel`, `initrd`, `bootargs`, the files it boots from. Sits like a 0.6" wide chip. See [Computers](computers.md) |
 | `raspberry_pi` | `at` (the hole of pin 1), `firmware`: `elf`, or `kernel` with `dtb`, and `initrd`, `bootargs`, `sd`. Forty pins in two rows of twenty, 0.6" apart, numbered across the rows as a Pi numbers its header. See [A Raspberry Pi](raspberry-pi.md) |
+| `esp32` | `at` (the hole of pin 1), `firmware`: `image`, or `elf`. An ESP32-DevKitC V4: thirty-eight pins in two rows of nineteen, 1.0" apart, numbered round the board as a chip's are. Pin 1 goes in row I or J, or in row A or B to turn it around; a hole under the board or its antenna takes the end of a wire, and nothing else. See [An ESP32](esp32.md) |
 | `screen` | `at` (the hole of pin 1 of three in a row: `VCC`, `GND`, `IN`) |
 | `button` | `a`, `b`. Momentary: closed only while held |
 | `switch` | `a`, `b`, `closed`. A toggle; its position is saved |
@@ -93,6 +95,6 @@ the Python API's `save`, which names the firmware from there.)
 
 Ids are a letter followed by letters, digits or `_`. When a part is placed
 without one it gets the next free `U1`, `R1`, `LED1`, `DS1`, `SW1`, `PWR1`,
-`CPU1`, `PI1`, `SCR1` or `W1`.
+`CPU1`, `PI1`, `ESP1`, `SCR1` or `W1`.
 
 An unknown key anywhere in the file is an error.

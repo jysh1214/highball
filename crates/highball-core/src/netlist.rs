@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::board::{Hole, Strip};
 use crate::chip::{ChipDef, Library};
 use crate::error::Result;
-use crate::project::{ComputerKind, PI_GROUND, PI_HIGH, PartSpec, Project};
+use crate::project::{ComputerKind, PartSpec, Project};
 use crate::util::UnionFind;
 
 pub type NetId = usize;
@@ -90,10 +90,10 @@ pub enum Element {
         closed: bool,
         momentary: bool,
     },
-    /// A computer: the module, or a Raspberry Pi. `pins` are the nets of
-    /// its pins, in the order of [`ComputerKind::pins`]. What its pins do
-    /// is not decided here: something outside the simulation runs its
-    /// processor.
+    /// A computer: the module, a Raspberry Pi or an ESP32. `pins` are the
+    /// nets of its pins, in the order of [`ComputerKind::pins`]. What its
+    /// pins do is not decided here: something outside the simulation runs
+    /// its processor.
     Computer {
         id: String,
         kind: ComputerKind,
@@ -242,14 +242,16 @@ impl Netlist {
                     let nets = placed.pins.iter().map(|pin| net_of(pin.hole)).collect();
                     elements.push(Element::Chip { id, def, nets });
                 }
-                PartSpec::Computer { .. } | PartSpec::RaspberryPi { .. } => {
+                PartSpec::Computer { .. }
+                | PartSpec::RaspberryPi { .. }
+                | PartSpec::Esp32 { .. } => {
                     let (kind, ..) = part.spec.computer().expect("just matched");
                     let pins: Vec<NetId> = placed.pins.iter().map(|pin| net_of(pin.hole)).collect();
-                    if kind == ComputerKind::Pi4 {
-                        // A Pi has a supply of its own, and brings it along.
-                        supply_nets.extend(PI_HIGH.map(|pin| (pins[pin], true)));
-                        supply_nets.extend(PI_GROUND.map(|pin| (pins[pin], false)));
-                    }
+                    // A Pi has a supply of its own, and brings it along. So
+                    // has an ESP32.
+                    let (high, ground) = kind.supply();
+                    supply_nets.extend(high.iter().map(|&pin| (pins[pin], true)));
+                    supply_nets.extend(ground.iter().map(|&pin| (pins[pin], false)));
                     elements.push(Element::Computer { id, kind, pins });
                 }
                 PartSpec::Screen { .. } => {
@@ -423,6 +425,53 @@ mod tests {
             let base = net.name.trim_end_matches(|c: char| c.is_ascii_digit());
             assert_eq!(base, expected, "the net of {name}");
             assert_eq!(net.pins[0].label(), format!("PI1.{} ({name})", i + 1));
+        }
+    }
+
+    #[test]
+    fn an_esp32_brings_supply_nets_and_numbered_pins() {
+        let (_, netlist) = compile(json!([{"id": "ESP1", "kind": "esp32", "at": "I3"}]));
+        let Element::Computer { kind, pins, .. } = &netlist.elements[0] else {
+            panic!()
+        };
+        assert_eq!(*kind, ComputerKind::Esp32);
+        let mut supplies = Vec::new();
+        for (i, name) in kind.pins().iter().enumerate() {
+            let net = &netlist.nets[pins[i]];
+            assert_eq!(net.pins[0].label(), format!("ESP1.{} ({name})", i + 1));
+            if !net.name.starts_with('N') {
+                supplies.push((*name, net.name.as_str()));
+            }
+        }
+        // Its two supply pins and its three grounds, each on a strip of its
+        // own, which are numbered in the order of the strips. The enable pin
+        // is a signal like any other.
+        assert_eq!(
+            supplies,
+            [
+                ("3V3", "VCC"),
+                ("GND", "GND3"),
+                ("5V", "VCC2"),
+                ("GND_32", "GND2"),
+                ("GND_38", "GND")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wire_under_an_esp32_joins_the_pin_whose_strip_it_is_on() {
+        // GPIO2 is in A17 and GPIO13 in I17: under the board there are four
+        // holes on the strip of the one and three on that of the other.
+        let (project, netlist) = compile(json!([
+            {"id": "ESP1", "kind": "esp32", "at": "I3"},
+            {"id": "W1", "kind": "wire", "from": "E17", "to": "T+1"},
+            {"id": "W2", "kind": "wire", "from": "F17", "to": "B-1"},
+        ]));
+        for (rail, pin) in [("T+1", "ESP1.24 (GPIO2)"), ("B-1", "ESP1.15 (GPIO13)")] {
+            let net = net(&project, &netlist, rail);
+            let pins: Vec<String> = net.pins.iter().map(PinRef::label).collect();
+            assert_eq!(pins, [pin], "on the net of {rail}");
+            assert_eq!(net.leads, 3, "the pin and both ends of the wire");
         }
     }
 

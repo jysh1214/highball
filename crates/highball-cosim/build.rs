@@ -1,6 +1,7 @@
-//! Builds the two simulators that come with highball, in `third-party/`,
+//! Builds the three simulators that come with highball, in `third-party/`,
 //! so that computers run with nothing else to install: Spike, for the
-//! computer module, and QEMU, for the Raspberry Pi.
+//! computer module, QEMU, for the Raspberry Pi, and Espressif's QEMU, for
+//! the ESP32.
 //!
 //! Spike is built once, into `target/spike`, and found there again by every
 //! later build, whatever the profile. Three things are up to the user:
@@ -17,10 +18,20 @@
 //! * `HIGHBALL_QEMU=/path/to/qemu-system-aarch64` (when running) names one
 //!   of the user's own, which has to have highball's bridge in it.
 //!
-//! With one difference. QEMU wants more than Spike does to be built (ninja,
-//! python, the headers of two libraries), and only a Raspberry Pi needs it:
-//! so where it cannot be built, that is a warning, and the rest is built
-//! all the same. A Pi on the board then says what it lacks.
+//! And Espressif's QEMU, into `target/qemu-esp32`, by
+//! `third-party/build-qemu-esp32.sh`:
+//!
+//! * `HIGHBALL_BUILD_QEMU_ESP32=0` (when building) leaves it out.
+//! * `HIGHBALL_QEMU_ESP32=/path/to/qemu-system-xtensa` (when running) names
+//!   one of the user's own, which has to have highball's bridge and its
+//!   patches in it.
+//!
+//! With one difference. A QEMU wants more than Spike does to be built
+//! (ninja, python, the headers of two libraries), and only a Raspberry Pi
+//! needs the one and only an ESP32 the other: so where one of them cannot
+//! be built, that is a warning, and the rest is built all the same. The
+//! computer that runs in it then says, on the board, what it lacks. And
+//! the warning is gone when somebody has built it by hand since.
 //!
 //! Where the source is not there to build (this crate on its own, away
 //! from the repository), nothing is built and nothing is said.
@@ -31,16 +42,71 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
+
+/// One of the two QEMUs, each of them built by a script of its own in
+/// `third-party/`: what it is built from, where it goes, and who needs it.
+struct Qemu {
+    /// What runs in it, the way the warning says it.
+    runs: &'static str,
+    /// What the variables call it: `HIGHBALL_BUILD_<this>=0` leaves it out,
+    /// `HIGHBALL_BUNDLED_<this>` is where it is, and `HIGHBALL_<this>_BY_HAND`
+    /// the command that puts it there.
+    variable: &'static str,
+    /// In `third-party/`: the script that builds it, and the file that
+    /// names the source it is built from.
+    script: &'static str,
+    version: &'static str,
+    /// The directory of its source in `third-party/`, and by the same name
+    /// the one in `target/` that it is built into.
+    place: &'static str,
+    /// What highball adds to it, in this crate: a file, or a directory
+    /// with nothing else in it.
+    ours: &'static str,
+    program: &'static str,
+    /// What building it takes, and where more is said about leaving it out.
+    takes: &'static str,
+    more: &'static str,
+}
+
+const PI: Qemu = Qemu {
+    runs: "a Raspberry Pi",
+    variable: "QEMU",
+    script: "build-qemu.sh",
+    version: "QEMU_VERSION",
+    place: "qemu",
+    ours: "qemu/bridge.c",
+    program: "qemu-system-aarch64",
+    takes: "a C compiler, ninja, python3 (3.12 or newer, with its venv module: python3-venv on \
+            Debian and Ubuntu), pkg-config and the headers of glib and pixman",
+    more: "docs/raspberry-pi.md",
+};
+
+const ESP32: Qemu = Qemu {
+    runs: "an ESP32",
+    variable: "QEMU_ESP32",
+    script: "build-qemu-esp32.sh",
+    version: "QEMU_ESP32_VERSION",
+    place: "qemu-esp32",
+    // The bridge, and the patches beside it.
+    ours: "qemu/esp32",
+    program: "qemu-system-xtensa",
+    takes: "a C compiler, ninja, python3 (3.8 or newer, with its venv module: python3-venv on \
+            Debian and Ubuntu), pkg-config, patch and the headers of glib and libgcrypt",
+    more: "docs/esp32.md",
+};
 
 fn main() {
+    let began = SystemTime::now();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=HIGHBALL_BUILD_SPIKE");
-    println!("cargo:rerun-if-env-changed=HIGHBALL_BUILD_QEMU");
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
     // One place for every profile: OUT_DIR is target/<profile>/build/<crate>/out.
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets it"));
     let target = out.ancestors().nth(4).unwrap_or(&out);
-    qemu(&manifest, target);
+    for which in [&PI, &ESP32] {
+        qemu(which, &manifest, target, began);
+    }
     let source = manifest.join("../../third-party/spike");
     if !wanted("HIGHBALL_BUILD_SPIKE") || !source.join("configure").is_file() {
         return;
@@ -63,46 +129,130 @@ fn main() {
     }
 }
 
-/// The QEMU that a Raspberry Pi runs in: built here if it can be, and
-/// where it is (or would be) passed on either way.
-fn qemu(manifest: &Path, target: &Path) {
+/// The QEMU that a Raspberry Pi runs in, or the one that an ESP32 does:
+/// built here if it can be, and where it is (or would be), and how to build
+/// it there by hand, passed on either way. `began` is when this run of
+/// cargo's did.
+fn qemu(which: &Qemu, manifest: &Path, target: &Path, began: SystemTime) {
     let third = manifest.join("../../third-party");
-    let (script, version) = (third.join("build-qemu.sh"), third.join("QEMU_VERSION"));
-    let bridge = manifest.join("qemu/bridge.c");
-    // What it is built from, as far as it changes: the release that is in
-    // third-party/qemu is named in QEMU_VERSION. (Not the source itself:
-    // that is sixty thousand files to look at on every build.)
-    for input in [&script, &version, &bridge] {
+    let (script, version) = (third.join(which.script), third.join(which.version));
+    let ours = manifest.join(which.ours);
+    let leave_out = format!("HIGHBALL_BUILD_{}", which.variable);
+    println!("cargo:rerun-if-env-changed={leave_out}");
+    // What it is built from, as far as it changes: the source that is in
+    // third-party/ is named in the file that says which it is. (Not the
+    // source itself: that is ten thousand files to look at on every build,
+    // or sixty thousand.)
+    for input in [&script, &version, &ours] {
         println!("cargo:rerun-if-changed={}", input.display());
     }
     if !script.is_file() {
         return;
     }
-    let out = target.join("qemu");
-    let program = out.join("bin").join("qemu-system-aarch64");
-    // Also when it is not built here: third-party/build-qemu.sh, run by
+    let out = target.join(which.place);
+    let program = out.join("bin").join(which.program);
+    // Also when it is not built here: its script in third-party/, run by
     // hand, puts it in the same place.
     println!(
-        "cargo:rustc-env=HIGHBALL_BUNDLED_QEMU={}",
+        "cargo:rustc-env=HIGHBALL_BUNDLED_{}={}",
+        which.variable,
         program.display()
     );
-    if !wanted("HIGHBALL_BUILD_QEMU") || !third.join("qemu/configure").is_file() {
+    // Its script puts it into the target/ of the tree that it is in, unless
+    // it is told otherwise; and that need not be cargo's. Nor can QEMU be
+    // built just anywhere: it takes no directory with a space or a colon in
+    // its path, and stumbles over quotes and the like. By hand that can be
+    // done in another. (Where a link leads to counts as well.)
+    let work = target.join(format!("{}-build", which.place));
+    let real = target.canonicalize().unwrap_or(target.to_path_buf());
+    let own = third.join("../target").canonicalize();
+    let own = own.is_ok_and(|own| own == real);
+    let plain = is_plain(&work) && is_plain(&real);
+    let script_by_hand = format!("sh third-party/{}", which.script);
+    let work_by_hand = match plain {
+        true => work.display().to_string(),
+        false => r#""$(mktemp -d)""#.to_string(),
+    };
+    let by_hand = match (own, plain) {
+        (true, true) => script_by_hand,
+        (true, false) => format!("{script_by_hand} {work_by_hand}"),
+        (false, _) => format!("{script_by_hand} {work_by_hand} {}", quoted(&out)),
+    };
+    println!(
+        "cargo:rustc-env=HIGHBALL_{}_BY_HAND={by_hand}",
+        which.variable
+    );
+    if !wanted(&leave_out) || !third.join(which.place).join("configure").is_file() {
         return;
     }
-    if let Err(why) = build_qemu(&script, &target.join("qemu-build"), &out) {
+    let built = build_qemu(&script, &work, &out);
+    // Whatever becomes of it outside cargo is looked at again: somebody
+    // builds it by hand, or takes it away. (The directory, which is there
+    // also when the program is not: a file that is missing would have this
+    // run, and the crate compiled, at every build.)
+    let place = out.join("bin");
+    println!("cargo:rerun-if-changed={}", place.display());
+    if fs::create_dir_all(&place).is_ok() {
+        not_news(&place, began);
+    }
+    if let Err(why) = built {
         let first = why.lines().find(|line| !line.trim().is_empty());
         for line in [
-            "QEMU, which a Raspberry Pi on the board runs in, was not built:",
-            first.unwrap_or("its build failed").trim(),
-            "It takes a C compiler, ninja, python3, pkg-config and the headers of glib and pixman.",
-            "Everything else is built and works as it is. Later: third-party/build-qemu.sh builds it.",
-            "To leave it out and hear no more of it: HIGHBALL_BUILD_QEMU=0 (see docs/raspberry-pi.md).",
+            format!(
+                "QEMU, which {} on the board runs in, was not built:",
+                which.runs
+            ),
+            first.unwrap_or("its build failed").trim().to_string(),
+            format!("It takes {}.", which.takes),
+            format!(
+                "Only {} needs it: everything else is built and works as it is. To build it later: {by_hand}",
+                which.runs
+            ),
+            format!(
+                "To leave it out and hear no more of it: {leave_out}=0 (see {}).",
+                which.more
+            ),
         ] {
             println!("cargo:warning={line}");
         }
         let rest: Vec<&str> = why.lines().skip(1).collect();
         if !rest.is_empty() {
             eprintln!("{}", rest.join("\n"));
+        }
+    }
+}
+
+/// Whether a path has nothing in it that means something to a shell.
+fn is_plain(path: &Path) -> bool {
+    let plain = |c: char| c.is_alphanumeric() || "/._-+=@%,".contains(c);
+    path.to_string_lossy().chars().all(plain)
+}
+
+/// A path as a shell takes it for one word.
+fn quoted(path: &Path) -> String {
+    let word = path.display().to_string();
+    match is_plain(path) {
+        true => word,
+        false => format!("'{}'", word.replace('\'', r"'\''")),
+    }
+}
+
+/// Have what a run that began at `began` has done to the files in `place`
+/// look older than that run, by their times, which is what cargo goes by:
+/// or it would be a reason for the next one, and that for nothing.
+fn not_news(place: &Path, began: SystemTime) {
+    let Some(before) = began.checked_sub(Duration::from_secs(10)) else {
+        return;
+    };
+    let entries = fs::read_dir(place).into_iter().flatten().flatten();
+    let files = entries.map(|entry| entry.path());
+    for path in files.chain([place.to_path_buf()]) {
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let time = file.metadata().and_then(|meta| meta.modified());
+        if time.is_ok_and(|time| time > before) {
+            let _ = file.set_modified(before);
         }
     }
 }

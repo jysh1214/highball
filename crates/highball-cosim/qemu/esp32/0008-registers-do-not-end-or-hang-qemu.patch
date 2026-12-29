@@ -1,0 +1,195 @@
+What firmware writes to a register does not end QEMU, nor hang it.
+
+There were four places in Espressif's devices where it did, with a write that
+a chip gets over:
+
+  - The random number generator. There was no function for a write to its one
+    register, and a write jumped to address 0. The manual has the register
+    down as read-only: now a write does nothing.
+  - RSA with a modulus of 0, which is what its memory holds after a reset. An
+    exponentiation had libgcrypt end the whole process ("divide by zero"). A
+    multiplication ended without a result and without the bit that says so,
+    for which firmware waits; and a libgcrypt before 1.9 never came back from
+    it, so that QEMU hung. The manual describes a way to calculate that works
+    for odd numbers, and promises nothing for others. Now the result is 0,
+    and the operation ends as any other does. So does a multiplication modulo
+    an even number or modulo 1, which left firmware waiting as well. And a
+    multiplication modulo any number kept some of the memory that it had
+    taken: a program that did nothing else had QEMU grow by more than 100 MB
+    a second.
+  - The watchdog of a timer group with a prescaler of 0, or with four stages
+    of no ticks. Its timer was due again at the very moment at which it fired,
+    and QEMU never got to anything else. The manual has the period of the
+    watchdog's clock as the prescaler times that of its source, and says
+    nothing of 0. (Of the other timers of the group it does: 0 divides their
+    clock by 65536.) Here a prescaler of 0 is now 1, which is what this device
+    took it for already where it works out the count, and what Espressif's
+    device for the newer chips takes it for. And a stage of no ticks lasts
+    one. The registers read as they were written.
+  - The SD host controller. It follows the descriptors of a transfer through
+    memory until it has moved the bytes that it was told to, and marks each as
+    done. One with a size of 0 that names itself as the next, and that lies
+    where nothing can be marked (in the registers of another device, for one),
+    was read for ever, and it takes no card for that. By the manual only the
+    first descriptor of the data can have a size of 0. Now another that brings
+    no byte ends the transfer.
+
+--- a/hw/misc/esp32_rng.c
++++ b/hw/misc/esp32_rng.c
+@@ -25,8 +25,15 @@
+     return r;
+ }
+ 
++static void esp32_rng_write(void *opaque, hwaddr addr,
++                            uint64_t value, unsigned int size)
++{
++    /* RNG_DATA_REG is read-only */
++}
++
+ static const MemoryRegionOps esp32_rng_ops = {
+     .read =  esp32_rng_read,
++    .write = esp32_rng_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
+--- a/hw/misc/esp32_rsa.c
++++ b/hw/misc/esp32_rsa.c
+@@ -104,9 +104,12 @@
+         return;
+     }
+ 
+-    /* calculate the result and write it back */
++    /* calculate the result and write it back. Modulo 0 there is none, and
++     * libgcrypt would end the whole process: it stays 0. */
+     z = gcry_mpi_new(n_bytes);
+-    gcry_mpi_powm(z, x, y, m);
++    if (gcry_mpi_cmp_ui(m, 0) != 0) {
++        gcry_mpi_powm(z, x, y, m);
++    }
+     mpi_gcrypt_to_block(z, s->rsa_z_mem);
+ 
+     /* clean up */
+@@ -188,11 +191,15 @@
+         }
+         gcry_mpi_t r = gcry_mpi_new(n_bytes * 8 + 1);
+         gcry_mpi_set_bit(r, n_bytes * 8);
+-        if (!gcry_mpi_invm(s->cache.rinv, r, m)) {
+-            qemu_log("%s: failed to calculate modulo inverse\n", __func__);
+-            return;
++        /* R is a power of 2: it has an inverse only if M is odd. (Asked for
++         * one modulo 0, libgcrypt before 1.9 never comes back.) */
++        s->cache.valid = gcry_mpi_test_bit(m, 0) &&
++                         gcry_mpi_invm(s->cache.rinv, r, m);
++        gcry_mpi_release(r);
++        if (!s->cache.valid) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "%s: failed to calculate modulo inverse\n", __func__);
+         }
+-        s->cache.valid = true;
+     }
+ 
+     /* convert inputs to gcry_mpi_t */
+@@ -207,10 +214,13 @@
+     res1 = gcry_mpi_new(n_bytes * 8 * 2);
+     res2 = gcry_mpi_new(n_bytes * 8 * 2);
+ 
+-    /* res1 = X * Z mod M */
+-    gcry_mpi_mulm(res1, x, z, m);
+-    /* res2 = X * Z * Rinv mod M */
+-    gcry_mpi_mulm(res2, res1, s->cache.rinv, m);
++    /* Without an inverse (M is even, or 1) the result stays 0 */
++    if (s->cache.valid) {
++        /* res1 = X * Z mod M */
++        gcry_mpi_mulm(res1, x, z, m);
++        /* res2 = X * Z * Rinv mod M */
++        gcry_mpi_mulm(res2, res1, s->cache.rinv, m);
++    }
+ 
+     /* write back */
+     mpi_gcrypt_to_block(res2, s->rsa_z_mem);
+@@ -218,7 +228,9 @@
+     /* clean up */
+     gcry_mpi_release(x);
+     gcry_mpi_release(z);
++    gcry_mpi_release(m);
+     gcry_mpi_release(res1);
++    gcry_mpi_release(res2);
+ 
+     /* indicate that the operation is complete */
+     s->rsa_q_int_reg = 1;
+--- a/hw/sd/dwc_sdmmc.c
++++ b/hw/sd/dwc_sdmmc.c
+@@ -345,6 +345,7 @@
+     hwaddr desc_addr = s->dscaddr;
+     sdmmc_hw_cmd_t hw_cmd = dwc_sdmmc_get_hw_cmd(s);
+     bool is_write = hw_cmd.rw == 1;
++    bool first = true;
+     uint32_t bytes_done = 0;
+ 
+     if (s->bytcnt == 0 || s->blksiz == 0 ||
+@@ -368,11 +369,19 @@
+             s->bytcnt = 0;
+         }
+ 
+-        if (desc.last_descriptor || desc.owned_by_idmac == 0) {
++        /*
++         * Only the first descriptor of the data can have a size of 0, so any
++         * other that brings no byte ends the transfer. Where it cannot be
++         * marked as done, one that is its own successor would be handled for
++         * ever.
++         */
++        if (desc.last_descriptor || desc.owned_by_idmac == 0 ||
++            (bytes_done == 0 && !first)) {
+             break;
+         } else {
+             desc_addr = desc.next_desc_ptr;
+             s->dscaddr = desc_addr;
++            first = false;
+         }
+     }
+     DEBUG("%s: finished with bytcnt=%d at dscaddr=0x%08x\n", __func__, s->bytcnt, s->dscaddr);
+--- a/hw/timer/esp32_timg.c
++++ b/hw/timer/esp32_timg.c
+@@ -491,13 +491,23 @@
+     return ws->protect_reg != ESP32_TIMG_WDT_PROTECT_WORD;
+ }
+ 
++/*
++ * How many ticks of the APB clock make one of the watchdog's. The manual says
++ * nothing of a prescaler of 0, which would leave no time between two ticks:
++ * here it is 1.
++ */
++static uint32_t esp32_timg_wdt_divider(Esp32TimgWdtState *ws)
++{
++    return MAX(ws->prescale, 1);
++}
++
+ static uint64_t esp32_timg_wdt_get_count(Esp32TimgWdtState *ws, uint64_t ns_now)
+ {
+     if (!ws->en) {
+         return ws->count_base;
+     }
+     uint64_t ns_from_base = ns_now - ws->ns_base;
+-    uint64_t ticks_from_base = muldiv64(ns_from_base, ws->parent->apb_freq_hz / 1000000, 1000 * MAX(ws->prescale, 1));
++    uint64_t ticks_from_base = muldiv64(ns_from_base, ws->parent->apb_freq_hz / 1000000, 1000 * esp32_timg_wdt_divider(ws));
+     uint64_t count = ticks_from_base + ws->count_base;
+     return count;
+ }
+@@ -552,10 +562,15 @@
+         return;
+     }
+ 
+-    uint32_t stage_timeout = ws->timeout[ws->cur_stage];
++    /*
++     * A stage of no ticks lasts one. Were it due at once, the timer of a
++     * watchdog with four such stages would be due again whenever it fired, and
++     * QEMU would never get to anything else.
++     */
++    uint32_t stage_timeout = MAX((uint32_t)ws->timeout[ws->cur_stage], 1);
+     uint32_t cur_count = esp32_timg_wdt_get_count(ws, ns_now);
+     uint32_t count_to_timeout = stage_timeout - cur_count;
+-    uint64_t ns_to_timeout = muldiv64(count_to_timeout, 1000 * ws->prescale, ws->parent->apb_freq_hz / 1000000);
++    uint64_t ns_to_timeout = muldiv64(count_to_timeout, 1000 * esp32_timg_wdt_divider(ws), ws->parent->apb_freq_hz / 1000000);
+     TIMG_DEBUG_LOG("%s: TG%d ns=0x%08llx stage %d count=0x%08x count_to_timeout=0x%08x ns_to_timeout=0x%08llx\n",
+                    __func__, ws->parent->id, ns_now, ws->cur_stage, cur_count, count_to_timeout, ns_to_timeout);
+     timer_mod_anticipate_ns(&ws->stage_timer, ns_now + ns_to_timeout);

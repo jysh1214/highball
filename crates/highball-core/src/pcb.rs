@@ -22,7 +22,10 @@ use serde_json::{Value as Json, json};
 use crate::chip::Library;
 use crate::error::Result;
 use crate::netlist::{Element, NetId, Netlist};
-use crate::project::{COMPUTER_PINS, COMPUTER_WIDTH, PI_PINS, PartSpec, Project, SCREEN_PINS};
+use crate::project::{
+    COMPUTER_PINS, COMPUTER_WIDTH, ComputerKind, ESP32_ANTENNA, ESP32_PINS, ESP32_WIDTH, PI_PINS,
+    PartSpec, Project, SCREEN_PINS,
+};
 use footprint::{CELL_MM, Footprint, turn, turn_f};
 
 /// Width of a signal track, in millimetres.
@@ -127,6 +130,13 @@ impl Input {
                 PartSpec::RaspberryPi { .. } => Footprint::Header2 {
                     pins: PI_PINS.len(),
                 },
+                // An ESP32 comes on a board of its own, which plugs into
+                // two rows of sockets, as far apart as its headers are.
+                PartSpec::Esp32 { .. } => Footprint::Sockets {
+                    pins: ESP32_PINS.len(),
+                    width: ESP32_WIDTH,
+                    antenna: ESP32_ANTENNA,
+                },
                 PartSpec::Screen { .. } => Footprint::Header {
                     pins: SCREEN_PINS.len(),
                 },
@@ -166,11 +176,19 @@ impl Input {
         let supplies: BTreeSet<NetId> = netlist
             .elements
             .iter()
-            .filter_map(|element| match element {
-                Element::Power { vcc, gnd, .. } => Some([*vcc, *gnd]),
-                _ => None,
+            .flat_map(|element| match element {
+                Element::Power { vcc, gnd, .. } => vec![*vcc, *gnd],
+                // What an ESP32's own supply holds is a supply net as well.
+                Element::Computer {
+                    kind: kind @ ComputerKind::Esp32,
+                    pins,
+                    ..
+                } => {
+                    let (high, ground) = kind.supply();
+                    high.iter().chain(ground).map(|&pin| pins[pin]).collect()
+                }
+                _ => Vec::new(),
             })
-            .flatten()
             .collect();
 
         let mut local: BTreeMap<NetId, usize> = BTreeMap::new();
@@ -527,14 +545,24 @@ impl Layout {
             .enumerate()
             .map(|(index, part)| {
                 let at = self.placements[index];
-                let [x0, y0, x1, y1] = part.footprint.body();
-                let (ax, ay) = turn_f((x0, y0), at.turns);
-                let (bx, by) = turn_f((x1, y1), at.turns);
+                let outline = |[x0, y0, x1, y1]: [f64; 4]| {
+                    let (ax, ay) = turn_f((x0, y0), at.turns);
+                    let (bx, by) = turn_f((x1, y1), at.turns);
+                    json!({
+                        "x": mm(at.x as f64 + ax.min(bx)),
+                        "y": mm(at.y as f64 + ay.min(by)),
+                        "width": mm((ax - bx).abs()),
+                        "height": mm((ay - by).abs()),
+                    })
+                };
                 let size = part.footprint.pad_size();
                 // Pin 1 of a package with numbered pins has a square pad.
                 let marked = matches!(
                     part.footprint,
-                    Footprint::Dip { .. } | Footprint::Display | Footprint::Header { .. }
+                    Footprint::Dip { .. }
+                        | Footprint::Display
+                        | Footprint::Header { .. }
+                        | Footprint::Sockets { .. }
                 );
                 let pads: Vec<Json> = (0..part.pads.len())
                     .map(|pad| {
@@ -551,21 +579,21 @@ impl Layout {
                         })
                     })
                     .collect();
-                json!({
+                let mut entry = json!({
                     "id": part.id,
                     "kind": part.kind,
                     "footprint": part.footprint.name(),
                     "x": mm(at.x as f64),
                     "y": mm(at.y as f64),
                     "rotation": 90 * at.turns as u32,
-                    "body": {
-                        "x": mm(at.x as f64 + ax.min(bx)),
-                        "y": mm(at.y as f64 + ay.min(by)),
-                        "width": mm((ax - bx).abs()),
-                        "height": mm((ay - by).abs()),
-                    },
+                    "body": outline(part.footprint.body()),
                     "pads": pads,
-                })
+                });
+                // What hangs over the end of the body, for the one that has it.
+                if let Some(antenna) = part.footprint.antenna() {
+                    entry["antenna"] = outline(antenna);
+                }
+                entry
             })
             .collect();
 
@@ -709,8 +737,12 @@ mod tests {
     }
 
     fn input(parts: Json) -> (Input, Vec<String>) {
+        input_on("half", parts)
+    }
+
+    fn input_on(board: &str, parts: Json) -> (Input, Vec<String>) {
         let project: Project =
-            serde_json::from_value(json!({ "schema_version": 1, "board": "half", "parts": parts }))
+            serde_json::from_value(json!({ "schema_version": 1, "board": board, "parts": parts }))
                 .unwrap();
         let library = Library::default();
         project.validate(&library).unwrap();
@@ -896,29 +928,39 @@ mod tests {
 
     #[test]
     fn every_kind_of_part_gets_its_footprint() {
-        let project: Project = serde_json::from_value(json!({
-            "board": "full",
-            "parts": [
-                {"id": "PI1", "kind": "raspberry_pi", "at": "G1"},
-                {"id": "CPU1", "kind": "computer", "at": "G21"},
-                {"id": "DS1", "kind": "seven_segment", "at": "G31"},
-                {"id": "U1", "kind": "chip", "chip": "74LS48", "at": "F36"},
-                {"id": "U2", "kind": "chip", "chip": "WIDE", "at": "G44"},
-                {"id": "SCR1", "kind": "screen", "at": "A56"},
-                {"id": "R1", "kind": "resistor", "a": "A59", "b": "J59"},
-                {"id": "LED1", "kind": "led", "anode": "A60", "cathode": "J60"},
-                {"id": "SW1", "kind": "button", "a": "A61", "b": "J61"},
-                {"id": "SW2", "kind": "switch", "a": "A62", "b": "J62"},
-                {"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1"},
-            ],
-            "chips": {"WIDE": {"name": "WIDE", "package": "DIP-24W", "pins": vec!["NC"; 24]}},
-        }))
-        .unwrap();
-        let library = Library::from_specs(&project.chips).unwrap();
-        project.validate(&library).unwrap();
-        let netlist = Netlist::compile(&project, &library).unwrap();
-        let (input, _) = Input::from_project(&project, &library, &netlist).unwrap();
-        let board = arrangement(&input, 0, 0).to_json(&input, &[]);
+        // One of each on a full-size board. An ESP32 is on a board of its
+        // own: it wants nineteen columns, and the others have left one.
+        let boards = [
+            json!({
+                "board": "full",
+                "parts": [
+                    {"id": "PI1", "kind": "raspberry_pi", "at": "G1"},
+                    {"id": "CPU1", "kind": "computer", "at": "G21"},
+                    {"id": "DS1", "kind": "seven_segment", "at": "G31"},
+                    {"id": "U1", "kind": "chip", "chip": "74LS48", "at": "F36"},
+                    {"id": "U2", "kind": "chip", "chip": "WIDE", "at": "G44"},
+                    {"id": "SCR1", "kind": "screen", "at": "A56"},
+                    {"id": "R1", "kind": "resistor", "a": "A59", "b": "J59"},
+                    {"id": "LED1", "kind": "led", "anode": "A60", "cathode": "J60"},
+                    {"id": "SW1", "kind": "button", "a": "A61", "b": "J61"},
+                    {"id": "SW2", "kind": "switch", "a": "A62", "b": "J62"},
+                    {"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1"},
+                ],
+                "chips": {"WIDE": {"name": "WIDE", "package": "DIP-24W", "pins": vec!["NC"; 24]}},
+            }),
+            json!({"board": "half", "parts": [{"id": "ESP1", "kind": "esp32", "at": "I3"}]}),
+        ];
+        let mut parts: Vec<Json> = Vec::new();
+        for board in boards {
+            let project: Project = serde_json::from_value(board).unwrap();
+            let library = Library::from_specs(&project.chips).unwrap();
+            project.validate(&library).unwrap();
+            let netlist = Netlist::compile(&project, &library).unwrap();
+            let (input, _) = Input::from_project(&project, &library, &netlist).unwrap();
+            let board = arrangement(&input, 0, 0).to_json(&input, &[]);
+            parts.extend(board["parts"].as_array().unwrap().iter().cloned());
+        }
+        parts.sort_by_key(|part| natural(part["id"].as_str().unwrap()));
 
         // The name of each footprint, and how far it is in millimetres from
         // pad 1 to the pad that faces it: across a package, or at the other
@@ -926,6 +968,7 @@ mod tests {
         let expected = [
             ("CPU1", "DIP-20W", 20, 15.24),
             ("DS1", "7SEG-0.56in", 10, 15.24),
+            ("ESP1", "socket-2x19-25.4mm", 38, 25.4),
             ("LED1", "LED-5mm", 2, 2.54),
             ("PI1", "header-2x20", 2, 2.54),
             ("PWR1", "terminal-2x5.08mm", 2, 5.08),
@@ -936,7 +979,6 @@ mod tests {
             ("U1", "DIP-16", 16, 7.62),
             ("U2", "DIP-24W", 24, 15.24),
         ];
-        let parts = board["parts"].as_array().unwrap();
         assert_eq!(parts.len(), expected.len());
         for (part, (id, footprint, facing, distance)) in parts.iter().zip(expected) {
             assert_eq!(part["id"], id);
@@ -955,9 +997,238 @@ mod tests {
             }
             // Where the pins of a package are numbered, a square pad says
             // which is pin 1.
-            if ["CPU1", "DS1", "SCR1", "U1", "U2"].contains(&id) {
+            if ["CPU1", "DS1", "ESP1", "SCR1", "U1", "U2"].contains(&id) {
                 assert_eq!(pads[0]["shape"], "square", "{id}");
                 assert!(pads[1..].iter().all(|pad| pad["shape"] == "round"), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_package_is_the_same_way_round_on_the_circuit_board_as_on_the_breadboard() {
+        // Of a package whose pins count round it, as a chip's do: seen from
+        // above, the way from pin 1 to pin 2 and the way from pin 1 to the
+        // last pin, which faces it. Which side of the first the second is on
+        // is the same however the package is turned, and is not the same in
+        // a mirror: a board that had it otherwise would take the part only
+        // from below.
+        let side = |one: (f64, f64), two: (f64, f64), last: (f64, f64)| {
+            let (along, across) = (
+                (two.0 - one.0, two.1 - one.1),
+                (last.0 - one.0, last.1 - one.1),
+            );
+            let cross = along.0 * across.1 - along.1 * across.0;
+            assert!(cross != 0.0, "pins 1 and 2 and the last one are in a line");
+            cross > 0.0
+        };
+        let wide = json!({"WIDE": {"name": "WIDE", "package": "DIP-8W", "pins": vec!["NC"; 8]}});
+        for part in [
+            json!({"id": "X1", "kind": "chip", "chip": "74HC00", "at": "F10"}),
+            json!({"id": "X1", "kind": "chip", "chip": "74HC00", "at": "E20"}),
+            json!({"id": "X1", "kind": "chip", "chip": "WIDE", "at": "H10"}),
+            json!({"id": "X1", "kind": "seven_segment", "at": "G10"}),
+            json!({"id": "X1", "kind": "seven_segment", "at": "D20"}),
+            json!({"id": "X1", "kind": "computer", "at": "G3"}),
+            json!({"id": "X1", "kind": "computer", "at": "C12"}),
+            json!({"id": "X1", "kind": "esp32", "at": "I3"}),
+            json!({"id": "X1", "kind": "esp32", "at": "J12"}),
+            json!({"id": "X1", "kind": "esp32", "at": "A21"}),
+            json!({"id": "X1", "kind": "esp32", "at": "B30"}),
+        ] {
+            let project: Project =
+                serde_json::from_value(json!({"parts": [part], "chips": wide})).unwrap();
+            let library = Library::from_specs(&project.chips).unwrap();
+            let netlist = Netlist::compile(&project, &library).unwrap();
+            let (input, _) = Input::from_project(&project, &library, &netlist).unwrap();
+            let last = input.parts[0].pads.len() - 1;
+
+            let placed = project.parts[0].placed(project.board, &library).unwrap();
+            let hole = |pin: usize| {
+                let (x, y) = placed.pins[pin].hole.pos(project.board);
+                (f64::from(x), f64::from(y))
+            };
+            let on_the_breadboard = side(hole(0), hole(1), hole(last));
+            // A board may turn the part any way it likes.
+            let footprint = input.parts[0].footprint;
+            let pads = footprint.pads();
+            for &turns in footprint.turns() {
+                let pad = |pad: usize| {
+                    let (x, y) = turn(pads[pad], turns);
+                    (f64::from(x), f64::from(y))
+                };
+                assert_eq!(
+                    side(pad(0), pad(1), pad(last)),
+                    on_the_breadboard,
+                    "{part}, turned {turns} times"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_supply_of_an_esp32_makes_supply_nets_on_the_circuit_board() {
+        // An LED from its 3.3 V to its ground and one from its 5 V to another
+        // of its grounds, each with a resistor, and a third on GPIO2. The
+        // wires go under the board, to the pins in row A.
+        let (input, names) = input(json!([
+            {"id": "ESP1", "kind": "esp32", "at": "I3"},
+            {"id": "R1", "kind": "resistor", "a": "J3", "b": "J23"},
+            {"id": "LED1", "kind": "led", "anode": "I23", "cathode": "J16"},
+            {"id": "R2", "kind": "resistor", "a": "J21", "b": "J25"},
+            {"id": "LED2", "kind": "led", "anode": "I25", "cathode": "I27"},
+            {"id": "W1", "kind": "wire", "from": "J27", "to": "B9"},
+            {"id": "R3", "kind": "resistor", "a": "A23", "b": "A29"},
+            {"id": "LED3", "kind": "led", "anode": "B29", "cathode": "A27"},
+            {"id": "W2", "kind": "wire", "from": "B23", "to": "B17"},
+            {"id": "W3", "kind": "wire", "from": "B27", "to": "B3"},
+        ]));
+        let mut kinds: Vec<(&str, bool)> = names
+            .iter()
+            .zip(&input.nets)
+            .map(|(name, net)| (name.trim_end_matches(char::is_numeric), net.power))
+            .collect();
+        kinds.sort();
+        // Three grounds and two supplies, each with a pin of the ESP32 and
+        // one other on it; and the nets between a resistor and its LED, and
+        // from GPIO2 to its resistor.
+        assert_eq!(
+            kinds,
+            [
+                ("GND", true),
+                ("GND", true),
+                ("GND", true),
+                ("N", false),
+                ("N", false),
+                ("N", false),
+                ("N", false),
+                ("VCC", true),
+                ("VCC", true),
+            ]
+        );
+        // On a supply net the tracks are the wide ones.
+        let layout = generate(&input);
+        let board = layout.to_json(&input, &names);
+        assert_eq!(board["stats"]["unrouted"], 0);
+        for track in board["tracks"].as_array().unwrap() {
+            let name = track["net"].as_str().unwrap();
+            let supply = name.starts_with("VCC") || name.starts_with("GND");
+            let width = if supply { POWER_TRACK_MM } else { TRACK_MM };
+            assert_eq!(track["width"], width, "{name}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_put_where_the_antenna_of_an_esp32_is() {
+        // A box as [left, top, right, bottom], in millimetres.
+        type Box = [f64; 4];
+        let outline = |part: &Json, key: &str| -> Box {
+            let [x, y, width, height] =
+                ["x", "y", "width", "height"].map(|side| part[key][side].as_f64().unwrap());
+            [x, y, x + width, y + height]
+        };
+        // Where the antenna is by Espressif's drawing, from the middles of
+        // the pads: it begins at the end of the board, 1.27 mm beyond pins 1
+        // and 38, ends 6.04 mm further out, and is 18 mm wide in the middle
+        // between the two.
+        let antenna = |esp32: &Json| -> Box {
+            let pad = |number: usize| {
+                let pad = &esp32["pads"][number - 1];
+                ["x", "y"].map(|axis| pad[axis].as_f64().unwrap())
+            };
+            let (first, last, facing) = (pad(1), pad(19), pad(38));
+            let corner = |out: f64, aside: f64| {
+                [0, 1].map(|axis| {
+                    let along = (first[axis] - last[axis]) / (18.0 * 2.54);
+                    let across = (facing[axis] - first[axis]) / 25.4;
+                    (first[axis] + facing[axis]) / 2.0 + along * out + across * aside
+                })
+            };
+            let (a, b) = (corner(1.27, -9.0), corner(1.27 + 6.04, 9.0));
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+            ]
+        };
+        let overlap = |a: Box, b: Box| {
+            let apart = 1e-6;
+            a[0] < b[2] - apart && b[0] < a[2] - apart && a[1] < b[3] - apart && b[1] < a[3] - apart
+        };
+
+        // An LED on GPIO22 and one on GPIO23, which are pins right beside the
+        // antenna, and a button on GPIO35.
+        let one = json!([
+            {"id": "ESP1", "kind": "esp32", "at": "I1"},
+            {"id": "R1", "kind": "resistor", "a": "A21", "b": "F21"},
+            {"id": "LED1", "kind": "led", "anode": "J21", "cathode": "J22"},
+            {"id": "R2", "kind": "resistor", "a": "A23", "b": "F23"},
+            {"id": "LED2", "kind": "led", "anode": "J23", "cathode": "J24"},
+            {"id": "SW1", "kind": "button", "a": "A26", "b": "J26"},
+            {"id": "W1", "kind": "wire", "from": "B3", "to": "B21"},
+            {"id": "W2", "kind": "wire", "from": "B2", "to": "B23"},
+            {"id": "W3", "kind": "wire", "from": "J6", "to": "B26"},
+            {"id": "W4", "kind": "wire", "from": "J14", "to": "I22"},
+            {"id": "W5", "kind": "wire", "from": "H22", "to": "I24"},
+            {"id": "W6", "kind": "wire", "from": "H24", "to": "I26"},
+        ]);
+        // Three ESP32s, the second joined to the first and to the third:
+        // GPIO22 to GPIO22, GPIO21 to GPIO21, ground to ground. Without the
+        // third there are two.
+        let mut three = json!([
+            {"id": "ESP1", "kind": "esp32", "at": "I1"},
+            {"id": "ESP2", "kind": "esp32", "at": "I23"},
+            {"id": "W1", "kind": "wire", "from": "B3", "to": "B25"},
+            {"id": "W2", "kind": "wire", "from": "B6", "to": "B28"},
+            {"id": "W3", "kind": "wire", "from": "J14", "to": "J36"},
+            {"id": "ESP3", "kind": "esp32", "at": "J45"},
+            {"id": "W4", "kind": "wire", "from": "C25", "to": "A47"},
+            {"id": "W5", "kind": "wire", "from": "C28", "to": "A50"},
+            {"id": "W6", "kind": "wire", "from": "H36", "to": "I58"},
+        ]);
+        let all_three = three.clone();
+        three.as_array_mut().unwrap().truncate(5);
+        for (parts, esp32s) in [(one, 1), (three, 2), (all_three, 3)] {
+            let (input, _) = input_on("full", parts);
+            for seed in 0..TRIES {
+                let board = arrangement(&input, 0, seed).to_json(&input, &[]);
+                let parts = board["parts"].as_array().unwrap();
+                let mut seen = 0;
+                for (index, esp32) in parts.iter().enumerate() {
+                    if esp32["kind"] != "esp32" {
+                        assert!(esp32.get("antenna").is_none(), "{esp32}");
+                        continue;
+                    }
+                    seen += 1;
+                    let taken = antenna(esp32);
+                    // It is given with the part, for whoever draws it.
+                    for (given, drawn) in outline(esp32, "antenna").into_iter().zip(taken) {
+                        assert!((given - drawn).abs() < 0.01, "{given} for {drawn}");
+                    }
+                    // It is on the board, as the parts are.
+                    let edge = [&board["width"], &board["height"]].map(|side| side.as_f64());
+                    let edge = [0.0, 0.0, edge[0].unwrap(), edge[1].unwrap()];
+                    assert!(taken[0] > edge[0] && taken[1] > edge[1], "{taken:?}");
+                    assert!(taken[2] < edge[2] && taken[3] < edge[3], "{taken:?}");
+                    for (other, part) in parts.iter().enumerate() {
+                        if other == index {
+                            continue;
+                        }
+                        let what = format!(
+                            "{} and the antenna of {}, seed {seed}",
+                            part["id"], esp32["id"]
+                        );
+                        assert!(!overlap(taken, outline(part, "body")), "{what}");
+                        if part["kind"] == "esp32" {
+                            assert!(!overlap(taken, antenna(part)), "{what}");
+                        }
+                        for pad in part["pads"].as_array().unwrap() {
+                            let at = ["x", "y"].map(|axis| pad[axis].as_f64().unwrap());
+                            assert!(!overlap(taken, [at[0], at[1], at[0], at[1]]), "{what}");
+                        }
+                    }
+                }
+                assert_eq!(seen, esp32s);
             }
         }
     }

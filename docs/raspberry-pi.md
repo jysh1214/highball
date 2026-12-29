@@ -23,7 +23,8 @@ says what it takes and what to try.
 highball has another computer, the [computer module](computers.md): a
 RISC-V module of its own invention, lighter, and with nothing to build
 first. What that page says of [the console](computers.md#the-console) and
-of [diagnostics](computers.md#diagnostics) goes for a Pi too.
+of [diagnostics](computers.md#diagnostics) goes for a Pi too. And it has
+another real one, an [ESP32](esp32.md), in a QEMU of its own.
 
 ## What it takes
 
@@ -45,12 +46,14 @@ is downloaded. The result is `target/qemu/bin/qemu-system-aarch64`. It is
 done once, and again when `bridge.c` or the QEMU in `third-party/` has
 changed; the same happens under `uv sync`, for the Python package.
 
-It takes a C compiler, ninja, python3, pkg-config and the headers of glib
-and pixman, and a quarter of an hour of a processor's time: a minute on a
+It takes a C compiler, ninja, python3 (3.12 or newer, with its venv module:
+`python3-venv` on Debian and Ubuntu), pkg-config and the headers of glib and
+pixman, and a quarter of an hour of a processor's time: a minute on a
 machine with many cores, several on one with few. **Where one of those is
-missing, the build says so and goes on**: everything else is built and
-works, and a Pi that should be running says in the diagnostics what is
-missing. `third-party/build-qemu.sh` builds QEMU by hand, afterwards.
+missing, `cargo build` says so and goes on** (`uv sync` goes on too, and
+shows nothing of it): everything else is built and works, and a Pi that
+should be running says in the diagnostics that it has no QEMU.
+`third-party/build-qemu.sh` builds QEMU by hand, afterwards.
 
 QEMU as it is released will not do. Its Pi has pins that only go out: no
 level gets in from outside, there are no interrupts and hardly any pulls;
@@ -134,8 +137,10 @@ other functions (a serial port, I2C, SPI, PWM) is not driven: what such a
 function would send does not reach the board.
 
 Its `status` is one of `blank` (nothing flashed), `ready` (flashed; it
-starts when time moves), `running`, `halted` (it has switched itself off)
-and `failed` (it could not be started; `message` says why).
+starts when time moves), `running`, `halted` (it has switched itself off, or
+the QEMU it ran in has gone: somebody stopped it, or it did nothing for half
+a minute and highball gave it up) and `failed` (it could not be started;
+`message` says why).
 
 ## Firmware
 
@@ -367,7 +372,9 @@ to nothing to simulate.
 - What the Pi does to its pins appears on the board at the nanosecond it
   did it.
 - What is typed arrives on the tenth of a millisecond of the Pi's clock, as
-  much at a time as its serial port has room for.
+  much at a time as its serial port has room for. A port that has taken
+  nothing for ten milliseconds is offered the rest once a millisecond, until
+  it takes something again.
 
 So software that changes a pin and then reads what the board made of it has
 to let 5 µs pass in between (as `blink.c` does after switching on a

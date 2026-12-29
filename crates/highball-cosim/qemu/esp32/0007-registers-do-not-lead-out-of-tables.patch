@@ -1,0 +1,153 @@
+What firmware writes to a register does not lead out of a table.
+
+These are places where Espressif's devices took a number that firmware had
+written, as it was, for a length or for a place in something of QEMU's own:
+
+  - RSA: how long the numbers are, in two registers. The chip keeps three
+    bits of one and four of the other, which is as much as its memory holds.
+    The device kept all 32: more than that, and what firmware had put into
+    the device's memory was copied over QEMU's stack, or QEMU ended itself
+    with a failed assertion. Now it keeps as many bits as the chip.
+  - AES: a start before a mode was ever written ran without a key schedule,
+    along the stack until QEMU was stopped. The chip begins in mode 0,
+    encryption with a key of 128 bits, and now the device does.
+  - Flash encryption: 32 bytes at a time were taken from 16 and put into 16,
+    on the stack. It does two halves of 16, and now says so.
+  - I2C: there are 16 command registers, and what follows them was taken for
+    a seventeenth. And a command that sends more bytes than were put into the
+    FIFO, or none at all, had QEMU end itself with a failed assertion. For a
+    byte that is not there the device now sends 0xee, which is what it gives
+    to firmware that reads an empty FIFO; a command for no bytes sends none.
+  - The clocks: two bits choose the source of the slow clock, and two the
+    speed of the processors. There are three of each. For the fourth value
+    the device read what lay behind its table: the slow clock stood still,
+    and the processors had another speed in every run. The manual does not
+    say what that value does. Here it is now the slow clock that the chip
+    starts with, and the highest of the speeds.
+
+--- a/hw/i2c/esp32_i2c.c
++++ b/hw/i2c/esp32_i2c.c
+@@ -72,7 +72,7 @@
+         return s->int_ena_reg;
+     case A_I2C_INT_ST:
+         return s->int_raw_reg & s->int_ena_reg;
+-    case A_I2C_CMD ... (A_I2C_CMD + ESP32_I2C_CMD_COUNT * 4):
++    case A_I2C_CMD ... (A_I2C_CMD + (ESP32_I2C_CMD_COUNT - 1) * 4):
+         return s->cmd_reg[(addr - A_I2C_CMD) / 4];
+     case A_I2C_TIMEOUT:
+         return s->timeout_reg;
+@@ -139,7 +139,7 @@
+         s->int_ena_reg = value;
+         esp32_i2c_update_irq(s);
+         break;
+-    case A_I2C_CMD ... (A_I2C_CMD + ESP32_I2C_CMD_COUNT * 4):
++    case A_I2C_CMD ... (A_I2C_CMD + (ESP32_I2C_CMD_COUNT - 1) * 4):
+         s->cmd_reg[(addr - A_I2C_CMD) / 4] = value;
+         break;
+     case A_I2C_TIMEOUT:
+@@ -172,6 +172,20 @@
+     default:
+         break;
+     }
++}
++
++/*
++ * The next byte to send. A command can ask for more than there is in the FIFO:
++ * what it gets then has no meaning, like what is read from an empty FIFO.
++ */
++static uint8_t esp32_i2c_next_tx_byte(Esp32I2CState * s)
++{
++    if (fifo8_is_empty(&s->tx_fifo)) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "esp32_i2c: send from I2C TX FIFO while it is empty\n");
++        return 0xee;
++    }
++    return fifo8_pop(&s->tx_fifo);
+ }
+ 
+ static void esp32_i2c_do_transaction(Esp32I2CState * s)
+@@ -187,9 +201,9 @@
+                 break;
+             case I2C_OPCODE_WRITE: {
+                 size_t length = FIELD_EX32(cmd, I2C_CMD, BYTE_NUM);
+-                if (!s->trans_ongoing) {
++                if (length > 0 && !s->trans_ongoing) {
+                     s->trans_ongoing = true;
+-                    uint8_t data = fifo8_pop(&s->tx_fifo);
++                    uint8_t data = esp32_i2c_next_tx_byte(s);
+                     uint8_t addr = data >> 1;
+                     uint8_t is_read = data & 0x1;
+                     if (i2c_start_transfer(s->bus, addr, is_read) != 0) {
+@@ -206,7 +220,7 @@
+                     length -= 1;
+                 }
+                 for (size_t nbytes = 0; nbytes < length; ++nbytes) {
+-                    uint8_t data = fifo8_pop(&s->tx_fifo);
++                    uint8_t data = esp32_i2c_next_tx_byte(s);
+                     i2c_send(s->bus, data);
+                 }
+                 break;
+--- a/hw/misc/esp32_aes.c
++++ b/hw/misc/esp32_aes.c
+@@ -94,6 +94,8 @@
+ {
+     Esp32AesState *s = ESP32_AES(obj);
+     s->aes_idle_reg = 0;
++    /* The mode that the chip starts with: encryption with a key of 128 bits */
++    esp32_aes_mode(s, 0);
+ }
+ 
+ static void esp32_aes_init(Object *obj)
+--- a/hw/misc/esp32_flash_enc.c
++++ b/hw/misc/esp32_flash_enc.c
+@@ -143,7 +143,7 @@
+     QCryptoCipher *cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_256, QCRYPTO_CIPHER_MODE_ECB, (const uint8_t*) tweaked_key, FLASH_ENCRYPTION_KEY_WORDS * 4, &error_abort);
+     for (size_t total_words = 0; total_words < ARRAY_SIZE(s->buffer_reg); total_words += FLASH_ENCRYPTION_DATA_WORDS) {
+         reverse_data_byte_order(s->buffer_reg + total_words, reversed_data);
+-        qcrypto_cipher_decrypt(cipher, reversed_data, encrypted_data, sizeof(s->buffer_reg), &error_abort);
++        qcrypto_cipher_decrypt(cipher, reversed_data, encrypted_data, sizeof(encrypted_data), &error_abort);
+         reverse_data_byte_order(encrypted_data, s->encrypted_buffer + total_words);
+     }
+     qcrypto_cipher_free(cipher);
+--- a/hw/misc/esp32_rsa.c
++++ b/hw/misc/esp32_rsa.c
+@@ -293,11 +293,13 @@
+             break;
+ 
+         case A_RSA_MODEXP_MODE_REG:
+-            s->rsa_modexp_mode_reg = value;
++            /* The chip keeps three bits: at most 512 bytes, a whole block */
++            s->rsa_modexp_mode_reg = value & 0x7;
+             break;
+ 
+         case A_RSA_MULT_MODE_REG:
+-            s->rsa_mult_mode_reg = value;
++            /* And four of this one */
++            s->rsa_mult_mode_reg = value & 0xf;
+             break;
+ 
+         case A_RSA_MODEXP_START_REG:
+--- a/hw/misc/esp32_rtc_cntl.c
++++ b/hw/misc/esp32_rtc_cntl.c
+@@ -164,7 +164,8 @@
+ 
+ static void esp32_rtc_update_clk(Esp32RtcCntlState* s)
+ {
+-    const uint32_t slowclk_freq[] = {150000, 32768, 8000000/256};
++    /* Two bits choose, and the chip has three: the fourth is the first again */
++    const uint32_t slowclk_freq[] = {150000, 32768, 8000000/256, 150000};
+     const uint32_t fastclk_freq[] = {s->xtal_apb_freq / 4, 8000000};
+     s->rtc_slowclk_freq = slowclk_freq[s->rtc_slowclk];
+     s->rtc_fastclk_freq = fastclk_freq[s->rtc_fastclk];
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -239,7 +239,8 @@
+     /* APB clock */
+     uint32_t apb_clk_freq, cpu_clk_freq;
+     if (s->rtc_cntl.soc_clk == ESP32_SOC_CLK_PLL) {
+-        const uint32_t cpu_clk_mul[] = {1, 2, 3};
++        /* Two bits choose, and the chip has three: the fourth is the third again */
++        const uint32_t cpu_clk_mul[] = {1, 2, 3, 3};
+         apb_clk_freq = s->rtc_cntl.pll_apb_freq;
+         cpu_clk_freq = cpu_clk_mul[s->dport.cpuperiod_sel] * apb_clk_freq;
+     } else {

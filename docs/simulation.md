@@ -44,7 +44,9 @@ where the software has switched a pull-up on. The engine decides whether it
 has power, and takes its pins away the moment it has not. A
 [Raspberry Pi](raspberry-pi.md) is the same, with pull-downs too, and with
 a supply of its own: it is always on, and its power pins are a supply to
-the board.
+the board. An [ESP32](esp32.md) is as a Pi in this, with a reset pin, `EN`,
+which the board pulls up: held low, it takes the ESP32's pins away. Its
+software can pull a pin both ways at once, which is a weak `X`.
 
 ## Time
 
@@ -62,14 +64,19 @@ creation, so the same commands always produce the same result.
 One `step` or `settle` processes at most 5,000,000 events by default. A
 circuit that needs more is almost always oscillating, so instead of hanging
 the command stops with an error (`event_budget` from `step`, `not_settled`
-from `settle`). Pass `max_events` to go further.
+from `settle`). Pass `max_events` to go further. It also says how often a
+[computer](computers.md) may be started again within 200 µs of its last
+start, since a start takes about as long as 50,000 events: once for every
+50,000 of them, which is a hundred times by default, and ten times at least,
+for all the computers on the board together.
 
 A server adds a real-time clock on top: while it runs, simulated time
 follows the wall clock at a chosen speed. See [the protocol](protocol.md#server-only-commands).
 
 A computer keeps this time too, in slices of 5 µs: see
-[Computers](computers.md#time), and for a Raspberry Pi
-[its own page](raspberry-pi.md#time).
+[Computers](computers.md#time), for a Raspberry Pi
+[its own page](raspberry-pi.md#time), and for an ESP32
+[its own](esp32.md#time).
 
 ## Diagnostics
 
@@ -86,7 +93,8 @@ A computer keeps this time too, in slices of 5 µs: see
 | `led_overcurrent` | warning | an LED is lit with no resistor in its path |
 | `unused_input` | info | inputs of an unused gate are floating |
 
-Computers and screens have [a few of their own](computers.md#diagnostics).
+Computers and screens have [a few of their own](computers.md#diagnostics),
+and an ESP32 [two more](esp32.md#diagnostics).
 
 Each one also names the parts and nets involved.
 

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "board": "half",
+  "parts": [
+    {"id": "ESP1", "kind": "esp32", "at": "I4", "firmware": {"elf": "../firmware/esp32/blink.elf"}},
+    {"id": "W1", "kind": "wire", "from": "J17", "to": "B-14", "color": "black"},
+    {"id": "W2", "kind": "wire", "from": "B10", "to": "T-8", "color": "black"},
+    {"id": "W3", "kind": "wire", "from": "E18", "to": "E24", "color": "yellow"},
+    {"id": "R1", "kind": "resistor", "a": "B24", "b": "B28", "ohms": 330},
+    {"id": "LED1", "kind": "led", "anode": "A28", "cathode": "T-23", "color": "red"},
+    {"id": "W4", "kind": "wire", "from": "D16", "to": "D26", "color": "green"},
+    {"id": "SW1", "kind": "button", "a": "E26", "b": "F26"},
+    {"id": "W5", "kind": "wire", "from": "J26", "to": "B-21", "color": "black"}
+  ]
+}

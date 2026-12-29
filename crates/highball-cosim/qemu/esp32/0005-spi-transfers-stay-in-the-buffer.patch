@@ -1,0 +1,134 @@
+A transfer stays within the SPI controller's buffer.
+
+The controller sends from 64 bytes of its own, SPI_W0 to SPI_W15, and
+receives into them. How many bytes a transfer has, firmware says in other
+registers, and they have room for 2 MB. Espressif's controller went as far as
+it was told to. What it received beyond the 64 bytes was written over the
+devices that lie behind it in QEMU's memory, and from 22 KB on over whatever
+else QEMU had there. What it sent beyond them it read there: a page program
+of 255 bytes left addresses of QEMU's own in the flash, which are others in
+every run.
+
+When the buffer is full, a real ESP32 goes on from SPI_W0 with what it
+receives (Technical Reference Manual, version 5.9, section 20.3.4). With this
+patch so does this one, and in the same way with what it sends, of which the
+manual says nothing. The two length registers keep the 24 bits that they have
+in the chip, so that 2 MB is the most there is.
+
+An address phase can have 64 bits. The chip takes the first 32 from SPI_ADDR
+and the rest from SPI_SLV_WR_STATUS (registers 20.2 and 20.13). This controller
+has no such register: for the rest it sends zeros, where it read them from
+behind the address, or shifted the address by a negative number.
+
+The two comparisons in the same function, which are to say whether a byte is
+one of those to send and one of those to keep, took the byte's value for its
+place. Firmware that sends and receives at once could see it: of what came
+back, a byte was kept only if the one sent in its stead was less than the
+number of bytes. SPI.transfer(0xA5) in an Arduino sketch returned 0xA5 with
+nothing on the bus to say so. Now it returns what the bus has: 0.
+
+--- a/hw/ssi/esp32_spi.c
++++ b/hw/ssi/esp32_spi.c
+@@ -42,6 +42,9 @@
+ 
+ #define ESP32_SPI_REG_SIZE    0x1000
+ 
++/* The bits that SPI_MOSI_DLEN and SPI_MISO_DLEN have for a length */
++#define ESP32_SPI_DLEN_MASK    0xffffff
++
+ /*
+  * What a quad I/O read sends between its command and its data: 24 bits of
+  * address, 8 of mode, and 4 dummy cycles on four lines. The one with a 32-bit
+@@ -136,10 +139,10 @@
+         s->user2_reg = value;
+         break;
+     case A_SPI_MOSI_DLEN:
+-        s->mosi_dlen_reg = value;
++        s->mosi_dlen_reg = value & ESP32_SPI_DLEN_MASK;
+         break;
+     case A_SPI_MISO_DLEN:
+-        s->miso_dlen_reg = value;
++        s->miso_dlen_reg = value & ESP32_SPI_DLEN_MASK;
+         break;
+     case A_SPI_PIN:
+         s->pin_reg = value;
+@@ -154,25 +157,27 @@
+     int cmd_bytes;
+     uint32_t cmd;
+     int addr_bytes;
+-    uint32_t addr;
++    uint64_t addr;
+     int dummy_bytes;
+     int data_tx_bytes;
+     int data_rx_bytes;
+     uint32_t* data;
+ } Esp32SpiTransaction;
+ 
++/*
++ * A data phase can be longer than the 64 bytes that SPI_W0 to SPI_W15 hold.
++ * What is over goes on from SPI_W0 again: the manual says so of what the chip
++ * receives, and here it is the same for what it sends. (The other phases are
++ * never longer than what they are sent from.)
++ */
+ static void esp32_spi_txrx_buffer(Esp32SpiState *s, void *buf, int tx_bytes, int rx_bytes)
+ {
+     int bytes = MAX(tx_bytes, rx_bytes);
+-    uint8_t *c_buf = (uint8_t*) buf;
+     for (int i = 0; i < bytes; ++i) {
+-        uint8_t byte = 0;
+-        if (byte < tx_bytes) {
+-            memcpy(&byte, c_buf + i, 1);
+-        }
+-        uint32_t res = ssi_transfer(s->spi, byte);
+-        if (byte < rx_bytes) {
+-            memcpy(c_buf + i, &res, 1);
++        uint8_t *at = (uint8_t*) buf + i % sizeof(s->data_reg);
++        uint32_t res = ssi_transfer(s->spi, i < tx_bytes ? *at : 0);
++        if (i < rx_bytes) {
++            *at = res;
+         }
+     }
+ }
+@@ -200,6 +205,17 @@
+ static inline int bitlen_to_bytes(uint32_t val)
+ {
+     return (val + 1 + 7) / 8; /* bitlen registers hold number of bits, minus one */
++}
++
++/*
++ * The address phase of a flash command, the byte that is sent first at the low
++ * end. It ends with the low end of SPI_ADDR. The phase can have 64 bits: then
++ * SPI_ADDR has the first 32 of them, and SPI_SLV_WR_STATUS the rest. This
++ * controller does not have that register, and sends zeros.
++ */
++static inline uint32_t esp32_spi_flash_addr(Esp32SpiState *s, int addr_bytes)
++{
++    return bswap32(s->addr_reg) >> (32 - MIN(addr_bytes, 4) * 8);
+ }
+ 
+ /*
+@@ -245,7 +261,7 @@
+     case R_SPI_CMD_READ_MASK:
+         t.cmd = CMD_READ;
+         t.addr_bytes = bitlen_to_bytes(FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN));
+-        t.addr = bswap32(s->addr_reg) >> (32 - t.addr_bytes * 8);
++        t.addr = esp32_spi_flash_addr(s, t.addr_bytes);
+         t.data = &s->data_reg[0];
+         t.data_rx_bytes = bitlen_to_bytes(s->miso_dlen_reg);
+         break;
+@@ -289,13 +305,13 @@
+     case R_SPI_CMD_SE_MASK:
+         t.cmd = CMD_SE;
+         t.addr_bytes = bitlen_to_bytes(FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN));
+-        t.addr = bswap32(s->addr_reg) >> (32 - t.addr_bytes * 8);
++        t.addr = esp32_spi_flash_addr(s, t.addr_bytes);
+         break;
+ 
+     case R_SPI_CMD_BE_MASK:
+         t.cmd = CMD_BE;
+         t.addr_bytes = bitlen_to_bytes(FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN));
+-        t.addr = bswap32(s->addr_reg) >> (32 - t.addr_bytes * 8);
++        t.addr = esp32_spi_flash_addr(s, t.addr_bytes);
+         break;
+ 
+     case R_SPI_CMD_CE_MASK:

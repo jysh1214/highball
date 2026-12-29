@@ -55,7 +55,12 @@ export class PcbView {
     // What the pointer finds of a track. Under the pads and the parts, so
     // that a button over a track is still a button.
     const gHits = el("g", { class: "layer-hits" });
-    svg.append(gBoard, gBottom, gTop, gHits, gPads, this.gParts, gRats);
+    // What the pointer finds of a part that can be pressed (style.css says
+    // which those are). The outline of a part is drawn over its pads and
+    // would keep the pointer from them: so it is here once more, unseen and
+    // under the pads.
+    this.gAreas = el("g", { class: "layer-hits" });
+    svg.append(gBoard, gBottom, gTop, gHits, this.gAreas, gPads, this.gParts, gRats);
 
     // Tracks: one path per net and layer, so that a net is one shape to
     // style, however many pieces it is in.
@@ -110,25 +115,36 @@ export class PcbView {
   /**
    * Redraw what depends on the circuit's state.
    * @param {any} state
+   * @param {Record<string, any>} [shapes] the library's entries for the parts that are not chips
    */
-  update(state) {
+  update(state, shapes = {}) {
     if (!this.layout) return;
     const live = new Map(state.parts.map((part) => [part.id, part]));
     const nodes = [];
+    const areas = [];
     for (const placed of this.layout.parts) {
       const part = live.get(placed.id);
       // The layout is a moment behind the state right after an edit.
       if (!part || part.kind !== placed.kind) continue;
-      const node = this.drawPart(placed, part);
+      const node = this.drawPart(placed, part, shapes);
       node.dataset.part = placed.id;
       node.classList.add("pcb-part", `kind-${placed.kind}`);
       nodes.push(node);
+      const outline = node.querySelector(".silk-body");
+      if (outline) {
+        const area = /** @type {SVGElement} */ (outline.cloneNode());
+        area.setAttribute("class", `pcb-area kind-${placed.kind}`);
+        area.dataset.area = placed.id;
+        area.append(node.querySelector("title").cloneNode(true));
+        areas.push(area);
+      }
       for (const pin of part.pins ?? []) {
         const drill = this.drills.get(`${placed.id}.${pin.n}`);
         if (drill) drill.setAttribute("class", `pcb-drill lv-${pin.level.toLowerCase()}`);
       }
     }
     this.gParts.replaceChildren(...nodes);
+    this.gAreas.replaceChildren(...areas);
   }
 
   /**
@@ -136,8 +152,9 @@ export class PcbView {
    * alive (a lit LED, a button's cap, a digit).
    * @param {any} placed the part as the layout has it
    * @param {any} part the part as the state has it
+   * @param {Record<string, any>} shapes the library's entries for the parts that are not chips
    */
-  drawPart(placed, part) {
+  drawPart(placed, part, shapes) {
     const body = {
       x: px(placed.body.x), y: px(placed.body.y),
       width: scaled(placed.body.width), height: scaled(placed.body.height),
@@ -194,6 +211,34 @@ export class PcbView {
           el("text", { class: "silk-text small", ...name }, `${placed.id}  Raspberry Pi 4`),
           el("title", {}, `${placed.id}: Raspberry Pi 4, ${part.state?.status ?? "ready"} (${placed.footprint}). Double-click for the console`),
         );
+        break;
+      }
+      case "esp32": {
+        // The two rows of sockets that an ESP32's board plugs into, inside
+        // the outline of that board. Which way round it goes is printed at
+        // the ends: the antenna is at the end where pad 1 is.
+        const name = shapes.esp32?.title ?? "ESP32";
+        const upright = body.height > body.width;
+        const first = at(placed.pads.find((pad) => pad.n === 1) ?? placed.pads[0]);
+        const towards = (upright ? first.y < centre.y : first.x < centre.x) ? -1 : 1;
+        const reach = (upright ? body.height : body.width) / 2 - 0.7 * P;
+        const end = (side, text) => {
+          const [x, y] = upright ? [centre.x, centre.y + side * towards * reach] : [centre.x + side * towards * reach, centre.y];
+          return el("text", { class: "silk-text small", x, y, transform: upright ? null : `rotate(-90 ${x} ${y})` }, text);
+        };
+        g.append(
+          el("rect", { class: "silk silk-body", ...body, rx: 2 }),
+          label(name, "silk-text chip-name", -0.26 * P),
+          label(placed.id, "silk-text small", 0.3 * P),
+          end(1, "antenna"),
+          end(-1, "USB"),
+          el("title", {}, `${placed.id}: ${name}, ${part.state?.status ?? "blank"} (${placed.footprint}). Double-click for the console`),
+        );
+        // The antenna itself hangs over that end, and nothing is put under it.
+        if (placed.antenna) {
+          const { x, y, width, height } = placed.antenna;
+          g.append(el("rect", { class: "silk pcb-antenna", x: px(x), y: px(y), width: scaled(width), height: scaled(height), rx: 1 }));
+        }
         break;
       }
       case "screen": {
@@ -308,13 +353,33 @@ export class PcbView {
   }
 
   /**
-   * The net under the pointer, if any.
-   * @param {Event} event
+   * The pad or the track under the pointer, if any. The outline of a part
+   * that can be pressed lies over the tracks that run under it, and hides
+   * none of them from this.
+   * @param {{clientX: number, clientY: number}} event
+   * @returns {SVGElement | null}
+   */
+  copperAt(event) {
+    for (const node of document.elementsFromPoint(event.clientX, event.clientY)) {
+      const copper = /** @type {SVGElement | null} */ (node.closest("#pcb [data-pad], #pcb [data-net]"));
+      if (copper) return copper;
+    }
+    return null;
+  }
+
+  /**
+   * The id of the part that a press there would be on, if any. A pad answers
+   * the pointer for itself, but one inside the outline of a part that can be
+   * pressed is a place on that part all the same.
+   * @param {{clientX: number, clientY: number}} event
    * @returns {string | null}
    */
-  netAt(event) {
-    const node = /** @type {Element} */ (event.target).closest?.("[data-net]");
-    return node ? /** @type {SVGElement} */ (node).dataset.net ?? null : null;
+  partAt(event) {
+    for (const node of document.elementsFromPoint(event.clientX, event.clientY)) {
+      const part = /** @type {SVGElement | null} */ (node.closest("#pcb [data-part], #pcb [data-area]"));
+      if (part) return part.dataset.part ?? part.dataset.area ?? null;
+    }
+    return null;
   }
 
   /** Mark the copper of one net (or clear the marks with `null`). */

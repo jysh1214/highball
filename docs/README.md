@@ -6,6 +6,7 @@
 | [The circuit board](pcb.md) | The PCB view: a board laid out automatically from the circuit |
 | [Computers](computers.md) | A RISC-V computer on the board: firmware, Linux, the screen and the console |
 | [A Raspberry Pi](raspberry-pi.md) | A Raspberry Pi 4 on the board, in QEMU: programs, Linux, Raspberry Pi OS |
+| [An ESP32](esp32.md) | An ESP32-DevKitC on the board, in Espressif's QEMU: programs, MicroPython, ESP-IDF, Arduino |
 | [Python API](python.md) | Scripting a board, in-process or attached to a running server |
 | [How the simulation works](simulation.md) | Levels and strengths, time, diagnostics, what is not modelled |
 | [Command protocol](protocol.md) | The JSON commands that every client sends |
@@ -39,12 +40,17 @@
   model of the board inside: it runs a Pi's own software, Raspberry Pi OS
   included, and a Python program on it that waits for a button waits for
   the one on the breadboard.
+- **A real ESP32.** An ESP32-DevKitC at its real width, with its wires
+  under it and Espressif's QEMU inside: it runs MicroPython as it is
+  downloaded, what ESP-IDF builds and Arduino sketches, on both of its
+  processors, and every run is the same to the nanosecond.
 
 ## Not there yet
 
 - Analog behaviour of any kind.
 - Buses (a serial port, SPI, I2C) between a computer and other parts, on a
-  Raspberry Pi as well.
+  Raspberry Pi and an ESP32 as well; and of an ESP32, its analog pins, PWM
+  and its radio.
 - Memories (RAM, ROM): a chip spec can hold a few dozen bits, not an array.
 - LEDs and diodes that conduct: two LEDs in series, or diode logic.
 - More than one board; a schematic view.

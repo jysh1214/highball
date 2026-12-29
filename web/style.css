@@ -117,18 +117,25 @@ body[data-layout="console"] #stage,
 body[data-layout="console"] #inspector { display: none; }
 body[data-layout="console"] .views, body[data-layout="console"] .modes { opacity: 0.45; pointer-events: none; }
 
+/* One line, in a window of any width and whatever it has to say: a second
+   one would take its room from the board, which would then move under the
+   pointer. Where there is not room for both, what is said of the pointer (or
+   why a part cannot go where it is) is said whole, and the hint is cut short. */
 #statusbar {
   display: flex;
-  justify-content: space-between;
   gap: 20px;
+  min-width: 0; /* or the page would be as wide as the line is long */
   padding: 4px 12px;
   background: var(--panel);
   border-top: 1px solid var(--line);
   color: var(--muted);
   font-size: 12px;
+  white-space: nowrap;
 }
-#hover { white-space: nowrap; font-variant-numeric: tabular-nums; }
-#hover.error { color: var(--high); white-space: normal; text-align: right; }
+#hint, #hover { overflow: hidden; text-overflow: ellipsis; }
+#hint { flex: 1 1 0; }
+#hover { font-variant-numeric: tabular-nums; }
+#hover.error { color: var(--high); }
 
 /* ---------------------------------------------------------------- palette */
 
@@ -324,6 +331,11 @@ body[data-view="pcb"] #palette { opacity: 0.45; pointer-events: none; }
 .ghost-body { fill: currentColor; fill-opacity: 0.18; stroke: currentColor; stroke-width: 2; stroke-dasharray: 6 3; }
 .ghost-line { stroke: currentColor; stroke-width: 4; stroke-linecap: round; opacity: 0.7; }
 .ghost-pin { fill: currentColor; fill-opacity: 0.55; }
+/* The holes that a board would stand over and leave to wires. */
+.ghost-open { fill: none; stroke: currentColor; stroke-width: 1.2; opacity: 0.75; }
+/* The antenna of an ESP32 hangs over holes, as its board does: a press there
+   is for what is under it. */
+#board .esp32-overhang { pointer-events: none; }
 
 /* ---------------------------------------------------------------- modes */
 
@@ -347,13 +359,25 @@ body[data-view="pcb"] #palette { opacity: 0.45; pointer-events: none; }
 #board[data-mode="wire"] .part.kind-screen .screen-panel,
 #board[data-mode="interact"] .part.kind-screen .screen-panel { pointer-events: auto; cursor: pointer; }
 /* And a computer to be double-clicked: in every mode a press on it is a
-   press on it, not on a hole underneath. */
+   press on it, not on a hole underneath. (In Interact mode that is so of an
+   ESP32 but for the holes that show through its board, and its two buttons:
+   app.js tells those from where the press is.) */
 #board[data-mode="wire"] .part.kind-computer,
 #board[data-mode="interact"] .part.kind-computer,
 #board[data-mode="wire"] .part.kind-raspberry_pi,
-#board[data-mode="interact"] .part.kind-raspberry_pi { pointer-events: auto; }
+#board[data-mode="interact"] .part.kind-raspberry_pi,
+#board[data-mode="interact"] .part.kind-esp32 { pointer-events: auto; }
 #board[data-mode="interact"] .part.kind-computer,
-#board[data-mode="interact"] .part.kind-raspberry_pi { cursor: pointer; }
+#board[data-mode="interact"] .part.kind-raspberry_pi,
+#board[data-mode="interact"] .part.kind-esp32 { cursor: pointer; }
+/* Not so an ESP32 in Wire mode: the holes under its board are there to be
+   clicked, and the wires under it to be picked up, so a press goes through
+   it (a double click is told from where the presses were). It steps back as
+   far as any part, but for its pins and what is printed beside them: those
+   names are what a wire is run by. */
+#board[data-mode="wire"] .part.kind-esp32 { opacity: 1; }
+#board[data-mode="wire"] .part.kind-esp32 > :not(.computer-pin, .esp32-pin-name) { opacity: 0.4; }
+#board[data-mode="wire"] .esp32-board { fill-opacity: 0.25; }
 #board .screen-panel:hover .screen-frame { stroke: var(--accent); stroke-width: 2; }
 
 /* Interact mode: the circuit is live; nothing can be moved. */
@@ -371,9 +395,14 @@ body[data-view="pcb"] #palette { opacity: 0.45; pointer-events: none; }
 /* The board is laid out by the server and cannot be edited here, but the
    circuit on it is live. */
 #pcb .pcb-hit { stroke: transparent; stroke-width: 9; pointer-events: stroke; }
-#pcb .layer-parts { pointer-events: none; }
-#pcb .pcb-part.kind-button, #pcb .pcb-part.kind-switch,
-#pcb .pcb-part.kind-screen, #pcb .pcb-part.kind-computer, #pcb .pcb-part.kind-raspberry_pi { pointer-events: auto; cursor: pointer; }
+#pcb .pcb-area { fill: transparent; }
+/* The parts that can be pressed. Their outlines let the pointer through to
+   the pads, and to an area of the same shape under the pads. */
+#pcb .layer-parts, #pcb .pcb-area { pointer-events: none; }
+#pcb .kind-button, #pcb .kind-switch, #pcb .kind-screen,
+#pcb .kind-computer, #pcb .kind-raspberry_pi, #pcb .kind-esp32 { pointer-events: auto; }
+#pcb .silk-body { pointer-events: none; }
+#pcb.on-part { cursor: pointer; }
 #pcb .pcb-track.same-net { stroke: #ffd43b; }
 #pcb .pcb-pad.same-net { fill: #ffd43b; }
 /* A pad is found through its hole, too. */

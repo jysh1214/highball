@@ -9,8 +9,15 @@
 //! A footprint is described unturned, with pad 1 at the origin where that is
 //! the convention; a placement turns it in quarter turns.
 
+use crate::board::Antenna;
+
 /// One grid cell, in millimetres (0.05").
 pub const CELL_MM: f64 = 1.27;
+
+/// Hundredths of a millimetre, in cells.
+fn cells(hundredths: u32) -> f64 {
+    f64::from(hundredths) / 100.0 / CELL_MM
+}
 
 /// A rectangle on the grid, by its edges (`x1 > x0`, `y1 > y0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +131,16 @@ pub enum Footprint {
     /// A header of two rows, `pins` in all, 0.1" apart either way. Pins
     /// count across the rows: 1 and 2 face each other.
     Header2 { pins: usize },
+    /// Two rows of sockets for a board to be plugged into, `pins` in all
+    /// and the rows `width` tenths of an inch apart. The pins count as a
+    /// DIP's do: down the left row and back up the right one. The outline
+    /// is the board's, which reaches 0.05" beyond its pins on every side;
+    /// its antenna hangs over the end where pin 1 is.
+    Sockets {
+        pins: usize,
+        width: u8,
+        antenna: Antenna,
+    },
 }
 
 impl Footprint {
@@ -138,13 +155,18 @@ impl Footprint {
             Footprint::Terminal => "terminal-2x5.08mm".to_string(),
             Footprint::Header { pins } => format!("header-1x{pins}"),
             Footprint::Header2 { pins } => format!("header-2x{}", pins / 2),
+            // With how far apart the two rows are: 25.4 mm for 1.0".
+            Footprint::Sockets { pins, width, .. } => {
+                let apart = f64::from(254 * u32::from(*width)) / 100.0;
+                format!("socket-2x{}-{apart}mm", pins / 2)
+            }
         }
     }
 
     /// Pad positions, pad 1 first.
     pub fn pads(&self) -> Vec<(i32, i32)> {
         match *self {
-            Footprint::Dip { pins, width } => {
+            Footprint::Dip { pins, width } | Footprint::Sockets { pins, width, .. } => {
                 let per_side = (pins / 2) as i32;
                 let across = 2 * width as i32;
                 let left = (0..per_side).map(|i| (0, 2 * i));
@@ -187,6 +209,15 @@ impl Footprint {
             Footprint::Terminal => Rect::new(-3, -4, 7, 4),
             Footprint::Header { pins } => Rect::new(-1, -1, 2 * pins as i32 - 1, 1),
             Footprint::Header2 { pins } => Rect::new(-1, -1, pins as i32 - 1, 3),
+            // The board, and as much beyond it as the antenna takes.
+            Footprint::Sockets {
+                pins,
+                width,
+                antenna,
+            } => {
+                let beyond = cells(antenna.reach).ceil() as i32;
+                Rect::new(-1, -1 - beyond, 2 * width as i32 + 1, pins as i32 - 1)
+            }
         }
     }
 
@@ -206,7 +237,26 @@ impl Footprint {
             Footprint::Terminal => [-2.0, -3.0, 6.0, 3.0],
             Footprint::Header { pins } => [-1.0, -1.0, 2.0 * pins as f64 - 1.0, 1.0],
             Footprint::Header2 { pins } => [-1.0, -1.0, pins as f64 - 1.0, 3.0],
+            Footprint::Sockets { pins, width, .. } => {
+                [-1.0, -1.0, 2.0 * width as f64 + 1.0, pins as f64 - 1.0]
+            }
         }
+    }
+
+    /// The outline of the antenna that hangs over the end of the body, in
+    /// the same way, for a part that has one.
+    pub fn antenna(&self) -> Option<[f64; 4]> {
+        let Footprint::Sockets { width, antenna, .. } = *self else {
+            return None;
+        };
+        let [_, end, ..] = self.body();
+        let (middle, half) = (width as f64, cells(antenna.width) / 2.0);
+        Some([
+            middle - half,
+            end - cells(antenna.reach),
+            middle + half,
+            end,
+        ])
     }
 
     /// The quarter turns the part may be placed at. A display has to stay
@@ -223,7 +273,18 @@ impl Footprint {
 mod tests {
     use super::*;
 
-    const ALL: [Footprint; 10] = [
+    /// What an ESP32-DevKitC V4 plugs into: nineteen pins a row, the rows
+    /// 1.0" apart, and an antenna 18 mm wide that hangs 6.04 mm over the end.
+    const ESP32: Footprint = Footprint::Sockets {
+        pins: 38,
+        width: 10,
+        antenna: Antenna {
+            reach: 604,
+            width: 1800,
+        },
+    };
+
+    const ALL: [Footprint; 11] = [
         Footprint::Dip { pins: 8, width: 3 },
         Footprint::Dip { pins: 14, width: 3 },
         Footprint::Dip { pins: 28, width: 6 },
@@ -234,6 +295,7 @@ mod tests {
         Footprint::Terminal,
         Footprint::Header { pins: 3 },
         Footprint::Header2 { pins: 40 },
+        ESP32,
     ];
 
     #[test]
@@ -276,16 +338,85 @@ mod tests {
     }
 
     #[test]
+    fn sockets_for_a_board_count_as_a_dip_does_and_are_outlined_as_the_board_is() {
+        let sockets = ESP32;
+        assert_eq!(sockets.name(), "socket-2x19-25.4mm");
+        let pads = sockets.pads();
+        let dip = Footprint::Dip {
+            pins: 38,
+            width: 10,
+        };
+        assert_eq!(pads, dip.pads());
+        assert_eq!(
+            [pads[0], pads[1], pads[18], pads[19], pads[37]],
+            [(0, 0), (0, 2), (0, 36), (20, 36), (20, 0)]
+        );
+        // The rows are 25.4 mm apart and the pins 2.54 mm; the board is
+        // 27.94 mm by 48.26 mm, as Espressif draws it.
+        let mm = |cells: f64| (cells * CELL_MM * 100.0).round() / 100.0;
+        assert_eq!(mm(f64::from(pads[37].0 - pads[0].0)), 25.4);
+        assert_eq!(mm(f64::from(pads[1].1 - pads[0].1)), 2.54);
+        let [x0, y0, x1, y1] = sockets.body();
+        assert_eq!((mm(x1 - x0), mm(y1 - y0)), (27.94, 48.26));
+        // Its antenna begins where the board ends, on the side of pads 1 and
+        // 38, and is in the middle between the rows.
+        let [ax0, ay0, ax1, ay1] = sockets.antenna().unwrap();
+        assert_eq!((mm(ax1 - ax0), mm(ay1 - ay0)), (18.0, 6.04));
+        assert_eq!((ay1, mm(ax0 - x0)), (y0, mm(x1 - ax1)));
+        // Nothing else has room where the board is, nor where the antenna is:
+        // that ends 5.76 cells above pad 1, in the sixth one.
+        assert_eq!(sockets.courtyard(), Rect::new(-1, -6, 21, 37));
+        // A name is true of the distance it gives.
+        let name = |width| {
+            let antenna = Antenna { reach: 0, width: 0 };
+            let pins = 8;
+            Footprint::Sockets {
+                pins,
+                width,
+                antenna,
+            }
+            .name()
+        };
+        assert_eq!(name(6), "socket-2x4-15.24mm");
+        assert_eq!(name(9), "socket-2x4-22.86mm");
+    }
+
+    #[test]
+    fn an_antenna_takes_the_room_that_it_reaches_into_and_only_a_board_has_one() {
+        // How many cells of 1.27 mm the courtyard goes beyond the board.
+        let beyond = |reach| {
+            let sockets = Footprint::Sockets {
+                pins: 38,
+                width: 10,
+                antenna: Antenna { reach, width: 1800 },
+            };
+            let [_, end, ..] = sockets.body();
+            end as i32 - sockets.courtyard().y0
+        };
+        assert_eq!(
+            [0, 1, 126, 128, 507, 509, 634, 636].map(beyond),
+            [0, 1, 1, 2, 4, 5, 5, 6]
+        );
+        for footprint in ALL {
+            assert_eq!(footprint.antenna().is_some(), footprint == ESP32);
+        }
+    }
+
+    #[test]
     fn outline_and_courtyard_are_centred_on_the_pads() {
         // These parts are all symmetrical: as much of the case, and as much
         // of the room it needs, is beyond the last pin as beyond the first.
+        // But for an antenna: that takes room at one end only.
         for footprint in ALL {
             let pads = footprint.pads();
             let twice_the_middle = |along: fn(&(i32, i32)) -> i32| {
                 pads.iter().map(along).min().unwrap() + pads.iter().map(along).max().unwrap()
             };
             let middle = (twice_the_middle(|pad| pad.0), twice_the_middle(|pad| pad.1));
-            let yard = footprint.courtyard();
+            let mut yard = footprint.courtyard();
+            if let Some([_, tip, _, end]) = footprint.antenna() {
+                yard.y0 += (end - tip).ceil() as i32;
+            }
             assert_eq!(
                 (yard.x0 + yard.x1, yard.y0 + yard.y1),
                 middle,
@@ -320,11 +451,15 @@ mod tests {
                         "{footprint:?} turned {turns}: pad {pad:?} outside {yard:?}"
                     );
                 }
-                let [x0, y0, x1, y1] = footprint.body();
-                let (ax, ay) = turn_f((x0, y0), turns);
-                let (bx, by) = turn_f((x1, y1), turns);
-                assert!(ax.min(bx) >= yard.x0 as f64 && ax.max(bx) <= yard.x1 as f64);
-                assert!(ay.min(by) >= yard.y0 as f64 && ay.max(by) <= yard.y1 as f64);
+                for [x0, y0, x1, y1] in [Some(footprint.body()), footprint.antenna()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let (ax, ay) = turn_f((x0, y0), turns);
+                    let (bx, by) = turn_f((x1, y1), turns);
+                    assert!(ax.min(bx) >= yard.x0 as f64 && ax.max(bx) <= yard.x1 as f64);
+                    assert!(ay.min(by) >= yard.y0 as f64 && ay.max(by) <= yard.y1 as f64);
+                }
             }
         }
     }

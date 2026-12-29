@@ -6,8 +6,10 @@ with (through the same HTTP API an agent would use), or how the page restyled
 itself. Skipped when Firefox is not installed.
 """
 
+import itertools
 import json
 import pathlib
+import re
 import shutil
 import struct
 import time
@@ -155,6 +157,96 @@ def test_hovering_a_hole_shows_its_net(page):
     assert page.browser.js("return document.querySelector('#hover').textContent;") == "F12 · U1.1Y · net N9 · 1"
 
 
+def test_what_the_pointer_rests_on_is_marked_and_said_as_the_circuit_now_is(page):
+    browser = page.browser
+    said = "document.querySelector('#hover').textContent"
+    marked = "document.querySelectorAll('{} .same-net').length"
+
+    def flip(closed: bool) -> None:
+        """Both switches, by a script: closed, they take the gate's output to 0."""
+        page.session.set_switch("SW1", closed)
+        page.session.set_switch("SW2", closed)
+
+    # The strip of the gate's output. The pointer comes there once, and
+    # rests while the circuit goes on.
+    page.mode("wire")
+    browser.move(*page.hole("G12"))
+    page.wait(f"{said} === 'G12 · net N9 · 1'")
+    assert page.count("#board .same-net") == 5
+    flip(True)
+    page.wait(f"{said} === 'G12 · net N9 · 0'")
+    assert page.count("#board .same-net") == 5
+    # The net gets another strip, and loses it again.
+    page.session.wire("I12", "A3")
+    page.wait(f"{marked.format('#board')} === 10")
+    page.session.undo()
+    page.wait(f"{marked.format('#board')} === 5")
+    # The mode is another by a key: what is marked is what that mode marks.
+    browser.keys("c")
+    page.wait("document.querySelector('#board').dataset.mode === 'component'")
+    assert [browser.js(f"return {said};"), page.count("#board .same-net")] == ["G12 · net N9 · 0", 0]
+    browser.keys("i")
+    page.wait(f"{marked.format('#board')} === 5")
+    flip(False)
+    page.wait(f"{said} === 'G12 · net N9 · 1'")
+    assert page.count("#board .same-net") == 5
+    # The board goes out of sight behind the console and comes back, by keys.
+    # Meanwhile the pointer has moved on, and is where another hole will be.
+    look = f"return [{said}, {marked.format('#board')}];"
+    other = page.hole("C10")
+    browser.keys("3")
+    page.wait(f"document.body.dataset.layout === 'console' && {said} === ''")
+    browser.move(*other)
+    browser.keys("1")
+    page.wait(f"{said} === 'C10 · net VCC · 1 (supply)' && {marked.format('#board')} === 55")
+    # Out of the window, and off the board, it is on nothing, whatever
+    # happens there.
+    browser.js("document.documentElement.dispatchEvent(new PointerEvent('pointerleave'));")
+    assert browser.js(look) == ["", 0]
+    browser.move(*page.hole("G12"))
+    page.wait(f"{marked.format('#board')} === 5")
+    browser.move(*page.centre("#status"))
+    page.wait(f"{said} === '' && {marked.format('#board')} === 0")
+    flip(True)
+    page.wait("document.querySelector(\"#board [data-part='LED1'] .led-dome.off\")")
+    assert browser.js(look) == ["", 0]
+    flip(False)
+    page.wait("!document.querySelector(\"#board [data-part='LED1'] .led-dome.off\")")
+
+    # The same on the circuit board, for a pad, and also if the view comes to
+    # be under a pointer that rests.
+    browser.keys("p")
+    page.wait("document.querySelector(\"#pcb [data-pad='U1.3']\")")
+    browser.move(*page.centre("#pcb [data-pad='U1.3']"))
+    page.wait(f"{said}.startsWith('U1.3 · net N9 · 1 · ')")
+    marks = page.count("#pcb .same-net")
+    browser.keys("b")
+    page.wait(f"!{said}.startsWith('U1.3')")
+    browser.keys("p")
+    page.wait(f"{said}.startsWith('U1.3 · net N9 · 1 · ') && {marked.format('#pcb')} === {marks}")
+    flip(True)
+    page.wait(f"{said}.startsWith('U1.3 · net N9 · 0 · ')")
+    assert page.count("#pcb .same-net") == marks > 2
+    # With another part the board is laid out afresh, and there is other
+    # copper under the pointer. It is told as if the pointer had come there
+    # just now, which it then does.
+    look = f"return [{said}, {marked.format('#pcb')}];"
+    spot = page.centre("#pcb [data-pad='U1.3']")
+    page.session.place("led", anode="A1", cathode="A2")
+    page.wait("highball.pcb.stats.parts === 9 && document.querySelectorAll('#pcb .pcb-part').length === 9")
+    at_rest = browser.js(look)
+    browser.move(*page.centre("#status"))
+    page.wait(f"{said} === '' && {marked.format('#pcb')} === 0")
+    # (Away from the board nothing is marked, whatever happens on it.)
+    flip(False)
+    time.sleep(0.3)
+    assert browser.js(look) == ["", 0]
+    flip(True)
+    page.wait("document.querySelector(\"#pcb [data-part='LED1'] .led-dome.off\")")
+    browser.move(*spot)
+    assert browser.js(look) == at_rest
+
+
 def test_placing_parts_from_the_palette(page):
     page.click("[data-kind='resistor']")
     assert page.count(".palette-item.active") == 1
@@ -237,6 +329,87 @@ def test_dragging_moves_parts(page):
     assert page.part("R3")["b"] == "H20" and page.part("LED1")["anode"] == "I20"
 
 
+def test_a_lead_let_go_where_there_is_no_hole_leaves_its_part_as_it_was(page):
+    browser = page.browser
+    page.session.wire("A20", "A24", "blue")
+    page.session.place("resistor", a="D20", b="D24")
+    page.wait("document.querySelector(\"[data-part='R4']\")")
+    pitch = page.hole("A2")[0] - page.hole("A1")[0]
+    ghost = "document.querySelector('.ghost')"
+
+    # All over the breadboard the nearest hole is taken, though it be a
+    # little way off: in the middle of the channel, at the edges, and just
+    # over them.
+    page.mode("wire")
+    for hole, dx, dy in (
+        ("E26", 0, 1.4), ("F26", 0, -1.4), ("D30", 1.4, 0), ("J30", 1.8, 0), ("D1", -1.8, 0),
+        ("J26", 0, 0.9), ("T+20", 0, -1.9), ("B-20", 0, 1.9), ("A24", 0, -0.9),
+    ):
+        x, y = page.hole(hole)
+        browser.drag(page.hole(page.part("W6")["to"]), (x + dx * pitch, y + dy * pitch))
+        page.wait(f"highball.state.parts.find((part) => part.id === 'W6').to === '{hole}'")
+
+    # A screen hangs off the board, and the drawing grows to take it in: not
+    # all of the drawing is the breadboard now.
+    page.session.place("screen", at="A27")
+    page.wait("document.querySelector(\"[data-part='SCR1']\")")
+    before = page.session.save()
+    x, y = page.hole("T+10")
+    nowhere = {
+        "the parts": page.centre("#palette h2"),
+        "the panel": page.centre("#inspector h2"),
+        "the toolbar": page.centre(".brand"),
+        "the stage": browser.js("const box = document.querySelector('#stage').getBoundingClientRect(); return [box.x + 6, box.y + box.height / 2];"),
+        "the drawing, away from the board": (x, y - 3 * pitch),
+    }
+    # An end of a wire, a lead of a part, and a part that is dragged whole.
+    middle = page.centre("[data-part='R4'] .resistor-body")
+    for mode, start in (("wire", page.hole("A24")), ("component", page.hole("D24")), ("component", middle)):
+        page.mode(mode)
+        for where, end in nowhere.items():
+            # On its way it is over holes where it could go.
+            browser.press(*start)
+            browser.move(*page.hole("C22"))
+            browser.move(*page.hole("C26"))
+            page.wait(f"{ghost}?.classList.contains('valid')")
+            browser.move(*end)
+            page.wait(f"!{ghost}")
+            browser.release()
+            time.sleep(0.1)
+            assert page.session.save() == before, (mode, where)
+        # Brought back over a hole before it is let go, it goes there.
+        version = page.session.state()["version"]
+        browser.press(*start)
+        browser.move(*nowhere["the panel"])
+        browser.move(start[0] + pitch, start[1] + pitch)
+        page.wait(f"{ghost}?.classList.contains('valid')")
+        browser.release()
+        page.wait(f"highball.state.version > {version}")
+        assert page.session.save() != before
+        page.session.undo()
+        page.wait(f"highball.state.version === {page.session.state()['version']}")
+        assert page.session.save() == before
+
+    # In a narrow window a part of the board is out of sight, behind the
+    # panel. The holes that are there are not what the pointer is over.
+    page.mode("wire")
+    size = browser.js("return [innerWidth, innerHeight];")
+    try:
+        browser.resize(1000, size[1])
+        hidden = page.hole("C28")
+        assert browser.js("return document.elementFromPoint(...arguments).closest('#stage, #inspector').id;", *hidden) == "inspector"
+        browser.press(*page.hole("A24"))
+        browser.move(*page.hole("C22"))
+        page.wait(f"{ghost}?.classList.contains('valid')")
+        browser.move(*hidden)
+        page.wait(f"!{ghost}")
+        browser.release()
+        time.sleep(0.1)
+        assert page.session.save() == before
+    finally:
+        browser.resize(*size)
+
+
 def test_wiring(page):
     page.mode("wire")
     # Two free holes: the wire goes exactly there.
@@ -275,6 +448,194 @@ def test_wiring(page):
     page.wait("highball.state.parts.find((part) => part.id === 'W6').color === 'purple'")
     page.browser.keys(firefox.DELETE)
     page.wait_gone("W6")
+
+
+def test_an_end_of_a_wire_is_dragged_to_another_hole(page):
+    browser = page.browser
+    page.mode("wire")
+    page.session.wire("A20", "A25", "blue")
+    page.wait("document.querySelector(\"[data-part='W6']\")")
+    # Taken by one of its ends and dragged, the wire is left with that end
+    # in the hole it is let go over. The other end stays.
+    browser.drag(page.hole("A25"), page.hole("C27"))
+    page.wait("highball.state.parts.find((part) => part.id === 'W6').to === 'C27'")
+    assert page.part("W6")["from"] == "A20" and page.selected() == "W6"
+    browser.drag(page.hole("A20"), page.hole("T+18"))
+    page.wait("highball.state.parts.find((part) => part.id === 'W6').from === 'T+18'")
+    # Let go over a hole that is taken, it is refused in the server's words
+    # and stays where it was.
+    browser.drag(page.hole("C27"), page.hole("J10"))  # SW1 has a lead there
+    page.wait("[...document.querySelectorAll('#toasts .toast.error')].some((t) => t.textContent === 'W6.to cannot go in J10: SW1.b is already there')")
+    assert (page.part("W6")["from"], page.part("W6")["to"]) == ("T+18", "C27")
+    # A click on an end moves nothing, and neither does a drag by the
+    # middle of the wire: a wire is moved by its ends.
+    page.click_hole("C27")
+    (x0, y0), (x1, y1) = page.hole("T+18"), page.hole("C27")
+    browser.drag(((x0 + x1) / 2, (y0 + y1) / 2), page.hole("H25"))
+    time.sleep(0.2)
+    assert (page.part("W6")["from"], page.part("W6")["to"]) == ("T+18", "C27")
+    assert browser.js("return [highball.ui.wireFrom, highball.ui.drag];") == [None, None]
+    # It is one edit, undone like any other.
+    page.click("#undo")
+    page.wait("highball.state.parts.find((part) => part.id === 'W6').from === 'A20'")
+
+
+def test_an_end_of_a_wire_is_taken_wherever_in_the_reach_of_its_hole_the_press_is(page):
+    browser = page.browser
+    page.mode("wire")
+    page.session.wire("A20", "A24", "blue")
+    page.session.wire("J20", "J24", "green")
+    page.wait("document.querySelector(\"[data-part='W7']\")")
+    pitch = page.hole("A2")[0] - page.hole("A1")[0]
+    wires = page.count("#board .wire")
+    gesture = "return [highball.ui.wireFrom, highball.ui.drag?.part.id ?? null, highball.ui.selected];"
+
+    def beside(hole: str, dx: float, dy: float) -> tuple[float, float]:
+        x, y = page.hole(hole)
+        return x + dx * pitch, y + dy * pitch
+
+    # The end is a dot of a fifth of a pitch, and the hole is found from much
+    # farther off. Above row A there is no other hole for two pitches.
+    for name, start, dx, dy, goal in (
+        ("to", "A24", 0, 0, "C24"), ("to", "C24", 0, -0.3, "A25"), ("to", "A25", 0, -0.7, "C26"), ("to", "C26", 0.4, 0, "A24"),
+        ("to", "A24", 0.3, 0.3, "D27"), ("from", "A20", -0.45, 0, "C19"), ("from", "C19", 0, 0.45, "A20"),
+        # Along the wire as well, where the press is on the wire itself: near
+        # its end, and across the channel, where the nearest hole is still
+        # that of the end when the end is most of a pitch away.
+        ("from", "A20", 0.45, 0.2, "F27"), ("to", "D27", 0, 0, "E27"), ("to", "E27", 0, 0.7, "D27"), ("from", "F27", 0, -0.7, "A18"),
+    ):
+        browser.drag(beside(start, dx, dy), page.hole(goal))
+        page.wait(f"highball.state.parts.find((part) => part.id === 'W6').{name} === '{goal}'")
+        assert browser.js(gesture) == [None, None, "W6"], (start, dx, dy)
+    assert (page.part("W6")["from"], page.part("W6")["to"]) == ("A18", "D27")
+    assert page.count("#board .wire") == wires
+
+    # Dragged off and brought back, the end is where it was, and no other
+    # wire has been begun.
+    browser.press(*beside("D27", 0, 0.4))
+    browser.move(*page.hole("C24"))
+    page.wait("document.querySelector('.ghost.valid')")
+    browser.move(*page.hole("D27"))
+    page.wait("!document.querySelector('.ghost')")
+    browser.release()
+    assert browser.js(gesture) == [None, None, "W6"]
+    assert page.part("W6")["to"] == "D27"
+
+    # Without a drag it is a click, though the hand trembles, and begins
+    # another wire at the hole. The next click ends that one, and where
+    # there is an end of a wire already it does not take hold of it.
+    x, y = beside("D27", 0, 0.4)
+    browser.press(x, y)
+    browser.move(x + 0.2 * pitch, y)
+    browser.release()
+    assert browser.js(gesture) == ["D27", None, None]
+    assert page.count(".ghost.valid .ghost-pin") == 1
+    browser.drag(beside("J24", 0, 0.4), page.hole("H22"))
+    wire = page.wait_part("W8")
+    assert (wire["from"][1:], wire["to"][1:]) == ("27", "24") and page.count("#board .wire") == wires + 1
+    assert (page.part("W6")["to"], page.part("W7")["to"]) == ("D27", "J24")
+    assert browser.js(gesture) == [None, None, "W8"]
+
+
+def test_a_drag_ends_when_the_part_is_no_longer_there(page):
+    browser, agent = page.browser, page.session
+    browser.js("document.querySelector('#toasts').replaceChildren();")
+    ghost = "document.querySelector('.ghost')"
+
+    def wire_dragged() -> None:
+        """A new wire W6, D20 to D24, by its second end over A26."""
+        agent.wire("D20", "D24", "blue")
+        page.wait("document.querySelector(\"[data-part='W6']\")")
+        browser.press(*page.hole("D24"))
+        browser.move(*page.hole("B25"))
+        browser.move(*page.hole("A26"))
+        page.wait(f"{ghost}?.classList.contains('valid')")
+
+    def nothing_comes_of_it(parts: list[dict]) -> None:
+        """The drag is over at once; what is left of the gesture does nothing."""
+        page.wait(f"highball.ui.drag === null && !{ghost}")
+        browser.move(*page.hole("A28"))
+        browser.release()
+        ids = " ".join(part["id"] for part in parts)
+        page.wait(f"highball.state.parts.map((part) => part.id).join(' ') === '{ids}'")
+        time.sleep(0.2)
+        assert not browser.js(f"return Boolean({ghost});") and page.count("#toasts .toast") == 0
+        assert agent.save()["parts"] == parts
+
+    page.mode("wire")
+    before = agent.save()["parts"]
+    other = {"id": "W6", "kind": "wire", "from": "J1", "to": "J5", "color": "red"}
+    away = {
+        "Delete": lambda: browser.keys(firefox.DELETE),
+        "undo": lambda: browser.keys("z", held=firefox.CONTROL),
+        "another client": lambda: agent.remove("W6"),
+        # Not gone, but no longer where it was taken hold of; and the part
+        # that has its name now, on another board.
+        "moved by another client": lambda: agent.update("W6", from_="C1"),
+        "a file": lambda: agent.load({"schema_version": 1, "board": "half", "parts": [*before, other]}),
+    }
+    left = {
+        "moved by another client": [*before, {"id": "W6", "kind": "wire", "from": "C1", "to": "D24", "color": "blue"}],
+        "a file": [*before, other],
+    }
+    for how, take_away in away.items():
+        wire_dragged()
+        take_away()
+        nothing_comes_of_it(left.get(how, before))
+        if how in left:
+            agent.remove("W6")
+        page.wait_gone("W6")
+
+    # Let go of right after the key, before the server has answered it, the
+    # wire is not moved either: there would be none by then.
+    wire_dragged()
+    browser.js(
+        "document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));"
+        "document.body.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));"
+    )
+    nothing_comes_of_it(before)
+    page.wait_gone("W6")
+
+    # A part of any kind, in Component mode.
+    page.mode("component")
+    x, y = page.centre("[data-part='U1'] .chip-body")
+    browser.press(x, y)
+    browser.move(x + 60, y)
+    page.wait(ghost)
+    browser.keys(firefox.DELETE)
+    nothing_comes_of_it([part for part in before if part["id"] != "U1"])
+    agent.undo()
+    page.wait("document.querySelector(\"[data-part='U1']\")")
+
+    # A drag goes on while the circuit does, though the levels change on the
+    # pins of the very chip that is dragged.
+    browser.press(x, y)
+    browser.move(x + 60, y)
+    page.wait(ghost)
+    level = "highball.state.parts.find((part) => part.id === 'U1').pins[0].level"
+    was = browser.js(f"return {level};")
+    agent.drive("U1.1A", 0 if was == "1" else 1)
+    page.wait(f"{level} !== {json.dumps(was)}")
+    assert browser.js(f"return highball.ui.drag !== null && Boolean({ghost});")
+    browser.move(x, y)
+    browser.release()
+    agent.undrive("U1.1A")
+    # And it goes on while others work elsewhere on the board.
+    page.mode("wire")
+    wire_dragged()
+    agent.place("led", anode="J26", cathode="J28")
+    agent.set_switch("SW1", True)
+    page.wait("highball.state.parts.some((part) => part.id === 'LED2') && highball.state.parts.find((part) => part.id === 'SW1').state.closed")
+    assert browser.js(f"return Boolean({ghost});")
+    browser.release()
+    page.wait("highball.state.parts.find((part) => part.id === 'W6').to === 'A26'")
+
+    # And New clears the board from under it.
+    browser.press(*page.hole("A26"))
+    browser.move(*page.hole("B27"))
+    page.wait(f"{ghost}?.classList.contains('valid')")
+    agent.new()
+    nothing_comes_of_it([])
 
 
 def test_interacting_with_the_live_circuit(page):
@@ -606,6 +967,553 @@ def test_exporting_a_picture_of_the_circuit_board(page):
     assert "Exported board-pcb.png." in page.toast()
 
 
+# ------------------------------------------------------------ clicks in the panels
+
+
+@pytest.fixture
+def blinking(empty) -> Page:
+    """A clock turns an LED on and off, once in a second of the circuit's
+    time. That time stands still, but for what `blink` lets pass of it. What
+    the page asks the server to do is kept in `window.sent`."""
+    session, browser = empty.session, empty.browser
+    session.pause()
+    session.place("led", anode="A10", cathode="A12")
+    session.place("resistor", a="B12", b="T-12")
+    session.clock("E10", freq=1)
+    session.watch("E10", "blinks")
+    empty.wait("highball.state.probes.length === 1")
+    browser.js(
+        "const { api } = highball, { send } = api; window.sent = [];"
+        "api.send = (cmd, args = {}) => { window.sent.push([cmd, args]); return send(cmd, args); };"
+    )
+    browser.errors()
+    return empty
+
+
+def blink(page: Page, times: int = 1) -> None:
+    """The LED goes on, or out, and the page has shown it."""
+    for _ in range(times):
+        lit = page.part("LED1")["state"]["lit"]
+        page.session.step("500ms")
+        page.wait(f"document.querySelector(\"#board [data-part='LED1'] .led-dome.{'off' if lit else 'lit'}\")")
+
+
+def sent(page: Page) -> list:
+    """What the page has asked the server to do since this was last asked."""
+    return page.browser.js("return window.sent.splice(0);")
+
+
+def test_a_click_lands_whatever_is_redrawn_while_the_button_is_down(blinking):
+    page, browser = blinking, blinking.browser
+    page.session.place("led", anode="A22", cathode="A24")
+    # Two screens without power, which the diagnostics say. What they say of
+    # the first changes with the LED.
+    page.session.place("screen", at="A17")
+    page.session.wire("D10", "B17")
+    page.session.place("screen", at="A2")
+    page.session.drive("A28", 1)
+    page.session.watch("A28", "still")
+    page.wait("highball.state.probes.length === 2 && document.querySelectorAll('#diagnostics li').length === 2")
+
+    def click(control: str, done: str) -> None:
+        """A slow one: meanwhile the LED goes on and out."""
+        assert not browser.js(f"return Boolean({done});")
+        browser.press(*page.centre(control))
+        blink(page, 2)
+        browser.release()
+        page.wait(done)
+
+    for led, color in (("LED1", "blue"), ("LED2", "white")):
+        page.click(f"[data-part='{led}'] .led-dome")
+        page.wait(f"highball.ui.selected === '{led}' && document.querySelector('#selection .swatch.current')")
+        click(f"#selection .swatch[title='{color}']", f"document.querySelector('#selection .swatch.current').title === '{color}'")
+    for line, screen in ((1, "SCR1"), (2, "SCR2")):
+        click(f"#diagnostics li:nth-child({line})", f"highball.ui.selected === '{screen}'")
+        click("#selection button.open-console", f"document.body.dataset.layout === 'console' && highball.console.screen === '{screen}'")
+        page.click(".layouts [data-layout='board']")
+    click("#selection button.danger", "!highball.state.parts.some((part) => part.id === 'SCR2')")
+    for left in (1, 0):
+        click("#signals button[title='Stop watching']", f"highball.state.probes.length === {left}")
+    for left in (1, 0):
+        click("#signals button[title='Stop driving']", f"highball.state.drivers.length === {left}")
+    # And each did once what it is there for.
+    assert sent(page) == [
+        ["update", {"id": "LED1", "color": "blue"}],
+        ["update", {"id": "LED2", "color": "white"}],
+        ["remove", {"id": "SCR2"}],
+        ["unwatch", {"name": "blinks"}],
+        ["unwatch", {"name": "still"}],
+        ["drive", {"target": "A28", "value": None}],
+        ["drive", {"target": "E10", "value": None}],
+    ]
+    assert browser.errors() == []
+
+
+def test_a_click_is_for_what_was_pressed_wherever_that_is_by_then(blinking):
+    # Three LEDs, and no resistor. While they are lit there is a warning
+    # about each in the diagnostics, and all that is below is further down.
+    page, browser = blinking, blinking.browser
+    page.session.remove("R1")
+    page.session.wire("E12", "T-12")
+    for row in "BC":
+        page.session.place("led", anode=f"{row}10", cathode=f"{row}12")
+    page.session.place("screen", at="A17")
+    page.session.drive("A28", 1)
+    page.wait("highball.state.parts.length === 6 && highball.state.drivers.length === 2")
+    stop, stopped = "#signals button[title='Stop driving']", ["drive", {"target": "A28", "value": None}]
+    at = "return document.elementFromPoint(...arguments).closest('li')?.textContent ?? null;"
+
+    def drive_again() -> None:
+        page.wait("highball.state.drivers.length === 1")
+        page.session.drive("A28", 1)
+        page.wait("highball.state.drivers.length === 2")
+
+    # The mouse is let go where it was put down, which is over a warning now.
+    out = page.centre(stop)
+    browser.press(*out)
+    blink(page)
+    lit = page.centre(stop)
+    assert lit[1] > out[1] + 50 and "is lit with no resistor" in browser.js(at, *out)
+    browser.release()
+    assert sent(page) == [stopped]
+    drive_again()
+    # It is the other way round if the LEDs go out meanwhile. And so it is
+    # with a finger: what the browser takes for clicked then is the warning.
+    blink(page)
+    browser.press(*out, kind="touch")
+    blink(page)
+    browser.release(kind="touch")
+    drive_again()
+    assert sent(page) == [stopped] and page.selected() is None
+    browser.press(*lit)
+    blink(page)
+    browser.release()
+    assert sent(page) == [stopped]
+    drive_again()
+
+    # The button is followed to where it is now, or left and come back to.
+    browser.press(*out)
+    blink(page)
+    browser.move(*lit)
+    browser.release()
+    assert sent(page) == [stopped]
+    drive_again()
+    browser.press(*lit)
+    browser.move(*page.hole("A1"))
+    blink(page)
+    browser.move(*lit)
+    browser.release()
+    assert sent(page) == [stopped]
+    drive_again()
+
+    # But there is no click if the pointer is let go beside it, on whatever
+    # side, or outside the panel.
+    x, y = page.centre(stop)
+    for elsewhere in ((x - 20, y), (x + 20, y), (x, y - 20), (x, y + 20), page.hole("A1")):
+        browser.press(x, y)
+        blink(page, 2)
+        browser.move(*elsewhere)
+        browser.release()
+    # Nor if the button has been scrolled away from under it, in a panel that
+    # ends just below it.
+    browser.js(
+        "const panel = document.querySelector('#inspector'), button = document.querySelector(arguments[0]);"
+        "panel.style.height = `${button.getBoundingClientRect().bottom - panel.getBoundingClientRect().top + 5}px`;",
+        stop,
+    )
+    browser.press(x, y)
+    browser.scroll(x, y, down=100)
+    page.wait("document.querySelector('#inspector').scrollTop > 40")
+    browser.release()
+    assert sent(page) == [] and page.selected() is None
+    browser.js("const panel = document.querySelector('#inspector'); panel.scrollTop = 0; panel.style.height = '';")
+
+    # A line of the diagnostics is clicked on like a button.
+    browser.press(*page.centre("#diagnostics li"))
+    blink(page)
+    assert "LED1" in browser.js("return document.querySelector('#diagnostics li').textContent;")
+    browser.release()
+    page.wait("highball.ui.selected === 'SCR1'")
+    # Each stays the line that it is when one before it goes.
+    browser.press(*page.centre("#diagnostics li:nth-child(3)"))
+    page.session.remove("LED2")
+    page.wait_gone("LED2")
+    browser.release()
+    page.wait("highball.ui.selected === 'LED3'")
+    for line, part_id in ((3, "SCR1"), (2, "LED3"), (1, "LED1")):
+        page.click(f"#diagnostics li:nth-child({line})")
+        page.wait(f"highball.ui.selected === '{part_id}'")
+    assert sent(page) == [] and browser.errors() == []
+
+
+def shows_all(page: Page) -> None:
+    """Wait until the page shows the board as it is now."""
+    page.wait(f"highball.state.version === {page.session.state()['version']}")
+
+
+def test_a_click_on_a_warning_lands_though_the_warning_is_over_by_then(blinking):
+    # Without a resistor there is a warning about the LED while it is lit.
+    page, browser, session = blinking, blinking.browser, blinking.session
+    session.remove("R1")
+    session.wire("E12", "T-12")
+    shows_all(page)
+    blink(page)
+    spot = page.centre("#diagnostics li")
+    # (A finger clicks a moment after it is lifted.)
+    browser.js("window.clicks = 0; addEventListener('click', () => { window.clicks += 1; }, { capture: true });")
+
+    def after(*steps, kind: str = "mouse", button: int = 0) -> str | None:
+        """Press the warning with nothing selected, take the steps, and let
+        go. Which part is selected then?"""
+        if not page.part("LED1")["state"]["lit"]:
+            blink(page)
+        browser.js("highball.ui.selected = null; highball.setMode('component'); window.clicks = 0;")
+        assert "LED1 is lit with no resistor" in browser.js("return document.elementFromPoint(...arguments).textContent;", *spot)
+        browser.press(*spot, kind=kind, button=button)
+        for step in steps:
+            step()
+        browser.release(kind=kind, button=button)
+        if kind == "touch":
+            page.wait("window.clicks")
+        return page.selected()
+
+    def remove() -> None:
+        session.remove("LED1")
+        page.wait_gone("LED1")
+
+    over, back = lambda: blink(page), lambda: blink(page, 2)
+    away, to_it = lambda: browser.move(*page.hole("A1")), lambda: browser.move(*spot)
+    for steps in ((), (over,), (back,)):
+        assert after(*steps) == "LED1"
+        assert after(*steps, kind="touch") == "LED1"
+    assert after(away, over, to_it) == "LED1"
+    # Not if it is let go elsewhere, and not with another button of the mouse.
+    assert after(over, away) is None
+    assert after(over, button=1) is None
+    # Nor is there anything to show of a part that is no longer there.
+    assert after(remove) is None
+    session.undo()
+    page.wait_part("LED1")
+    # What begins on the board and ends where a warning was is no click on it.
+    assert after(over) == "LED1"
+    browser.js("highball.ui.selected = null; highball.setMode('component');")
+    browser.press(*page.hole("A1"))
+    to_it()
+    browser.release()
+    assert page.selected() is None
+    assert sent(page) == [] and browser.errors() == []
+
+
+def test_a_press_is_never_for_another_part_than_the_button_was_about(blinking):
+    page, browser, session = blinking, blinking.browser, blinking.session
+    remove = "#selection button.danger"
+    # (A finger clicks a moment after it is lifted.)
+    browser.js("window.clicks = 0; addEventListener('click', () => { window.clicks += 1; }, { capture: true });")
+
+    def slow_click(control: str, part_id: str, *others: str, kind: str = "mouse") -> list:
+        """Press a button in the panel of a part, let another client give its
+        commands, and let go. What does the page ask for then?"""
+        browser.js("highball.ui.selected = arguments[0]; highball.setMode('component'); window.clicks = 0;", part_id)
+        assert browser.js("return document.querySelector('#selection h3').textContent;").startswith(f"{part_id} ")
+        browser.press(*page.centre(control), kind=kind)
+        for other in others:
+            other()
+        shows_all(page)
+        browser.release(kind=kind)
+        if kind == "touch":
+            page.wait("window.clicks")
+        return sent(page)
+
+    # A part that the other client moves is still the same part, and so it is
+    # when that is undone, though this is all that there was to undo.
+    session.load(session.save())
+    shows_all(page)
+    for other in (lambda: session.update("R1", b="T-14"), session.undo):
+        assert slow_click(remove, "R1", other) == [["remove", {"id": "R1"}]]
+        page.wait_gone("R1")
+        session.undo()
+        page.wait_part("R1")
+    assert page.part("R1")["b"] == "T-12" and not session.state()["can_undo"]
+    project = session.save()
+    for kind in ("mouse", "touch"):
+        # One that is put there after the first has been removed is another,
+        # though it gets the same name. So is that of another project, which
+        # the page goes on showing in the place of the first.
+        remove_it, place_another = lambda: session.remove("R1"), lambda: session.place("resistor", a="B12", b="T-12")
+        assert slow_click(remove, "R1", remove_it, kind=kind) == []
+        assert place_another() == "R1"
+        shows_all(page)
+        assert slow_click(remove, "R1", remove_it, place_another, kind=kind) == []
+        assert slow_click(remove, "R1", lambda: session.load(project), kind=kind) == []
+        assert page.selected() == "R1" and page.part("R1")["b"] == "T-12"
+        # What drives a hole now is told from what drove it before.
+        session.drive("A25", 1)
+        page.wait("highball.state.drivers.length === 1")
+        let_go, drive_anew = lambda: session.undrive("A25"), lambda: session.drive("A25", 0)
+        anew = lambda: page.wait("highball.state.drivers[0]?.value === '0'")
+        assert slow_click("#signals button", "R1", let_go, drive_anew, anew, kind=kind) == []
+
+    # What was being typed about the one does not go to the other, nor does
+    # what is typed after that: one of these keys removes the part selected.
+    browser.js("const field = document.querySelector('#selection input.ohms'); field.focus(); field.select();")
+    browser.keys("4", "7")
+    session.load(project)
+    shows_all(page)
+    sent(page)
+    browser.keys("0", firefox.BACKSPACE, firefox.ENTER)
+    assert page.selected() is None
+    page.click("[data-part='R1'] .resistor-body")
+    page.wait("document.querySelector('#selection input.ohms')?.value === '1000'")
+    assert sent(page) == []
+
+    # And a computer is flashed only if it is the one that the form is about.
+    session.new()
+    session.place("computer", at="G3")
+    project = session.save()
+    shows_all(page)
+    flash = "#selection button.flash"
+    assert slow_click(flash, "CPU1", lambda: session.load(project)) == []
+    assert slow_click(flash, "CPU1") == [["flash", {"id": "CPU1"}]]
+    assert browser.errors() == []
+
+
+def test_a_panel_that_is_redrawn_keeps_the_keyboard_and_what_is_marked_or_typed(blinking):
+    page, browser = blinking, blinking.browser
+    page.click("[data-part='R1'] .resistor-body")
+    page.wait("highball.ui.selected === 'R1' && document.querySelector('#selection input.ohms')")
+
+    # Text is marked with the mouse while the LED goes on and out, and is
+    # still marked after that.
+    left, right, y = browser.js(
+        "const range = document.createRange(); range.selectNodeContents(document.querySelector('#selection h3'));"
+        "const box = range.getBoundingClientRect(); return [box.left, box.right, box.top + box.height / 2];"
+    )
+    browser.press(left + 1, y)
+    blink(page)
+    browser.move(right - 1, y)
+    blink(page)
+    browser.release()
+    blink(page)
+    assert browser.js("return getSelection().toString();") == "R1 resistor"
+
+    # A value is typed, and is not the board's before it is finished.
+    field = "document.querySelector('#selection input.ohms')"
+    browser.js(f"{field}.focus(); {field}.select();")
+    browser.keys("4", "7")
+    blink(page, 2)
+    browser.keys("0", firefox.ENTER)
+    page.wait("highball.state.parts.find((part) => part.id === 'R1').ohms === 470")
+    assert sent(page) == [["update", {"id": "R1", "ohms": 470}]]
+    # What becomes of it elsewhere is in the field too.
+    page.session.update("R1", ohms=220)
+    page.wait(f"{field}.value === '220'")
+
+    # From the field, Tab goes on to the button below, however often the
+    # panel is redrawn. Space is there what it is anywhere on the page, the
+    # key for the clock, and Enter presses the button. That the mouse was put
+    # down on another button before, and let go over the board, is over.
+    browser.press(*page.centre("#signals button"))
+    browser.move(*page.hole("A1"))
+    browser.release()
+    browser.js(f"{field}.focus();")
+    browser.keys(firefox.TAB)
+    blink(page, 2)
+    assert browser.js("return document.activeElement.textContent;") == "Remove (Delete)"
+    browser.keys(" ")
+    page.wait("highball.state.running")
+    browser.keys(" ")
+    page.wait("!highball.state.running")
+    assert sent(page) == [["run", {}], ["pause", {}]]
+    blink(page)
+    browser.keys(firefox.ENTER)
+    page.wait_gone("R1")
+    assert sent(page) == [["remove", {"id": "R1"}]]
+
+    # A press on the button is also what finishes typing in the field. The
+    # board has the new value then, and the button is pressed all the same.
+    page.session.undo()
+    page.wait_part("R1")
+    page.click("[data-part='R1'] .resistor-body")
+    page.wait(f"highball.ui.selected === 'R1' && {field}")
+    browser.js(f"{field}.focus(); {field}.select();")
+    browser.keys("4", "7")
+    browser.press(*page.centre("#selection button.danger"))
+    page.wait("highball.state.parts.find((part) => part.id === 'R1').ohms === 47")
+    browser.release()
+    page.wait_gone("R1")
+    assert sent(page) == [["update", {"id": "R1", "ohms": 47}], ["remove", {"id": "R1"}]]
+    assert browser.errors() == []
+
+
+def test_a_press_on_the_board_has_it_take_what_was_typed_in_the_panel(blinking):
+    page, browser = blinking, blinking.browser
+    field = "document.querySelector('#selection input.ohms')"
+    places = ["[data-part='LED1'] .led-dome", "[data-hole='D25']", "[data-part='R1'] .resistor-body"]
+    for ohms, place in enumerate(places, 471):
+        page.click("[data-part='R1'] .resistor-body")
+        page.wait(f"highball.ui.selected === 'R1' && {field}")
+        browser.js(f"{field}.focus(); {field}.select();")
+        browser.keys(*str(ohms))
+        page.click(place)
+        page.wait(f"highball.state.parts.find((part) => part.id === 'R1').ohms === {ohms}")
+        assert sent(page) == [["update", {"id": "R1", "ohms": ohms}]], place
+        # And the keys are the page's again: this one is for the clock.
+        browser.keys(" ")
+        page.wait("highball.state.running")
+        browser.keys(" ")
+        page.wait("!highball.state.running")
+        assert sent(page) == [["run", {}], ["pause", {}]], place
+
+    # So they are when it was the list of speeds that had them, on either board.
+    for board, key, view in (("#board", "p", "pcb"), ("#pcb", "b", "breadboard")):
+        browser.js("document.querySelector('#speed').focus();")
+        page.click(board)
+        browser.keys(key)
+        page.wait(f"highball.ui.view === '{view}'")
+    assert browser.errors() == []
+
+
+def test_esc_gives_up_what_was_typed_in_the_panel(blinking):
+    page, browser = blinking, blinking.browser
+    page.session.place("computer", at="G16")
+    shows_all(page)
+    fields = (
+        ("[data-part='R1'] .resistor-body", "input.ohms", "1000"),
+        ("[data-part='CPU1'] .computer-chip", "input[data-field='elf']", ""),
+    )
+    for part, field, was in fields:
+        page.click(part)
+        page.wait(f"document.querySelector(\"#selection {field}\")")
+        browser.js("const field = document.querySelector(arguments[0]); field.focus(); field.select();", f"#selection {field}")
+        browser.keys("4", "7")
+        # (Not every Esc: these are for an input method. Safari says so in the
+        # second way.)
+        for composing in ("isComposing: true", "keyCode: 229"):
+            browser.js(
+                "document.activeElement.dispatchEvent("
+                f"new KeyboardEvent('keydown', {{ key: 'Escape', {composing}, bubbles: true }}));"
+            )
+        assert browser.js("return document.activeElement.value;") == "47"
+        browser.keys(firefox.ESCAPE)
+        assert browser.js("return document.querySelector(arguments[0]).value;", f"#selection {field}") == was
+        assert browser.js("return document.activeElement === document.body;")
+        # Nothing is taken of it then, and the keys are the page's again.
+        page.click("[data-hole='D25']")
+        browser.keys("i")
+        assert browser.js("return highball.ui.mode;") == "interact"
+        browser.keys("c")
+        assert sent(page) == [], part
+    assert browser.errors() == []
+
+
+def test_the_rest_of_what_is_typed_about_a_part_that_goes_is_for_nobody(blinking, tmp_path):
+    page, browser, session = blinking, blinking.browser, blinking.session
+    project = tmp_path / "again.json"
+    session.save(project)
+    look = "const { layout, view, mode, selected } = highball.ui; return [layout, view, mode, selected];"
+    says = "return document.querySelector('#selection p').textContent;"
+    goes = (lambda: session.load(project), lambda: session.remove("R1"))
+    ends = (
+        lambda: browser.keys(firefox.ENTER),
+        lambda: browser.keys(firefox.ESCAPE),
+        lambda: page.click("[data-hole='D25']"),
+        # (As a screen reader may do it, without a pointer.)
+        lambda: browser.js("document.querySelector('[data-mode=component]').click();"),
+    )
+    for go, end in itertools.product(goes, ends):
+        session.load(project)
+        shows_all(page)
+        page.click("[data-part='R1'] .resistor-body")
+        page.wait("highball.ui.selected === 'R1' && document.querySelector('#selection input.ohms')")
+        browser.js("const field = document.querySelector('#selection input.ohms'); field.focus(); field.select();")
+        browser.keys("4")
+        go()
+        shows_all(page)
+        page.wait("highball.ui.selected === null")
+        assert browser.js(says).startswith("R1 went while you were typing about it: what you type goes nowhere.")
+        # To the page, each of these would be for something else; and with a
+        # slash the browser would look for something on it.
+        browser.keys(*"7/ 3pi", firefox.BACKSPACE, firefox.TAB)
+        # An undo would be of what was last done to the board. (The answer is
+        # whether the key is left to the browser.)
+        assert not any(browser.js(
+            "return [...'zys'].map((key) => document.body.dispatchEvent("
+            "new KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true })));"
+        ))
+        assert browser.js(look) == ["board", "breadboard", "component", None]
+        assert browser.js("return document.hasFocus() && document.activeElement === document.body;")
+        end()
+        assert browser.js(says) == "Nothing selected."
+        browser.keys("3")
+        assert browser.js(look)[0] == "console"
+        browser.keys("1")
+        assert sent(page) == []
+    assert browser.errors() == []
+
+
+def test_that_what_is_typed_goes_nowhere_is_said_where_it_is_seen(blinking):
+    # With so many probes the panel is longer than the window is high. It is
+    # scrolled down to the field: what it says when the part goes is above that.
+    page, browser = blinking, blinking.browser
+    for n in range(1, 21):
+        page.session.watch(f"J{n}", f"probe{n}")
+    shows_all(page)
+    page.click("[data-part='R1'] .resistor-body")
+    page.wait("document.querySelector('#selection input.ohms')")
+    browser.js(
+        "const field = document.querySelector('#selection input.ohms');"
+        "field.scrollIntoView({ block: 'start' }); field.focus(); field.select();"
+    )
+    in_sight = (
+        "const [line, panel] = ['#selection h2', '#inspector'].map((name) => document.querySelector(name).getBoundingClientRect());"
+        "return line.top >= panel.top && line.bottom <= panel.bottom;"
+    )
+    assert not browser.js(in_sight)
+    browser.keys("4")
+    page.session.remove("R1")
+    page.wait("document.querySelector('#selection p')?.textContent.startsWith('R1 went while')")
+    assert browser.js(in_sight)
+    assert browser.errors() == []
+
+
+def test_a_chip_that_is_added_to_the_palette_takes_no_press_from_what_is_there(empty):
+    page, browser = empty, empty.browser
+    load = "#palette .palette-import"
+
+    def press_on(button: str) -> tuple[float, float]:
+        browser.js("document.querySelector(arguments[0]).scrollIntoView({ block: 'nearest' });", button)
+        browser.press(*page.centre(button))
+        return page.centre(button)
+
+    def another_client_adds(name: str, at: str) -> None:
+        pins = ["A", "B", "NC", "GND", "NC", "NC", "Y", "VCC"]
+        power, output = {"vcc": "VCC", "gnd": "GND"}, [{"pin": "Y", "expr": "A & B"}]
+        page.session.define_chip(dict(spec_version=1, name=name, package="DIP-8", pins=pins, delay_ns=9, power=power, output=output))
+        page.session.place(name, at=at)
+        page.wait(f"document.querySelector(\"#palette [data-chip='{name}']\")")
+
+    press_on("#palette [data-chip='74LS48']")
+    another_client_adds("MYAND", "F5")
+    browser.release()
+    page.wait("highball.ui.tool?.chip === '74LS48' && document.querySelector(\"#palette [data-chip='74LS48'].active\")")
+    # The next one comes in between: the list is in the order of the names.
+    press_on("#palette [data-chip='MYAND']")
+    another_client_adds("AND2", "F10")
+    browser.release()
+    page.wait("highball.ui.tool.chip === 'MYAND'")
+    page.click("#palette [data-chip='AND2']")
+    page.wait("highball.ui.tool.chip === 'AND2'")
+    # The button below the chips makes room for every one of them. What it
+    # opens is a dialog of the browser's own, which is only noted here.
+    browser.js("document.querySelector('#chip-file').addEventListener('click', (event) => { event.preventDefault(); window.opened = true; });")
+    x, y = press_on(load)
+    another_client_adds("AND3", "F15")
+    assert page.centre(load)[1] > y + 20
+    browser.release()
+    assert browser.js("return [window.opened, highball.ui.tool.chip];") == [True, "AND2"]
+    assert browser.errors() == []
+
+
 # ------------------------------------------------------------ computers
 
 
@@ -738,6 +1646,21 @@ def test_the_three_layouts(empty):
     page.wait("document.body.dataset.layout === 'split'")
     browser.keys("1")
     page.wait("document.body.dataset.layout === 'board'")
+
+
+def test_the_tooltip_of_the_time_has_the_moment_that_is_shown(empty):
+    page = empty
+    page.session.pause()
+    page.session.reset()
+    page.wait("highball.state.running === false && highball.state.time_ps === 0")
+    page.browser.js("highball.state.first = true;")
+    for step, short, exact in (("1.5ms", "1.500 ms", "1.5ms"), ("12345678ns", "13.85 ms", "13.845678ms")):
+        page.session.step(step)
+        page.wait(f"document.querySelector('#time').textContent === '{short}'")
+        assert page.browser.js("return document.querySelector('#time').title;") == f"Simulated time: {exact}"
+    # Nothing on the board has changed, so that this was told by the time
+    # alone: the state is still the first one.
+    assert page.browser.js("return highball.state.first;") is True
 
 
 @pytest.fixture
@@ -1131,6 +2054,106 @@ def test_the_firmware_form_outlasts_what_happens_around_it(shell):
     assert browser.js(read, program)[0] == "firmware/hello.elf"
     assert page.session.part("CPU1")["firmware"]["elf"] == "firmware/hello.elf"
 
+    # Somebody else flashes the computer while a name is being typed. The
+    # rest of it goes where the first half went, and not to the page, which
+    # would take it for shortcuts: R turns a part round, Backspace removes it.
+    browser.js("const field = document.querySelector(arguments[0]); field.focus(); field.value = 'build/ke';", program)
+    page.session.flash("CPU1", "firmware/blink.elf")
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').firmware.elf === 'firmware/blink.elf'")
+    page.wait("document.querySelector('#selection .fields').textContent.includes('running')")
+    browser.keys("x", firefox.BACKSPACE, "r")
+    assert browser.js(read, program)[0] == "build/ker"
+    assert page.part("CPU1")["at"] == "G3"
+    # As soon as the keyboard has left it, the form is that of what is flashed:
+    # also when nothing goes on that would draw the page anew.
+    page.session.pause()
+    page.wait("!highball.state.running")
+    time.sleep(0.3)
+    assert browser.js(read, program)[0] == "build/ker"
+    browser.js("document.activeElement.blur();")
+    page.wait(f"document.querySelector(\"{program}\").value === 'firmware/blink.elf'")
+
+    # So it is with what is typed in any of the fields, and also while another
+    # window has the keyboard: that may be where the computer is flashed from.
+    kernel = "#selection input.firmware[data-field='kernel']"
+    here = browser.command("WebDriver:GetWindowHandle")["value"]
+    browser.js("const field = document.querySelector(arguments[0]); field.focus(); field.value = 'Ima';", kernel)
+    another = browser.command("WebDriver:NewWindow", {"type": "window", "focus": True})["handle"]
+    browser.command("WebDriver:SwitchToWindow", {"handle": another, "focus": True})
+    page.session.flash("CPU1", "firmware/hello.elf")
+    browser.command("WebDriver:CloseChromeWindow")
+    browser.command("WebDriver:SwitchToWindow", {"handle": here, "focus": True})
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').firmware.elf === 'firmware/hello.elf'")
+    time.sleep(0.3)
+    assert browser.js(read, kernel)[0] == "Ima"
+    browser.js("document.activeElement.blur();")
+    page.wait(f"document.querySelector(\"{program}\").value === 'firmware/hello.elf'")
+    assert browser.js(read, kernel)[0] == ""
+    page.session.flash("CPU1", "firmware/blink.elf")
+    page.wait(f"document.querySelector(\"{program}\").value === 'firmware/blink.elf'")
+
+    # With the keyboard in a field and nothing typed, there is nothing to keep
+    # but the keyboard's place: the form names what the computer runs now.
+    browser.js("const field = document.querySelector(arguments[0]); field.focus(); field.dataset.mark = 'same';", program)
+    page.session.flash("CPU1", "firmware/hello.elf")
+    page.wait(f"document.querySelector(\"{program}\").value === 'firmware/hello.elf'")
+    assert browser.js("return document.activeElement === document.querySelector(arguments[0]);", program)
+    browser.keys(*"x")
+    assert browser.js("return document.querySelector(arguments[0]).value.length;", program) == len("firmware/hello.elf") + 1
+    # What is marked stays marked as well: what is typed next is instead of it,
+    # and that is what is flashed.
+    browser.keys(firefox.BACKSPACE)
+    assert browser.js(read, program)[0] == "firmware/hello.elf"
+    browser.js("document.querySelector(arguments[0]).select();", program)
+    page.session.flash("CPU1", "firmware/blink.elf")
+    page.wait(f"document.querySelector(\"{program}\").value === 'firmware/blink.elf'")
+    browser.keys(*"firmware/shell.elf", firefox.ENTER)
+    page.wait("highball.state.parts.find((part) => part.id === 'CPU1').firmware.elf === 'firmware/shell.elf'")
+    assert browser.errors() == []
+
+
+def test_what_is_typed_about_a_part_is_not_for_one_of_that_name_in_another_project(browser, serve, tmp_path):
+    # Two of them have the same name, in two directories.
+    projects = [tmp_path / "one" / "board.json", tmp_path / "two" / "other.json", tmp_path / "three" / "other.json"]
+    for project in projects:
+        project.parent.mkdir()
+        s = hb.Session("half")
+        s.place("esp32", at="I3")
+        s.save(project)
+    url = serve("board.json", "--paused", cwd=projects[0].parent)
+    page = Page(browser, url, projects[0], parts=1)
+    page.click("[data-part='ESP1'] .esp32-can")
+    program = "#selection input.firmware[data-field='elf']"
+    page.wait(f"document.querySelector(\"{program}\")")
+
+    # The server ends, and another begins at the same address. It is version 0
+    # of each project that is shown, as long as none has been edited; and one
+    # has, by a script, before the page is back.
+    for project, edited, expected in (
+        (projects[0], False, "half typed.elf"),
+        (projects[1], False, ""),
+        (projects[2], False, ""),
+        (projects[0], True, ""),
+    ):
+        browser.js("const field = document.querySelector(arguments[0]); field.focus(); field.value = 'half typed.elf';", program)
+        serve.processes[-1].terminate()
+        serve.processes[-1].wait(timeout=5)
+        page.wait("document.querySelector('#status').className === 'disconnected'")
+        assert serve(project.name, "--paused", port=int(url.rpartition(":")[2]), cwd=project.parent) == url
+        if edited:
+            hb.attach(url).place("resistor", a="A25", b="A28")
+        browser.wait_for(f"document.querySelector('#status').className === 'connected' && highball.state.file === '{project}'", 20)
+        page.wait(f"document.querySelectorAll('#board .part').length === {1 + edited}")
+        assert browser.js("return highball.state.version;") == int(edited)
+        time.sleep(0.2)
+        # Nor is what is typed on: this key would remove the part.
+        browser.keys("x", firefox.BACKSPACE)
+        assert page.selected() == ("ESP1" if expected else None)
+        page.click("[data-part='ESP1'] .esp32-can")
+        page.wait(f"highball.ui.selected === 'ESP1' && document.querySelector(\"{program}\")")
+        assert browser.js("return document.querySelector(arguments[0]).value;", program) == expected
+    assert browser.errors() == []
+
 
 @pytest.fixture
 def pair(browser, serve, tmp_path) -> Page:
@@ -1264,3 +2287,1263 @@ def test_a_raspberry_pi_on_the_board_and_in_the_console(pi):
     assert page.session.pcb()["parts"][0]["footprint"] in ("header-2x20",) or any(
         part["footprint"] == "header-2x20" for part in page.session.pcb()["parts"]
     )
+
+
+# ------------------------------------------------------------ an ESP32
+
+
+@pytest.fixture
+def esp(empty) -> Page:
+    """An ESP32 on the empty board, pin 1 in I3: its board is over rows B to H
+    of columns 3 to 21, and its antenna over rows C to G of columns 1 and 2.
+    What earlier tests left in the browser's console is forgotten."""
+    empty.session.place("esp32", at="I3")
+    empty.wait_part("ESP1")
+    empty.wait("document.querySelector(\"[data-part='ESP1'] .esp32-body\")")
+    empty.browser.errors()
+    return empty
+
+
+def at_of(part_id: str) -> str:
+    return f"highball.state.parts.find((part) => part.id === '{part_id}')?.at"
+
+
+def refused(page: Page, words: str) -> None:
+    """Wait for a refusal to be shown, word for word."""
+    page.wait(f"[...document.querySelectorAll('#toasts .toast.error')].some((toast) => toast.textContent === {json.dumps(words)})")
+
+
+def hover(page: Page) -> str:
+    return page.browser.js("return document.querySelector('#hover').textContent;")
+
+
+def test_an_esp32_drops_across_the_board_and_turns_round(empty):
+    page, browser = empty, empty.browser
+    browser.errors()
+    (ax, _), (bx, _) = page.hole("A1"), page.hole("A2")
+    pitch = bx - ax
+    # The palette has it under the name the library gives it.
+    assert browser.js("return document.querySelector(\".palette-item[data-kind='esp32']\").textContent;") == "ESP32-DevKitC V4"
+    page.click(".palette-item[data-kind='esp32']")
+    assert "pin 1 in row I or J" in browser.js("return document.querySelector('#hint').textContent;")
+
+    # Its two rows of pins are ten holes apart. From row F it would not
+    # reach across: pin 1 goes in the nearest row from which it does, with
+    # the middle of the board under the pointer.
+    browser.move(*page.hole("F12"))
+    page.wait("document.querySelector('.ghost.valid .ghost-body')")
+    # The preview is of the board over its pins, with its antenna beyond
+    # them, and of the holes under it that it leaves to wires.
+    assert (page.count(".ghost .ghost-pin"), page.count(".ghost .ghost-open"), page.count(".ghost .ghost-overhang")) == (38, 143, 1)
+    page.click_hole("F12")
+    esp = page.wait_part("ESP1")
+    assert esp["at"] == "I3" and len(esp["pins"]) == 38 and len(esp["wire_only"]) == 143
+    assert page.selected() == "ESP1" and browser.js("return highball.ui.tool;") is None
+
+    # Drawn as the board it is: a pad for every pin, and beside it what is
+    # printed there on the real one. Pin 1 has the square pad.
+    page.wait("document.querySelector(\"[data-part='ESP1'] .esp32-can\")")
+    assert page.count("[data-part='ESP1'] .computer-pin") == 38
+    printed = browser.js("return [...document.querySelectorAll(\"[data-part='ESP1'] .esp32-pin-name\")].map((text) => text.textContent);")
+    assert printed[:6] == ["3V3", "EN", "VP", "VN", "34", "35"] and printed[18:21] == ["5V", "CLK", "D0"] and printed[37] == "GND"
+    square = "[...document.querySelectorAll(\"[data-part='ESP1'] rect.computer-pin\")].map((pad) => pad.querySelector('title').textContent)"
+    assert browser.js(f"return {square};") == ["ESP1.1 3V3 (I3): 1"]
+    # The antenna is at the end where pin 1 is, beyond the pins; the USB
+    # socket is at the other end, with the two buttons, EN on pin 1's side.
+    assert page.centre("[data-part='ESP1'] .esp32-antenna")[0] < page.hole("I3")[0] - pitch
+    assert page.centre("[data-part='ESP1'] .esp32-usb")[0] > page.hole("I20")[0]
+    buttons = "[...document.querySelectorAll(\"[data-part='ESP1'] .esp32-button\")].map((button) => [button.dataset.button, button.querySelector('text').textContent])"
+    assert browser.js(f"return {buttons};") == [["en", "EN"], ["boot", "Boot"]]
+    assert page.centre("[data-button='en']")[1] > page.centre("[data-button='boot']")[1]
+    # The board itself lies under the holes, which show through it; the
+    # rest of it lies over the wires.
+    assert page.count("#board .hole.under-board") == 143
+    assert browser.js(
+        "const following = (a, b) => Boolean("
+        "  document.querySelector(a).compareDocumentPosition(document.querySelector(b)) & Node.DOCUMENT_POSITION_FOLLOWING);"
+        "return [following('#board .esp32-board', '#board .layer-holes'), following('#board .layer-wires', \"#board [data-part='ESP1']\")];"
+    ) == [True, True]
+
+    # A picture of the board has it in, drawn by rules that travel with it.
+    svg = browser.js_async("return await (await highball.exportBoard('svg')).text();")
+    root = ET.fromstring(svg)
+    classes = [node.get("class", "") for node in root.iter()]
+    assert sum("esp32-board" in c.split() for c in classes) == 1 and sum("kind-esp32" in c.split() for c in classes) == 1
+    assert ".esp32-board" in root.find("{http://www.w3.org/2000/svg}style").text
+    assert not any("selected" in c.split() for c in classes)
+
+    # With the pointer down in row J, that is the row pin 1 goes in; and at
+    # the end of the board it is kept on the board.
+    page.session.remove("ESP1")
+    page.wait_gone("ESP1")
+    page.click(".palette-item[data-kind='esp32']")
+    browser.move(*page.hole("J29"))
+    page.wait("document.querySelector('.ghost.valid .ghost-body')")
+    page.click_hole("J29")
+    assert page.wait_part("ESP1")["at"] == "J12"
+
+    # R turns it round where it stands: what is on it turns with it. Its
+    # antenna now hangs over the end of the breadboard, and the drawing
+    # grows to take it in.
+    box = "document.querySelector('#board').getAttribute('viewBox')"
+    assert browser.js(f"return {box};") == "0 0 792 513.6"
+    browser.keys("r")
+    page.wait(f"{at_of('ESP1')} === 'B30'")
+    page.wait(f"{box} === '0 0 820 513.6'")
+    page.wait(f"{square}[0] === 'ESP1.1 3V3 (B30): 1'")
+    assert page.centre("[data-part='ESP1'] .esp32-antenna")[0] > page.hole("B30")[0] + pitch
+    assert page.centre("[data-part='ESP1'] .esp32-usb")[0] < page.hole("B13")[0]
+    assert page.centre("[data-button='en']")[1] < page.centre("[data-button='boot']")[1]
+
+    # Dragged, it moves along the board in the rows it is in, as it is
+    # turned: pin 1 stays in row B, until R turns it back.
+    x, y = page.centre("[data-part='ESP1'] .esp32-can")
+    browser.drag((x, y), (x - 3 * pitch, y))
+    page.wait(f"{at_of('ESP1')} === 'B27'")
+    page.wait(f"{box} === '0 0 792 513.6'")
+    browser.keys("r")
+    page.wait(f"{at_of('ESP1')} === 'J9'")
+
+    # The same at the other end, in the first columns.
+    page.session.update("ESP1", at="J1")
+    page.wait(f"{box} === '-28 0 820 513.6'")
+    left = browser.js("return document.querySelector('#board').getBoundingClientRect().x;")
+    assert page.centre("[data-part='ESP1'] .esp32-antenna")[0] - 1.2 * pitch > left
+    page.session.update("ESP1", at="J9")
+    page.wait(f"{box} === '0 0 792 513.6'")
+    assert browser.errors() == []
+
+
+def test_the_preview_of_an_esp32_has_the_holes_under_it_right_before_the_server_says(empty):
+    page, browser = empty, empty.browser
+    browser.errors()
+    # The preview as it is drawn while there is no answer yet: without the
+    # list of holes. Which of them does it mark?
+    guess = (
+        "highball.view.drawGhost({ kind: 'board', holes: arguments[0], valid: true });"
+        "const middle = (mark, at, size) => Number(mark.getAttribute(at)) + Number(mark.getAttribute(size)) / 2;"
+        "const marked = [...document.querySelectorAll('.ghost .ghost-open')].map((mark) => {"
+        "  const [x, y] = [middle(mark, 'x', 'width'), middle(mark, 'y', 'height')];"
+        "  return [...highball.view.holes.values()].find((hole) => Math.hypot(hole.x - x, hole.y - y) < 1)?.id;"
+        "});"
+        "highball.view.drawGhost(null);"
+        "return marked;"
+    )
+    # Wherever it can go: in each of its four rows, with the antenna over
+    # the breadboard, partly over it, and beyond its end.
+    places = [f"{row}{column}" for row in "IJ" for column in range(1, 13)]
+    places += [f"{row}{column}" for row in "AB" for column in range(19, 31)]
+    counts = set()
+    for at in places:
+        would = page.session.command("place", kind="esp32", at=at, dry_run=True)
+        marked = browser.js(guess, would["holes"])
+        assert sorted(marked) == sorted(would["wire_only"]), at
+        counts.add(len(marked))
+    assert counts == {133, 138, 143, 148}
+    assert browser.errors() == []
+
+
+def test_wires_are_run_under_the_board_of_an_esp32(esp):
+    page, browser = esp, esp.browser
+    page.mode("wire")
+    assert "under an ESP32's board" in browser.js("return document.querySelector('#hint').textContent;")
+
+    # The board steps back as the other parts do, but for its pins and what
+    # is printed beside them: a wire is run by those names.
+    pieces = ("", " .esp32-can", " .esp32-pin-name", " .computer-pin")
+    assert [page.style(f"[data-part='ESP1']{piece}", "opacity") for piece in pieces] == ["1", "0.4", "1", "1"]
+    # A hole under the board is a hole like any other: outlined while it is
+    # free, and pointing at it shows its strip, with the pin that is on it.
+    assert page.style("[data-hole='C5']", "strokeWidth") == "1.6px"
+    browser.move(*page.hole("C5"))
+    page.wait("document.querySelectorAll('#board .hole.same-net').length === 5")
+    assert re.fullmatch(r"C5 · under ESP1 · net N\d+ · Z", hover(page)), hover(page)
+    browser.move(*page.hole("A5"))
+    page.wait("document.querySelector('#hover').textContent.startsWith('A5')")
+    assert re.fullmatch(r"A5 · ESP1\.GPIO22 · net N\d+ · Z", hover(page)), hover(page)
+
+    # From such a hole to a rail: the wire goes exactly there.
+    page.click_hole("C5")
+    page.wait("highball.ui.wireFrom === 'C5'")
+    page.click_hole("T-5")
+    wire = page.wait_part("W1")
+    assert (wire["from"], wire["to"]) == ("C5", "T-5")
+    # The hole is taken now, as any hole with a lead in it is.
+    page.wait("document.querySelector(\"[data-hole='C5']\").classList.contains('occupied')")
+    assert page.style("[data-hole='C5']", "opacity") == "0.4"
+
+    # Between two holes under the board, one click straight after the
+    # other: the two ends of a wire, and no double click on the board.
+    page.click_hole("D8")
+    page.click_hole("G12")
+    wire = page.wait_part("W2")
+    assert (wire["from"], wire["to"]) == ("D8", "G12")
+    assert layout_of(page) == "board"
+
+    # A wire is picked up by a click where it runs under the board, as it
+    # is anywhere, though all of it be there.
+    (x0, y0), (x1, y1) = page.hole("C5"), page.hole("T-5")
+    browser.click((x0 + x1) / 2, (y0 + y1) / 2)
+    page.wait("highball.ui.selected === 'W1'")
+    (x0, y0), (x1, y1) = page.hole("D8"), page.hole("G12")
+    browser.click((x0 + x1) / 2, (y0 + y1) / 2)
+    page.wait("highball.ui.selected === 'W2'")
+    browser.keys(firefox.DELETE)
+    page.wait_gone("W2")
+
+    # From a pin of the row whose strips are all under the board, the wire
+    # lands on one of those holes: the one nearest to where it is going.
+    page.click_hole("A10")
+    page.wait("highball.ui.wireFrom === 'A10'")
+    page.click_hole("T+10")
+    wire = page.wait_part("W2")
+    assert (wire["from"], wire["to"]) == ("B10", "T+10")
+
+    # An end of a wire is dragged to a hole under the board as it is to
+    # any hole, and from there out again.
+    browser.drag(page.hole("T+10"), page.hole("G10"))
+    page.wait("highball.state.parts.find((part) => part.id === 'W2').to === 'G10'")
+    browser.drag(page.hole("B10"), page.hole("A25"))
+    page.wait("highball.state.parts.find((part) => part.id === 'W2').from === 'A25'")
+    assert page.part("W2")["to"] == "G10"
+
+    # Two presses in one place on the board are a double click here as
+    # well: its console opens, and the wire that the first began is dropped.
+    browser.double_click(*page.hole("E15"))
+    page.wait("document.body.dataset.layout === 'console'")
+    assert browser.js("return [highball.console.computer, highball.ui.wireFrom];") == ["ESP1", None]
+    assert [part["id"] for part in page.session.state()["parts"] if part["kind"] == "wire"] == ["W1", "W2"]
+    assert browser.errors() == []
+
+
+def test_the_preview_of_a_wire_is_red_where_the_server_would_refuse_it(esp):
+    page, browser = esp, esp.browser
+    # GPIO22 has the four holes of its strip under the board, and here a wire
+    # in each: there is no hole left for a fifth.
+    for row, column in zip("BCDE", (25, 26, 27, 28)):
+        page.session.wire(f"{row}5", f"A{column}")
+    page.wait("document.querySelectorAll('#board .wire').length === 4")
+    before, version = page.session.save(), page.session.state()["version"]
+    words = "cannot connect A5: every hole on A5:E5 is taken"
+    page.mode("wire")
+    # Every preview that is drawn from here on, by its color.
+    browser.js(
+        "window.ghosts = [];"
+        "new MutationObserver((changes) => { for (const change of changes) for (const node of change.addedNodes) window.ghosts.push(node.classList[1]); })"
+        "  .observe(document.querySelector('#board .layer-overlay'), { childList: true });"
+    )
+
+    def refused_over(hole: str) -> None:
+        browser.move(*page.hole(hole))
+        page.wait("document.querySelector('.ghost.invalid .ghost-line')")
+        assert page.wait("document.querySelector('#hover.error')?.textContent") == words
+
+    # From that pin, wherever to; and to it, from anywhere.
+    page.click_hole("A5")
+    refused_over("T-5")
+    refused_over("J25")
+    browser.keys(firefox.ESCAPE)
+    page.wait("!document.querySelector('.ghost') && !document.querySelector('#hover.error')")
+    assert hover(page) == "J25 · empty strip · Z"
+
+    # A wire that has only been begun is refused nothing, whatever the last
+    # one was, and neither is one to a hole that takes it.
+    browser.js("window.ghosts.length = 0;")
+    page.click_hole("T+7")
+    browser.move(*page.hole("J27"))
+    page.wait("document.querySelector('.ghost.valid .ghost-line')")
+    page.wait("document.querySelector('#hover').textContent === 'J27 · empty strip · Z'")
+    time.sleep(0.2)
+    assert set(browser.js("return window.ghosts;")) == {"valid"}
+    refused_over("A5")
+    # On to the next pin, whose strip has room, the words are about that hole
+    # again; and over no hole at all nothing is said.
+    browser.move(*page.hole("A6"))
+    page.wait("document.querySelector('.ghost.valid .ghost-line') && !document.querySelector('#hover.error')")
+    page.wait("document.querySelector('#hover').textContent.startsWith('A6 · ESP1.GPIO1 · ')")
+    refused_over("A5")
+    (_, above), (x, below) = page.hole("E24"), page.hole("F24")
+    browser.move(x, (above + below) / 2)
+    page.wait("document.querySelector('.ghost.valid .ghost-line') && !document.querySelector('#hover.error')")
+    assert hover(page) == ""
+
+    # So far it has only been asked. The click is refused in the same words.
+    assert page.session.save() == before and page.session.state()["version"] == version
+    page.click_hole("A5")
+    refused(page, words)
+    assert page.session.save() == before
+    assert not browser.js("return Boolean(document.querySelector('.ghost') || document.querySelector('#hover.error'));")
+
+    # Between two free holes a wire goes just there, also where the wires
+    # that are there join them already.
+    for wire, start, end in (("W5", "C25", "B26"), ("W6", "E28", "D27")):
+        page.click_hole(start)
+        browser.move(*page.hole(end))
+        page.wait("document.querySelector('.ghost.valid .ghost-line')")
+        page.click_hole(end)
+        placed = page.wait_part(wire)
+        assert (placed["from"], placed["to"]) == (start, end)
+    assert browser.errors() == []
+
+
+def test_no_lead_but_the_end_of_a_wire_goes_under_an_esp32(esp):
+    page, browser = esp, esp.browser
+    (ax, _), (bx, _) = page.hole("A1"), page.hole("A2")
+    pitch = bx - ax
+    before = page.session.save()
+
+    # The first lead of a part: the preview is red over a hole under the
+    # board, and a click there is refused with the reason.
+    page.click("[data-kind='resistor']")
+    browser.move(*page.hole("J25"))
+    page.wait("document.querySelector('.ghost.valid')")
+    browser.move(*page.hole("C8"))
+    page.wait("document.querySelector('.ghost.invalid')")
+    page.click_hole("C8")
+    refused(page, "Hole C8 is under ESP1, where only the end of a wire fits.")
+    assert browser.js("return highball.ui.tool.first;") is None
+
+    # The second lead: the server is asked, and what it answers is shown,
+    # before the click and after it.
+    words = "R1.b cannot go in C8: that hole is under the board of ESP1, where only the end of a wire fits"
+    page.click_hole("J25")
+    browser.move(*page.hole("C8"))
+    page.wait("document.querySelector('.ghost.invalid')")
+    assert page.wait("document.querySelector('#hover.error')?.textContent") == words
+    page.click_hole("C8")
+    refused(page, words)
+    browser.keys(firefox.ESCAPE)
+
+    # A chip does not go over the board either.
+    page.click("[data-chip='74HC00']")
+    browser.move(*page.hole("F12"))
+    page.wait("document.querySelector('.ghost.invalid .ghost-body')")
+    assert "that hole is under the board of ESP1, where only the end of a wire fits" in page.wait("document.querySelector('#hover.error')?.textContent")
+    browser.keys(firefox.ESCAPE)
+    assert page.session.save() == before
+
+    # Nor a lead that is dragged there: it stays where it was.
+    page.session.place("resistor", a="J24", b="J28")
+    page.wait("document.querySelector(\"[data-part='R1']\")")
+    browser.drag(page.hole("J24"), page.hole("G20"))
+    refused(page, "R1.a cannot go in G20: that hole is under the board of ESP1, where only the end of a wire fits")
+    assert page.part("R1")["a"] == "J24"
+
+    # And the board does not go over a lead that is no wire's: moved over
+    # one, it is told about itself.
+    page.session.place("led", anode="H24", cathode="H26")
+    page.session.wire("G23", "A29")
+    page.wait("document.querySelector(\"[data-part='LED1']\")")
+    x, y = page.centre("[data-part='ESP1'] .esp32-can")
+    browser.drag((x, y), (x + 4 * pitch, y))
+    refused(page, "ESP1 would cover hole H24, where LED1.anode is plugged in: only the end of a wire fits under its board")
+    assert page.part("ESP1")["at"] == "I3"
+    # Over the end of a wire it goes. (Not so soon after the last press as
+    # to make a double click of the two.)
+    page.session.remove("LED1")
+    page.wait_gone("LED1")
+    time.sleep(0.5)
+    x, y = page.centre("[data-part='ESP1'] .esp32-can")
+    browser.drag((x, y), (x + 4 * pitch, y))
+    page.wait(f"{at_of('ESP1')} === 'I7'")
+    assert "G23" in page.part("ESP1")["wire_only"]
+    assert browser.errors() == []
+
+
+def test_a_hole_under_an_esp32_is_worked_like_any_other_while_the_circuit_is_live(esp):
+    page, browser = esp, esp.browser
+    page.mode("interact")
+    assert "The holes under an ESP32's board work too" in browser.js("return document.querySelector('#hint').textContent;")
+
+    def drivers() -> list[tuple[str, str]]:
+        return sorted((driver["hole"], driver["value"]) for driver in page.session.state()["drivers"])
+
+    # GPIO19 is in the row of pins that has no hole in the open: the other
+    # four of its strip are under the board. A click on one drives the pin
+    # to 1, the next to 0, and the third lets it go.
+    page.click_hole("D10")
+    page.wait("highball.state.drivers[0]?.value === '1'")
+    assert drivers() == [("D10", "1")] and page.session.read("ESP1.GPIO19") == "1"
+    page.click_hole("D10")
+    page.wait("highball.state.drivers[0]?.value === '0'")
+    assert page.session.read("ESP1.GPIO19") == "0"
+    page.click_hole("D10")
+    page.wait("highball.state.drivers.length === 0")
+    page.click_hole("D10", held=firefox.SHIFT)
+    page.wait("highball.state.drivers[0]?.kind === 'clock'")
+    page.session.undrive("D10")
+    page.wait("highball.state.drivers.length === 0")
+    # However quick two of them are, they are two clicks on the hole. The
+    # board is not selected, and its console stays shut.
+    browser.double_click(*page.hole("G12"))
+    page.wait("highball.state.drivers.length === 1")
+    time.sleep(0.2)
+    assert [hole for hole, _ in drivers()] == ["G12"]
+    assert page.selected() is None and layout_of(page) == "board"
+    page.session.undrive("G12")
+    page.wait("highball.state.drivers.length === 0")
+    # The hole that a pin stands in is a hole as well; so are those beside
+    # the board, and those under the antenna, which hangs over them.
+    for hole, pin in (("A11", "ESP1.GPIO18"), ("J10", "ESP1.GPIO33"), ("D2", "D2")):
+        page.click_hole(hole)
+        page.wait(f"highball.state.drivers.some((driver) => driver.hole === '{hole}')")
+        assert drivers() == [(hole, "1")] and page.session.read(pin) == "1"
+        page.session.undrive(hole)
+        page.wait("highball.state.drivers.length === 0")
+
+    # What is pointed at is what a click would be on: the hole, and its net,
+    # or between the holes the board.
+    pitch = page.hole("D12")[0] - page.hole("D11")[0]
+    x, y = page.hole("D11")
+    browser.move(x, y)
+    page.wait("document.querySelector('#hover').textContent.startsWith('D11 · under ESP1')")
+    assert page.count("#board .hole.same-net") == 5
+    browser.move(x + 0.4 * pitch, y)
+    page.wait("document.querySelector('#hover').textContent === 'ESP1 · double-click for the console'")
+    assert page.count("#board .hole.same-net") == 0
+    # A click there is on no hole. Two of them in one place open the console.
+    browser.click(x + 0.4 * pitch, y)
+    time.sleep(0.5)  # so that these two are no pair with the next
+    browser.double_click(x + 0.5 * pitch, y + 0.5 * pitch)
+    page.wait("document.body.dataset.layout === 'console'")
+    assert browser.js("return highball.console.computer;") == "ESP1"
+    assert drivers() == []
+    assert browser.errors() == []
+
+
+def test_the_board_does_not_move_whatever_the_status_bar_says(esp):
+    page, browser = esp, esp.browser
+    # The longest hints there are, and why the ESP32 cannot go where it is
+    # dragged: the lead of an LED is in its way.
+    page.session.place("led", anode="A25", cathode="A28")
+    page.wait("document.querySelector(\"[data-part='LED1']\")")
+    look = (
+        "const [bar, board] = ['#statusbar', '#board'].map((selector) => {"
+        "  const box = document.querySelector(selector).getBoundingClientRect(); return [box.x, box.y, box.width, box.height]; });"
+        "return [bar, board, document.documentElement.scrollWidth];"
+    )
+    cut = "const node = document.querySelector(arguments[0]); return node.scrollWidth > node.clientWidth;"
+    size = browser.js("return [innerWidth, innerHeight];")
+    heights = set()
+    try:
+        for width in (1000, 1280, 1366, 1600):
+            browser.resize(width, 768)
+            for mode in ("wire", "interact", "component"):
+                page.mode(mode)
+                browser.move(*page.centre(".brand"))
+                page.wait("document.querySelector('#hover').textContent === ''")
+                bar, board, wide = browser.js(look)
+                assert wide == width and bar[2] == width, "the page is as wide as the window"
+                heights.add(bar[3])
+                for hole in ("D11", "A5", "T+20"):
+                    browser.move(*page.hole(hole))
+                    page.wait(f"document.querySelector('#hover').textContent.startsWith('{hole}')")
+                    assert browser.js(look) == [bar, board, wide], (width, mode, hole)
+                    # What is said of the hole is said whole. The hint is cut
+                    # short if there is no room for it, and whole in its tooltip.
+                    assert not browser.js(cut, "#hover")
+                    hint_text, tooltip = browser.js("const hint = document.querySelector('#hint'); return [hint.textContent, hint.title];")
+                    assert tooltip == hint_text and (mode == "component" or "under an ESP32's board" in tooltip)
+                    if width == 1000 and mode == "wire":
+                        assert browser.js(cut, "#hint")
+            pitch = page.hole("A2")[0] - page.hole("A1")[0]
+            x, y = page.centre("[data-part='ESP1'] .esp32-can")
+            browser.press(x, y)
+            browser.move(x + pitch, y)
+            browser.move(x + 6 * pitch, y)
+            assert "LED1.anode is already there" in page.wait("document.querySelector('#hover.error')?.textContent")
+            assert browser.js(look) == [bar, board, wide], (width, "dragged")
+            assert not browser.js(cut, "#hover")
+            browser.move(x, y)
+            page.wait("!document.querySelector('.ghost')")
+            browser.release()
+    finally:
+        browser.resize(*size)
+    assert len(heights) == 1
+    assert page.part("ESP1")["at"] == "I3"
+    assert browser.errors() == []
+
+
+def live_on_a_full_size_board(page: Page) -> float:
+    """The ESP32 on a full-size board instead, in Interact mode: there it is
+    drawn smallest. Returns how far apart the holes are, in pixels."""
+    page.session.new("full")
+    page.session.place("esp32", at="I3")
+    page.wait("document.querySelectorAll('#board .hole').length === 830 && document.querySelector(\"[data-part='ESP1'] .esp32-body\")")
+    page.mode("interact")
+    return page.hole("A2")[0] - page.hole("A1")[0]
+
+
+def test_the_console_of_an_esp32_opens_from_between_the_holes_of_a_full_size_board(esp):
+    page, browser = esp, esp.browser
+    pitch = live_on_a_full_size_board(page)
+    assert 17 < pitch < 19
+    (x, y), (next_x, next_y) = page.hole("D11"), page.hole("E12")
+    # On a hole, or on its edge, a double click is two clicks on the hole.
+    for off in (0, 0.18 * pitch):
+        browser.double_click(x + off, y - off)
+        page.wait("highball.state.drivers.length === 1")
+        time.sleep(0.5)
+        assert [driver["hole"] for driver in page.session.state()["drivers"]] == ["D11"]
+        assert layout_of(page) == "board"
+        page.session.undrive("D11")
+        page.wait("highball.state.drivers.length === 0")
+    # In the middle of four holes, on the can, and on what is printed in the
+    # middle of the board, it is a double click on the ESP32.
+    for at in (
+        ((x + next_x) / 2, (y + next_y) / 2),
+        page.centre("[data-part='ESP1'] .esp32-can-name"),
+        page.centre("[data-part='ESP1'] .computer-lamp"),
+    ):
+        browser.double_click(*at)
+        page.wait("document.body.dataset.layout === 'console'")
+        page.click(".layouts [data-layout='board']")
+        page.wait("document.body.dataset.layout === 'board'")
+        time.sleep(0.5)
+    assert page.session.state()["drivers"] == []
+    assert browser.errors() == []
+
+
+def test_the_buttons_on_an_esp32_are_pressed_as_a_push_button_is(esp):
+    page, browser = esp, esp.browser
+    page.session.place("button", id="SW1", a="A24", b="A27")
+    page.wait_part("SW1")
+    cap = "[data-part='ESP1'] [data-button='{}'] .esp32-button-cap"
+    # Each by where it is pressed, what its being held is in the state, and
+    # what it does: the three take the same series of gestures.
+    buttons = (
+        ("[data-part='SW1'] .button-body", "[data-part='SW1'] .button-cap", "SW1", "closed", lambda state: state["closed"]),
+        (cap.format("en"), cap.format("en"), "ESP1", "buttons.en", lambda state: state["buttons"]["en"] and state["reset"]),
+        (cap.format("boot"), cap.format("boot"), "ESP1", "buttons.boot", lambda state: state["buttons"]["boot"]),
+    )
+
+    # Where parts are moved they are part of the board: a press takes it.
+    page.click(cap.format("en"))
+    page.wait("highball.ui.selected === 'ESP1'")
+    assert page.part("ESP1")["state"]["buttons"] == {"en": False, "boot": False}
+    page.mode("interact")
+    away = page.centre("#inspector h2")
+    colors = set()
+    for press_at, drawn, part_id, field, down in buttons:
+        held = f"highball.state.parts.find((part) => part.id === '{part_id}').state.{field}"
+
+        def is_held() -> bool:
+            return bool(down(page.part(part_id)["state"]))
+
+        def let_go() -> None:
+            page.wait(f"!{held} && document.querySelector(\"{drawn}\").classList.contains('up')")
+            assert not is_held()
+            assert page.part("ESP1")["state"]["buttons"] == {"en": False, "boot": False}
+
+        let_go()
+        color = page.style(drawn, "fill")
+        size = float(browser.js("return document.querySelector(arguments[0]).getAttribute('r');", drawn))
+        # Down is pressed, and up is let go. Meanwhile the cap is down.
+        browser.press(*page.centre(press_at))
+        page.wait(f"{held} && document.querySelector(\"{drawn}\").classList.contains('down')")
+        assert is_held()
+        colors.add((color, page.style(drawn, "fill")))
+        assert float(browser.js("return document.querySelector(arguments[0]).getAttribute('r');", drawn)) < size
+        browser.release()
+        let_go()
+        # Held, it stays held while the pointer goes elsewhere, and is let go
+        # wherever that comes up.
+        browser.press(*page.centre(press_at))
+        page.wait(held)
+        browser.move(*away)
+        time.sleep(0.2)
+        assert is_held()
+        browser.release()
+        let_go()
+        # The window may lose the pointer, and a key may change the mode.
+        for lose in (
+            lambda: browser.js("window.dispatchEvent(new PointerEvent('pointercancel'));"),
+            lambda: browser.keys("c"),
+        ):
+            browser.press(*page.centre(press_at))
+            page.wait(held)
+            lose()
+            let_go()
+            browser.release()
+            page.mode("interact")
+        # The page lets go of what it holds, and of nothing else: a button
+        # that a script holds is not let go by a click.
+        name = field.partition(".")[2] or None
+        page.session.press(part_id, name)
+        page.wait(held)
+        browser.click(*away)
+        time.sleep(0.2)
+        assert is_held()
+        page.session.release(part_id, name)
+        let_go()
+    # The three look the same, released and held.
+    [(released, pressed)] = colors
+    assert released != pressed
+    assert layout_of(page) == "board" and page.session.state()["drivers"] == []
+
+    # On the circuit board there is the push button alone to be pressed: the
+    # ESP32's are on its own board, which only plugs in there.
+    browser.keys("p")
+    page.wait("document.querySelector(\"#pcb [data-part='SW1'] .button-cap.up\")")
+    assert page.count("#pcb [data-button]") == 0
+    browser.press(*page.centre("#pcb [data-part='SW1'] .button-cap"))
+    page.wait("document.querySelector(\"#pcb [data-part='SW1'] .button-cap.down\")")
+    assert page.part("SW1")["state"]["closed"]
+    browser.release()
+    page.wait("document.querySelector(\"#pcb [data-part='SW1'] .button-cap.up\")")
+    assert not page.part("SW1")["state"]["closed"]
+    assert browser.errors() == []
+
+
+def test_each_finger_lets_go_of_the_button_that_it_has_pressed_itself(esp):
+    page, browser = esp, esp.browser
+    page.session.place("button", id="SW1", a="A24", b="A27")
+    page.wait_part("SW1")
+    page.mode("interact")
+    boot, en, button = (
+        page.centre(selector)
+        for selector in (
+            "[data-part='ESP1'] [data-button='boot'] .esp32-button-cap",
+            "[data-part='ESP1'] [data-button='en'] .esp32-button-cap",
+            "[data-part='SW1'] .button-cap",
+        )
+    )
+    held = (
+        "(({ parts }) => [parts.find((part) => part.id === 'ESP1').state.buttons.boot,"
+        " parts.find((part) => part.id === 'ESP1').state.buttons.en,"
+        " parts.find((part) => part.id === 'SW1').state.closed].map(Number).join(' '))(highball.state)"
+    )
+
+    def now(boot: int, en: int, button: int) -> None:
+        page.wait(f"{held} === '{boot} {en} {button}'")
+
+    # Into download mode by hand, as on the real board: Boot is held, EN is
+    # pressed and let go, and then Boot. Whichever goes first, the other
+    # stays.
+    for first, left in ((2, (1, 0, 0)), (1, (0, 1, 0))):
+        browser.press(*boot, kind="touch")
+        now(1, 0, 0)
+        browser.press(*en, kind="touch", finger=2)
+        now(1, 1, 0)
+        browser.release(kind="touch", finger=first)
+        now(*left)
+        browser.release(kind="touch", finger=3 - first)
+        now(0, 0, 0)
+    # A push button on the breadboard is no different, and nor is the mouse.
+    browser.press(*button, kind="touch")
+    now(0, 0, 1)
+    browser.press(*boot)
+    now(1, 0, 1)
+    browser.release(kind="touch")
+    now(1, 0, 0)
+    browser.release()
+    now(0, 0, 0)
+    # Two on the same button hold it until the last of them is lifted.
+    for first in (1, 2):
+        browser.press(*boot, kind="touch")
+        now(1, 0, 0)
+        browser.press(boot[0] + 2, boot[1], kind="touch", finger=2)
+        page.wait("highball.ui.pressed.size === 2")
+        browser.release(kind="touch", finger=first)
+        page.wait("highball.ui.pressed.size === 1")
+        browser.press(*en)
+        now(1, 1, 0)
+        browser.release()
+        now(1, 0, 0)
+        browser.release(kind="touch", finger=3 - first)
+        now(0, 0, 0)
+    # The push button of the circuit board is one too.
+    browser.keys("p")
+    page.wait("document.querySelector(\"#pcb [data-part='SW1'] .button-cap\")")
+    browser.press(*page.centre("#pcb [data-part='SW1'] .button-cap"), kind="touch")
+    now(0, 0, 1)
+    browser.release(kind="touch")
+    now(0, 0, 0)
+    browser.keys("b")
+    page.mode("interact")
+    # What ends all that is going on lets go of them all.
+    browser.press(*boot, kind="touch")
+    browser.press(*button, kind="touch", finger=2)
+    now(1, 0, 1)
+    browser.keys("c")
+    now(0, 0, 0)
+    browser.release(kind="touch")
+    browser.release(kind="touch", finger=2)
+    assert browser.js("return highball.ui.pressed.size;") == 0
+    assert browser.errors() == []
+
+
+def test_a_finger_holds_a_button_for_as_long_as_it_rests_on_it(esp):
+    page, browser = esp, esp.browser
+    page.session.place("button", id="SW1", a="A24", b="A27")
+    page.wait_part("SW1")
+    page.mode("interact")
+    closed = "highball.state.parts.find((part) => part.id === 'SW1').state.closed"
+    browser.js(
+        "window.menus = [];"
+        "window.addEventListener('contextmenu', (event) => menus.push([event.pointerType, event.defaultPrevented]));"
+    )
+    # To the browser a finger that stays is a long press, for which it opens a
+    # menu; and then the finger is the menu's, and no longer the page's.
+    for view, key in (("#board", "b"), ("#pcb", "p")):
+        browser.keys(key)
+        cap = f"{view} [data-part='SW1'] .button-cap"
+        page.wait(f"document.querySelector(\"{cap}\")")
+        at = page.centre(cap)
+        browser.finger(*at, "CONTACT")
+        page.wait(closed)
+        page.wait("menus.length === 1")
+        time.sleep(0.2)
+        assert browser.js("return [menus.pop(), highball.ui.pressed.size];") == [["touch", True], 1]
+        assert page.part("SW1")["state"]["closed"] is True
+        browser.finger(*at, "REMOVE")
+        page.wait(f"!{closed}")
+        assert browser.js("return highball.ui.pressed.size;") == 0
+        # One that is taken from the page all the same lets go as well.
+        browser.finger(*at, "CONTACT")
+        page.wait(closed)
+        browser.finger(*at, "CANCEL")
+        page.wait(f"!{closed}")
+        assert browser.js("return highball.ui.pressed.size;") == 0
+    # The menu is still there for the other button of a mouse.
+    menu = "return window.dispatchEvent.call(document.querySelector('#board'), new PointerEvent('contextmenu', { pointerType: 'mouse', bubbles: true, cancelable: true }));"
+    assert browser.js(menu) is True
+    assert browser.errors() == []
+
+
+def test_a_finger_finds_a_button_that_has_been_drawn_afresh_at_that_moment(esp):
+    page, browser = esp, esp.browser
+    page.session.place("button", id="SW1", a="A24", b="A27")
+    page.wait_part("SW1")
+    browser.js(
+        "window.down = [];"
+        "window.addEventListener('pointerdown', (event) => down.push(event.target.closest('[data-part]')?.dataset.part ?? null), true);"
+    )
+    # Every state that arrives draws all of the board. This one does nothing else.
+    for view, key in (("#board", "b"), ("#pcb", "p")):
+        browser.keys(key)
+        cap = f"{view} [data-part='SW1'] .button-cap"
+        page.wait(f"document.querySelector(\"{cap}\")")
+        at = page.centre(cap)
+        browser.js("window.drawing = setInterval(() => highball.setMode('interact'), 1);")
+        for _ in range(12):
+            browser.press(*at, kind="touch")
+            browser.release(kind="touch")
+        browser.js("clearInterval(window.drawing);")
+        assert browser.js("return down.splice(0);") == ["SW1"] * 12
+    assert browser.errors() == []
+
+
+def test_the_buttons_on_an_esp32_say_what_they_are_and_leave_the_holes_beside_them_alone(esp):
+    page, browser = esp, esp.browser
+    pitch = live_on_a_full_size_board(page)
+    held = "highball.state.parts.find((part) => part.id === 'ESP1').state.buttons"
+    for name, says, title, corners in (
+        ("en", "ESP1 · EN button: holds it in reset", "ESP1: EN button", ("G19", "G20", "H19", "H20")),
+        ("boot", "ESP1 · Boot button: puts GPIO0 at ground", "ESP1: Boot button", ("B19", "B20", "C19", "C20")),
+    ):
+        button = f"[data-part='ESP1'] [data-button='{name}']"
+        x, y = page.centre(f"{button} .esp32-button-body")
+        assert browser.js("return document.querySelector(arguments[0]).textContent;", f"{button} title") == f"{title}, released"
+        # It is 24 pixels wide to the pointer, a little more than is drawn,
+        # and tells it what it is.
+        for dx, dy in ((0, 0), (11, 0), (-11, 0), (0, 11), (0, -11), (3, 3), (-3, 3)):
+            browser.press(x + dx, y + dy)
+            page.wait(f"{held}.{name}")
+            assert browser.js("return document.querySelector('#hover').textContent;") == says, (dx, dy)
+            assert browser.js("return document.querySelector(arguments[0]).textContent;", f"{button} title") == f"{title}, held"
+            browser.release()
+            page.wait(f"!{held}.{name}")
+        assert page.count("#board .hole.same-net") == 0
+        # It lies between four holes, over a corner of each. They are holes
+        # all the same, corner and all.
+        for hole in corners:
+            hx, hy = page.hole(hole)
+            for part in (0, 0.18):
+                towards = part * pitch
+                browser.click(hx + (towards if x > hx else -towards), hy + (towards if y > hy else -towards))
+                page.wait("highball.state.drivers.length === 1")
+                assert page.session.state()["drivers"][0]["hole"] == hole
+                page.session.undrive(hole)
+                page.wait("highball.state.drivers.length === 0")
+        # And a little further out it is the board.
+        browser.move(x + 0.8 * pitch, y)
+        page.wait("document.querySelector('#hover').textContent === 'ESP1 · double-click for the console'")
+
+    # Neither two presses on a button nor one on it and one beside it, in
+    # either order, are a double click on the board; nor are two beside it
+    # with one on it in between.
+    x, y = page.centre("[data-button='en'] .esp32-button-body")
+    edge, beside = (x + 0.6 * pitch, y), (x + 0.75 * pitch, y)
+    for presses in ((edge, edge), (edge, beside), (beside, edge), (beside, edge, beside)):
+        for at in presses:
+            browser.click(*at)
+        time.sleep(0.5)
+        assert layout_of(page) == "board"
+        assert page.part("ESP1")["state"]["buttons"] == {"en": False, "boot": False}
+    browser.double_click(*beside)
+    page.wait("document.body.dataset.layout === 'console'")
+    page.click(".layouts [data-layout='board']")
+    page.wait("document.body.dataset.layout === 'board'")
+
+    # Turned round, the board has its buttons at the other end. There they
+    # are found, and no longer where they were.
+    page.session.update("ESP1", at="A21")
+    page.wait(f"{at_of('ESP1')} === 'A21'")
+    browser.press(*page.centre("[data-button='boot'] .esp32-button-cap"))
+    page.wait(f"{held}.boot && !{held}.en")
+    browser.release()
+    page.wait(f"!{held}.boot")
+    for one, other in (("G19", "H20"), ("B19", "C20")):
+        (x, y), (other_x, other_y) = page.hole(one), page.hole(other)
+        browser.move((x + other_x) / 2, (y + other_y) / 2)
+        page.wait("document.querySelector('#hover').textContent === 'ESP1 · double-click for the console'")
+        browser.move(x, y)
+        page.wait(f"document.querySelector('#hover').textContent.startsWith('{one} · under ESP1')")
+    # A picture of the board shows a held button as it is.
+    page.session.press("ESP1", "en")
+    page.wait(f"{held}.en")
+    svg = browser.js_async("return await (await highball.exportBoard('svg')).text();")
+    root = ET.fromstring(svg)
+    classes = [node.get("class", "").split() for node in root.iter()]
+    assert [c[1] for c in classes if "esp32-button-cap" in c] == ["down", "up"]
+    assert ".esp32-button-cap.down" in root.find("{http://www.w3.org/2000/svg}style").text
+    assert browser.errors() == []
+
+
+@machines.needs_esp32
+def test_the_en_button_on_the_page_starts_the_firmware_of_an_esp32_again(esp):
+    # The program keeps the number of its start in its flash, which EN does
+    # not touch, and prints it. The clock is stepped by hand, a little at a
+    # time, so that a machine with much to do takes longer and no more: a
+    # start is 0.3 s of the ESP32's time, and many times that of ours.
+    page, browser = esp, esp.browser
+    page.session.pause()
+    page.session.flash("ESP1", ROOT / "tests" / "firmware" / "esp32" / "flash.elf")
+    page.click(".layouts [data-layout='split']")
+    page.mode("interact")
+
+    def starts(count: int) -> None:
+        page.wait("document.querySelector('#console-status').textContent === 'ESP1: ready to start'")
+        for _ in range(10):
+            page.session.step("31ms")
+        page.wait(f"document.querySelector('#console-text').textContent.endsWith('flash: start {count}\\nflash: wrote {count}\\ndone\\n')")
+        assert page.part("ESP1")["state"]["boot"] == count
+
+    starts(1)
+    browser.press(*page.centre("[data-part='ESP1'] [data-button='en'] .esp32-button-cap"))
+    page.wait("document.querySelector('#console-status').textContent === 'ESP1: off'")
+    page.wait("!document.querySelector('#console-text').textContent.includes('flash:')")
+    assert page.part("ESP1")["state"]["status"] == "off"
+    browser.release()
+    starts(2)
+    assert "flash: start 1" not in serial(page)
+    assert browser.errors() == []
+
+
+@machines.needs_esp32
+def test_an_esp32_that_runs_is_lit_and_heard_and_typed_at(esp):
+    # The program says "echo" and sends back what is typed at it, and for
+    # every byte of that it turns GPIO2 over. The clock is stepped by hand,
+    # as it is in the test above.
+    page, browser = esp, esp.browser
+    page.session.pause()
+    page.mode("interact")
+    page.click(".layouts [data-layout='split']")
+    on_the_board = (
+        "const board = document.querySelector(\"#board [data-part='ESP1']\");"
+        "const pad = [...board.querySelectorAll('.computer-pin')].find((one) => one.querySelector('title').textContent.startsWith('ESP1.24 '));"
+        "return {"
+        "  lamp: getComputedStyle(board.querySelector('.computer-lamp')).fill,"
+        "  words: [...board.querySelectorAll('.esp32-legend')].map((text) => text.textContent),"
+        "  title: board.querySelector(':scope > title').textContent,"
+        "  pin: [pad.querySelector('title').textContent, getComputedStyle(pad).fill],"
+        "};"
+    )
+    dark, green, red, blue = "rgb(15, 59, 42)", "rgb(81, 207, 102)", "rgb(224, 49, 49)", "rgb(28, 126, 214)"
+    # What the page asks the server for besides its commands.
+    browser.js("const fetch = window.fetch; window.asked = []; window.fetch = (...args) => { window.asked.push(String(args[0])); return fetch(...args); };")
+
+    page.session.flash("ESP1", ROOT / "tests" / "firmware" / "esp32" / "echo.elf")
+    page.wait("document.querySelector('#console-status').textContent === 'ESP1: ready to start'")
+    seen = browser.js(on_the_board)
+    assert (seen["lamp"], seen["words"]) == (dark, ["ESP32-DevKitC V4", "ready"])
+    assert seen["title"] == "ESP1: ESP32-DevKitC V4, ready. Double-click for the console"
+    assert seen["pin"][0] == "ESP1.24 GPIO2 (A17): Z" and seen["pin"][1] not in (red, blue)
+
+    def time_passes_until(condition: str) -> None:
+        """A little of it at a time, as much as it takes."""
+        for _ in range(100):
+            page.session.step("5ms")
+            if browser.js(f"return Boolean({condition});"):
+                return
+            time.sleep(0.01)
+        page.wait(condition)
+
+    printed = "document.querySelector('#console-text').textContent"
+    time_passes_until(f"{printed}.endsWith('echo\\n')")
+    page.wait("document.querySelector('#console-status').textContent === 'ESP1: running'")
+    seen = browser.js(on_the_board)
+    assert (seen["lamp"], seen["words"]) == (green, ["ESP32-DevKitC V4", "running"])
+    assert seen["title"] == "ESP1: ESP32-DevKitC V4, running. Double-click for the console"
+    assert seen["pin"] == ["ESP1.24 GPIO2 (A17): 0", blue]
+
+    # A click on the console, and the keys are the ESP32's. A byte that has
+    # arrived is on the board as well: the pad of GPIO2 is red, then blue.
+    assert hint(page) == "Click the console to type at ESP1."
+    page.click("#console-text")
+    page.wait("highball.console.typed === 'ESP1'")
+    for typed, level, color in (("h", "1", red), ("i", "0", blue)):
+        before = browser.js(f"return {printed};")
+        browser.keys(typed)
+        time_passes_until(f"{printed} !== {json.dumps(before)}")
+        assert browser.js(f"return {printed};") == before + typed
+        page.wait(f"[...document.querySelectorAll('#board .computer-pin title')].some((title) => title.textContent === 'ESP1.24 GPIO2 (A17): {level}')")
+        assert browser.js(on_the_board)["pin"] == [f"ESP1.24 GPIO2 (A17): {level}", color]
+
+    # Its console is its serial port all the while. An ESP32 has no picture,
+    # and the page never asks for one.
+    assert not shown(page, "#console-screen") and shown(page, "#console-text")
+    assert [url for url in browser.js("return window.asked;") if "screen" in url] == []
+
+    # The circuit board says that it is running, too, and that it is not
+    # once EN holds it in reset.
+    page.click(".views [data-view='pcb']")
+    page.wait("document.querySelector(\"#pcb [data-part='ESP1']\")")
+    titles = "[...document.querySelectorAll(\"#pcb [data-part='ESP1'] > title, #pcb [data-area='ESP1'] > title\")].map((title) => title.textContent)"
+    drill = "document.querySelector(\"#pcb [data-pad='ESP1.24']\").nextElementSibling.getAttribute('class')"
+    board = "ESP1: ESP32-DevKitC V4, {} (socket-2x19-25.4mm). Double-click for the console"
+    assert browser.js(f"return [{titles}, {drill}];") == [[board.format("running")] * 2, "pcb-drill lv-0"]
+    page.session.press("ESP1", "en")
+    page.session.step("1ms")
+    page.wait(f"{titles}[0].includes(', off ')")
+    assert browser.js(f"return [{titles}, {drill}];") == [[board.format("off")] * 2, "pcb-drill lv-z"]
+    assert browser.errors() == []
+
+
+@machines.needs_esp32
+def test_an_esp32_that_cannot_run_says_why(esp):
+    page, browser = esp, esp.browser
+    page.session.pause()
+    page.click("[data-part='ESP1'] .esp32-can")
+    page.wait("highball.ui.selected === 'ESP1' && document.querySelector('#selection input.firmware')")
+    page.session.flash("ESP1", image="missing.bin")
+    page.session.step("1ms")
+    page.wait("highball.state.parts.find((part) => part.id === 'ESP1').state.status === 'failed'")
+    message = page.part("ESP1")["state"]["message"]
+    assert "missing.bin" in message
+
+    # In the panel, among the diagnostics, and by the pointer on the board
+    # and on the status of its console.
+    rows = "return Object.fromEntries([...document.querySelectorAll('#selection .fields tr')].map((row) => [row.cells[0].textContent, row.cells[1].textContent]));"
+    panel = browser.js(rows)
+    assert (panel["Status"], panel[""]) == ("cannot run", message)
+    assert message in browser.js("return document.querySelector('#diagnostics li.sev-warning').textContent;")
+    title = "document.querySelector(\"[data-part='ESP1'] > title\").textContent"
+    assert browser.js(f"return {title};") == f"ESP1: ESP32-DevKitC V4, failed ({message}). Double-click for the console"
+    page.click(".layouts [data-layout='split']")
+    status = browser.js("const status = document.querySelector('#console-status'); return [status.textContent, status.title];")
+    assert status == ["ESP1: cannot run", message]
+    assert hint(page) == "ESP1 is not running: there is nothing to type at."
+    page.click(".layouts [data-layout='board']")
+
+    # With a program that is there, all of that is over.
+    page.session.flash("ESP1", ROOT / "tests" / "firmware" / "esp32" / "echo.elf")
+    page.wait(f"{title} === 'ESP1: ESP32-DevKitC V4, ready. Double-click for the console'")
+    panel = browser.js(rows)
+    assert panel["Status"] == "ready to start" and "" not in panel
+    assert browser.errors() == []
+
+
+def test_the_panel_and_the_console_of_an_esp32(esp):
+    page, browser = esp, esp.browser
+    # Time stands still here, so that the board stays as it was flashed,
+    # whatever would run it.
+    page.session.pause()
+    page.wait("highball.state.running === false")
+    page.click("[data-part='ESP1'] .esp32-can")
+    page.wait("highball.ui.selected === 'ESP1' && document.querySelector('#selection input.firmware')")
+    panel = browser.js("return document.querySelector('#selection').textContent;")
+    assert "ESP32-DevKitC V4" in panel and "nothing flashed" in panel
+    # It has a supply of its own, whether or not EN lets it go.
+    power = "[...document.querySelectorAll('#selection .fields tr')].find((row) => row.cells[0].textContent === 'Power').cells[1].textContent"
+    on = "its own: 3.3 V, 5 V and ground are on its pins"
+    assert browser.js(f"return {power};") == on
+    page.session.press("ESP1", "en")
+    page.wait(f"{power} === 'its own; held in reset while EN reads 0'")
+    page.session.release("ESP1", "en")
+    page.wait(f"{power} === {json.dumps(on)}")
+    # Every pin, with what is printed beside it where that is not its name.
+    assert page.count("#selection .pins tr") == 39 and "GPIO36 (VP)" in panel and "GPIO34 (" not in panel
+
+    # What it starts in: the image of its flash, or a program. Not a kernel.
+    fields = browser.js(
+        "return [...document.querySelectorAll('#selection input.firmware')].map((field) => [field.dataset.field, field.value, field.title]);"
+    )
+    assert [field[:2] for field in fields] == [["image", ""], ["elf", ""]]
+    assert "ESP-IDF, Arduino or MicroPython" in fields[0][2] and "nothing under it" in fields[1][2]
+    type_in = "const field = document.querySelector(`#selection input[data-field='${arguments[0]}']`); field.focus(); field.value = arguments[1];"
+    browser.js(type_in, "image", "firmware/app.bin")
+    page.click("#selection button.flash")
+    page.wait("highball.state.parts.find((part) => part.id === 'ESP1').firmware?.image === 'firmware/app.bin'")
+    assert page.part("ESP1")["firmware"] == {"image": "firmware/app.bin"}
+    page.wait("[...document.querySelectorAll('#toasts .toast')].some((toast) => toast.textContent.startsWith('Flashed ESP1'))")
+    page.wait("document.querySelector('#selection .fields').textContent.includes('ready to start')")
+
+    # One of the two: with both filled in, the server refuses, in its words.
+    browser.js(type_in, "elf", "firmware/blink.elf")
+    page.click("#selection button.flash")
+    refused(page, 'ESP1: an ESP32 starts in an "image" or in an "elf", not in both')
+    assert page.part("ESP1")["firmware"] == {"image": "firmware/app.bin"}
+    browser.js(type_in, "image", "")
+    page.click("#selection button.flash")
+    page.wait("highball.state.parts.find((part) => part.id === 'ESP1').firmware?.elf === 'firmware/blink.elf'")
+    assert page.part("ESP1")["firmware"] == {"elf": "firmware/blink.elf"}
+
+    # A double click on it opens its console. That is its serial port and
+    # nothing else: an ESP32 has no picture, and none is waited for.
+    browser.double_click(*page.centre("[data-part='ESP1'] .esp32-can"))
+    page.wait("document.body.dataset.layout === 'console'")
+    assert browser.js("return highball.console;") == {"screen": None, "computer": "ESP1", "text": "", "typing": False, "typed": None}
+    assert not shown(page, "#console-screen") and shown(page, "#console-text")
+    assert browser.js("return document.querySelector('#console-status').textContent;") == "ESP1: ready to start"
+    assert hint(page) == "ESP1 is not running: there is nothing to type at."
+    assert "Nothing has been printed on the serial port yet." in serial(page)
+    # Beside a screen that some other computer could use, it is still so.
+    page.session.place("screen", at="A26")
+    page.wait("highball.state.parts.some((part) => part.id === 'SCR1')")
+    assert not shown(page, "#console-screen")
+    assert browser.errors() == []
+
+
+def test_the_words_about_the_console_speak_of_a_screen_where_there_can_be_one(empty):
+    page, browser = empty, empty.browser
+    words = "return [document.querySelector('#hint').textContent, document.querySelector(\".layouts [data-layout='console']\").title];"
+    bring_back = "Click it to type. Board and Split, in the toolbar, bring the board back."
+    with_screen = [
+        f"The console of a computer on the board: its screen, and what it prints on its serial port. {bring_back}",
+        "The console of a computer on the board: its screen and its serial port (3)",
+    ]
+    without = [
+        f"The console of a computer on the board: what it prints on its serial port. {bring_back}",
+        "The console of a computer on the board: its serial port (3)",
+    ]
+    page.session.pause()
+    page.session.new("full")
+    page.wait("highball.state.board === 'full'")
+    page.click(".layouts [data-layout='console']")
+    page.wait("document.body.dataset.layout === 'console'")
+    # With no computer on the board, whichever comes may have one. An ESP32
+    # has none; the other two kinds have.
+    assert browser.js(words) == with_screen
+    for kind, at, part_id, expected in (("esp32", "I3", "ESP1", without), ("computer", "G3", "CPU1", with_screen), ("raspberry_pi", "G3", "PI1", with_screen)):
+        page.session.place(kind, at=at)
+        page.wait(f"document.querySelector('#console-status').textContent.startsWith('{part_id}: ')")
+        assert browser.js(words) == expected, kind
+        page.session.remove(part_id)
+        page.wait("document.querySelector('#console-status').textContent === 'There is no computer on the board.'")
+    # With two of them there, it is the one whose console is showing.
+    page.session.place("esp32", at="I3")
+    page.session.place("computer", at="G30")
+    page.wait("document.querySelectorAll('#console-computer option').length === 2")
+    for part_id, expected in (("CPU1", with_screen), ("ESP1", without)):
+        browser.js("const picker = document.querySelector('#console-computer'); picker.value = arguments[0]; picker.dispatchEvent(new Event('change'));", part_id)
+        page.wait(f"highball.console.computer === '{part_id}'")
+        assert browser.js(words) == expected, part_id
+
+
+def test_every_pad_on_the_circuit_board_answers_the_pointer(empty):
+    page, browser = empty, empty.browser
+    page.session.pause()
+    page.session.new("full")
+    # One of every part whose outline goes round its own pads and can be
+    # pressed, and some that have theirs in the open.
+    page.session.place("esp32", at="I3")
+    page.session.place("computer", at="G23")
+    page.session.place("raspberry_pi", at="G34")
+    page.session.place("screen", at="A58")
+    page.session.place("button", id="SW1", a="J56", b="J59")
+    page.session.place("switch", id="SW2", a="G56", b="G59")
+    page.session.place("resistor", a="B55", b="B57")
+    page.session.wire("D17", "A55")
+    page.session.connect("PI1.GPIO17", "SW1.a")
+    page.session.connect("SCR1.IN", "CPU1.VIDEO")
+    page.session.connect("SW2.a", "CPU1.GP0")
+    page.wait("document.querySelectorAll('#board .part').length === 7")
+    browser.keys("p")
+    page.wait("highball.pcb?.stats.parts === 7 && document.querySelectorAll('#pcb .pcb-part').length === 7")
+    board = page.session.pcb()
+
+    # What is found in the middle of a pad is that pad, on all of the board.
+    pads = [f"{part['id']}.{pad['n']}" for part in board["parts"] for pad in part["pads"]]
+    assert len(pads) == 38 + 20 + 40 + 3 + 2 + 2 + 2
+    silent = browser.js(
+        "return [...document.querySelectorAll('#pcb [data-pad]')].filter((pad) => {"
+        "  pad.scrollIntoView({ block: 'center', inline: 'center' });"
+        "  const box = pad.getBoundingClientRect();"
+        "  return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) !== pad;"
+        "}).map((pad) => pad.dataset.pad);"
+    )
+    assert silent == []
+
+    def point_at(pad: str) -> tuple[float, float]:
+        browser.js("document.querySelector(arguments[0]).scrollIntoView({ block: 'center', inline: 'center' });", f"[data-pad='{pad}']")
+        at = page.centre(f"#pcb [data-pad='{pad}']")
+        # (By way of a corner: where the mouse has not moved, nothing answers.)
+        browser.move(0, 0)
+        browser.move(*at)
+        return at
+
+    # It says which pad it is, and marks the copper of its net; the tooltip
+    # has the name of the pin.
+    nets = {net["name"]: net for net in board["nets"]}
+    for pad, pin, other in (("ESP1.24", "GPIO2", "R1.1"), ("PI1.11", "GPIO17", "SW1.1"), ("SCR1.3", "IN", None), ("SW2.1", "a", None), ("SW1.1", "a", "PI1.11")):
+        point_at(pad)
+        page.wait(f"document.querySelector('#hover').textContent.startsWith('{pad} · net ')")
+        name = re.match(r"\S+ · net (\S+) · ", hover(page))[1]
+        assert hover(page).endswith(f"{len(nets[name]['pads'])} pads · {nets[name]['length']} mm of track")
+        marked = browser.js("return [...document.querySelectorAll('#pcb [data-pad].same-net')].map((pad) => pad.dataset.pad);")
+        on_the_net = [f"{one['part']}.{one['n']}" for one in nets[name]["pads"]]
+        assert sorted(marked) == sorted(on_the_net) and pad in marked and (other is None or other in marked)
+        title = browser.js("return document.querySelector(arguments[0]).textContent;", f"#pcb [data-pad='{pad}'] title")
+        assert title == f"{pad} {pin} · net {name}"
+
+    # One that no net goes to says so.
+    point_at("ESP1.7")
+    page.wait("document.querySelector('#hover').textContent === 'ESP1.7 · not connected'")
+
+    # Every track answers as well, all along it, and most of them run under
+    # the outline of some part.
+    counted = browser.js(
+        """
+        const counted = { open: 0, under: 0, silent: [] };
+        for (const line of document.querySelectorAll('#pcb .pcb-track')) {
+          const length = line.getTotalLength(), net = line.dataset.net;
+          line.scrollIntoView({ block: 'center', inline: 'center' });
+          for (let at = length / 20; at < length; at += length / 10) {
+            const on = line.getPointAtLength(at).matrixTransform(line.getScreenCTM());
+            // (A long one has its ends out of sight.)
+            const over = document.elementFromPoint(on.x, on.y);
+            if (!over?.closest('#pcb')) continue;
+            over.dispatchEvent(new PointerEvent('pointermove', { clientX: on.x, clientY: on.y, bubbles: true }));
+            const said = document.querySelector('#hover').textContent;
+            const marked = [...document.querySelectorAll('#pcb .same-net')].map((node) => node.dataset.net);
+            counted[over.closest('[data-net]') ? 'open' : 'under'] += 1;
+            // (Two nets may cross there, on the two sides of the board: it is the upper one that answers.)
+            const [, named] = said.match(/net (\\S+) ·/) ?? [];
+            if (!named || !marked.length || marked.some((one) => one !== named)) counted.silent.push([net, said]);
+          }
+        }
+        return counted;
+        """
+    )
+    assert counted["silent"] == [] and counted["open"] > 10 and counted["under"] > 10, counted
+
+    # All over the outline of a part, what is not a pad of it is the part,
+    # by the tooltip. (A tooltip is the title of the nearest thing with one.)
+    # The outermost places are three pixels inside, however flat a part lies:
+    # on the edge itself it may be the board beside it that answers.
+    tooltips = (
+        "const box = document.querySelector(arguments[0]).getBoundingClientRect(), found = new Set();"
+        "const place = (from, size, step) => from + 3 + ((size - 6) * step) / 30;"
+        "for (let across = 0; across <= 30; across++) for (let down = 0; down <= 30; down++) {"
+        "  let node = document.elementFromPoint(place(box.x, box.width, across), place(box.y, box.height, down));"
+        "  if (!node?.closest('#pcb')) continue;"
+        "  while (node && !node.querySelector(':scope > title')) node = node.parentElement;"
+        "  found.add(node ? node.querySelector(':scope > title').textContent : 'nothing with a tooltip');"
+        "}"
+        "return [...found];"
+    )
+    for part_id, pad in (("ESP1", "ESP1.10"), ("PI1", "PI1.20"), ("SCR1", "SCR1.2"), ("SW1", "SW1.1"), ("CPU1", "CPU1.5")):
+        point_at(pad)
+        found = browser.js(tooltips, f"#pcb [data-part='{part_id}'] .silk-body")
+        title = browser.js("return document.querySelector(arguments[0]).textContent;", f"#pcb [data-part='{part_id}'] > title")
+        assert title.startswith(f"{part_id}: ") and [text for text in found if not text.startswith(f"{part_id}.")] == [title]
+
+    # A pad inside the outline of a part is still a place on that part: the
+    # hand is over it, and a press there is a press on the part.
+    for pad, part_id in (("ESP1.24", "ESP1"), ("ESP1.1", "ESP1"), ("PI1.11", "PI1"), ("SCR1.2", "SCR1")):
+        at = point_at(pad)
+        page.wait("getComputedStyle(document.querySelector('#pcb')).cursor === 'pointer'")
+        browser.double_click(*at)
+        page.wait("document.body.dataset.layout === 'console'")
+        assert part_id in browser.js("return [highball.ui.consoleComputer, highball.ui.consoleScreen];")
+        page.click(".layouts [data-layout='board']")
+        page.wait("document.body.dataset.layout === 'board'")
+    browser.press(*point_at("SW1.2"))
+    page.wait("highball.state.parts.find((part) => part.id === 'SW1').state.closed")
+    browser.release()
+    page.wait("!highball.state.parts.find((part) => part.id === 'SW1').state.closed")
+    browser.click(*point_at("SW2.1"))
+    page.wait("highball.state.parts.find((part) => part.id === 'SW2').state.closed")
+    # The pads of the module are beside its outline, and those of a resistor
+    # are no more to be pressed than the rest of it.
+    for pad in ("CPU1.1", "R1.1"):
+        point_at(pad)
+        page.wait("getComputedStyle(document.querySelector('#pcb')).cursor === 'auto'")
+    # None of this is in a picture of the board.
+    svg = browser.js_async("return await (await highball.exportBoard('svg')).text();")
+    assert "pcb-area" not in svg and svg.count("<title>ESP1: ") == 1
+
+
+def test_an_esp32_on_the_circuit_board(esp):
+    page, browser = esp, esp.browser
+    browser.keys("p")
+    page.wait("document.querySelector(\"#pcb [data-part='ESP1'] rect.silk\")")
+    board = page.session.pcb()
+    socket = next(part for part in board["parts"] if part["id"] == "ESP1")
+    assert socket["footprint"] == "socket-2x19-25.4mm" and len(socket["pads"]) == 38
+
+    # Two rows of sockets inside the outline of the board that plugs into
+    # them, which is 27.94 mm by 48.26 mm, with its name.
+    scale = 24 / 2.54
+    outline = browser.js(
+        "const outline = document.querySelector(\"#pcb [data-part='ESP1'] rect.silk\");"
+        "return [Number(outline.getAttribute('width')), Number(outline.getAttribute('height'))];"
+    )
+    assert sorted(round(side / scale, 1) for side in outline) == [27.9, 48.3]
+    # Its antenna is outlined where the layout has it, over the end.
+    drawn = browser.js(
+        "const antenna = document.querySelector(\"#pcb [data-part='ESP1'] .pcb-antenna\");"
+        "return ['x', 'y', 'width', 'height'].map((side) => Number(antenna.getAttribute(side)));"
+    )
+    expected = [socket["antenna"][side] * scale for side in ("x", "y", "width", "height")]
+    margin = 12  # beside the board, in the drawing
+    assert [round(side - margin * (index < 2), 1) for index, side in enumerate(drawn)] == [round(side, 1) for side in expected]
+    words = browser.js("return [...document.querySelectorAll(\"#pcb [data-part='ESP1'] text\")].map((text) => text.textContent);")
+    assert words == ["ESP32-DevKitC V4", "ESP1", "antenna", "USB"]
+    # Pad 1 is the square one. It is at the antenna's end, and that is
+    # where "antenna" is printed.
+    pads = browser.js("return [...document.querySelectorAll(\"#pcb [data-pad^='ESP1.']\")].map((pad) => [pad.dataset.pad, pad.tagName]);")
+    assert len(pads) == 38 and [name for name, tag in pads if tag == "rect"] == ["ESP1.1"]
+    distance = (
+        "const middle = (node) => { const box = node.getBoundingClientRect(); return [box.x + box.width / 2, box.y + box.height / 2]; };"
+        "const [x, y] = middle(document.querySelector(\"#pcb [data-pad='ESP1.1']\"));"
+        "const texts = [...document.querySelectorAll(\"#pcb [data-part='ESP1'] text\")];"
+        "return ['antenna', 'USB'].map((word) => {"
+        "  const [tx, ty] = middle(texts.find((text) => text.textContent === word));"
+        "  return Math.hypot(tx - x, ty - y);"
+        "});"
+    )
+    antenna, usb = browser.js(distance)
+    assert antenna < usb / 3
+
+    # A double click anywhere in the outline opens the console.
+    left, top, width, height = browser.js(
+        "const box = document.querySelector(\"#pcb [data-part='ESP1'] rect.silk\").getBoundingClientRect();"
+        "return [box.x, box.y, box.width, box.height];"
+    )
+    places = [(left + width * across, top + height * 0.3) for across in (0.3, 0.7)]
+    for place in places:
+        browser.double_click(*place)
+        page.wait("document.body.dataset.layout === 'console'")
+        assert browser.js("return highball.console.computer;") == "ESP1"
+        page.click(".layouts [data-layout='board']")
+        page.wait("document.body.dataset.layout === 'board'")
+    # Two quick clicks in two places of it are two clicks.
+    time.sleep(0.5)  # (the first of them is no pair with the last one above)
+    for place in places:
+        browser.click(*place)
+    time.sleep(0.2)
+    assert layout_of(page) == "board"
+    assert browser.errors() == []

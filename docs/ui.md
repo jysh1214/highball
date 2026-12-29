@@ -30,10 +30,11 @@ shows: the board with its palette and panels, a
 [computer's console](computers.md#the-console) alone, or the two side by
 side with the board on the left. The console is a computer's screen at full
 size (for a [Raspberry Pi](raspberry-pi.md), its own display) and what it
-prints on its serial port. Double-clicking a screen or a
-computer opens it, in any mode and on the circuit board as well, and it can
-be typed at: while it has the keyboard, the keys below are the computer's,
-not the page's.
+prints on its serial port; an [ESP32](esp32.md) has no picture, and its
+console is the serial port alone. Double-clicking a screen or a computer (two
+clicks in one place) opens it, in any mode and on the circuit board as well,
+and it can be typed at: while it has the keyboard, the keys below are the
+computer's, not the page's.
 
 ## Modes
 
@@ -49,28 +50,39 @@ Three modes, so that a click never has two meanings:
 drops with its middle under the pointer and pin 1 in row F; a two-lead part
 takes one click per lead (for an LED the first click is the anode). A
 computer drops like a wide chip, a Raspberry Pi like a very wide one
-(twenty columns), and a screen's three pins go in any row:
-its panel hangs off the nearer edge of the board, and the drawing grows to
-take it in.
+(twenty columns), and an ESP32 across the whole board, with pin 1 in row I
+or J; the holes under it are ringed, and are left to wires. A screen's three
+pins go in any row: its panel hangs off the nearer edge of the board, and the
+drawing grows to take it in, as it does for an ESP32's antenna.
 Shift-click keeps the tool for another part of the same kind. Drag a part to
 move it; grab a two-lead part near one end to move just that lead. `R` turns
-the selected chip around, `Delete` removes the selected part. While you move
-something, the outline is green where it fits and red where it does not, and
-the status bar says why.
+the selected chip or ESP32 around, `Delete` removes the selected part. While
+you move something, the outline is green where it fits and red where it does
+not, and the status bar says why. A lead that is let go more than two holes'
+distance from any hole stays where it was.
 
 **Wire.** Click a hole, then another. Free holes are outlined; hovering a
 hole marks every hole on the same net. If both holes are free the wire goes
 exactly there. If one already holds a lead (a chip pin, say), the wire lands
-on the nearest free hole of the same strip. Click a wire to select it, then
-recolor it in the panel or press `Delete`.
+on the nearest free hole of the same strip. While you run it, it is red where
+there is none, and the status bar says why. Click a wire to select it, then
+recolor it in the panel or press `Delete`; drag one of its ends to move that
+end to another hole. (A click on the end itself selects its wire; one beside
+it, still at that hole, begins another wire there.) The holes under the board
+of an [ESP32](esp32.md#the-part) and under its antenna show through it, and a
+wire begins or ends in one of them as in any other.
 
 **Interact.** Hold a push button, click a toggle switch (it looks like a
 push button, and its cap stays down while it is closed). Click a hole to
 clip a signal onto it: `1`, then `0`, then released. Shift-click clips on a
 1 Hz clock. (A click on a computer or on a screen's panel is not a click on
 a hole under it: to work one of a computer's pins, click another hole of
-its strip.) Holes are tinted with their live level: red for 1, blue for 0,
-orange for unknown, paler when the level is only weakly held.
+its strip.) The board of an ESP32 is see-through: a click on a hole under it
+is a click on that hole, and anywhere else on it a click on the board. Its
+two buttons, **EN** and **Boot**, are held with the pointer as any push button
+is: [what they do](esp32.md#the-part). Holes are tinted with their live
+level: red for 1, blue for 0, orange for unknown, paler when the level is
+only weakly held.
 
 ## Keys
 
@@ -90,6 +102,12 @@ None of these apply while a [console is being typed at](computers.md#the-console
 every key then goes to the computer. Click outside the console to have
 them back. (If the computer stops meanwhile, the keys go nowhere rather
 than back to the page, and `Esc` is what gives them back.)
+
+Nor do they while something is typed into a field of the panel on the
+right. There `Esc` gives up what was typed, and a resistor's value is set by
+`Enter` or by a press on the board. (If the part goes meanwhile, by itself
+or because another project was opened, the rest of what is typed goes
+nowhere, and `Esc` gives the keys back here too.)
 
 ## Toolbar and panels
 
@@ -115,11 +133,11 @@ The right-hand panel shows:
 - **Selection**: the selected part and its parameters (a resistor's value,
   an LED's or wire's color). For a chip, every pin with its hole and live
   level. For a computer, what it is doing, and its
-  [firmware](computers.md#firmware): the files it boots from, with a button
-  that flashes them and starts it afresh. What is typed there stays until
-  it is flashed or another part is selected, whatever the board does
-  meanwhile. In the PCB view its place is taken
-  by **Circuit board**: the
+  [firmware](computers.md#firmware): the files it boots from (for an ESP32
+  the image of its flash, or a program), with a button that flashes them and
+  starts it afresh. What is typed there stays until it is flashed, another
+  part is selected or another project is opened, whatever the board does
+  meanwhile. In the PCB view its place is taken by **Circuit board**: the
   board's size, how much track and how many vias it took, and whether
   everything could be routed.
 - **Diagnostics**: what is wrong with the circuit right now

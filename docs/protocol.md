@@ -44,8 +44,9 @@ by number or name (`"U1.3"`, `"U1.1Y"`, `"LED1.anode"`).
 number means nanoseconds.
 
 **Dry runs.** `place`, `update` and `connect` accept `"dry_run": true`: the
-command is checked exactly as usual and reports where the pins would land,
-but nothing changes.
+command is checked exactly as usual and reports where the pins would land
+(and for an ESP32 which holes its board and its antenna would be over,
+`wire_only`), but nothing changes.
 
 ## Editing
 
@@ -62,6 +63,13 @@ but nothing changes.
 joins two nets with a wire and chooses free holes on their strips itself,
 which is usually what a script wants; `place` with kind `wire` puts a wire
 in two exact holes. Every edit is an undo step.
+
+A hole takes one lead, and a hole that a part covers takes none
+(`hole_occupied`, `hole_blocked`). The holes under the board of an
+[ESP32](esp32.md#the-part) and under its antenna are the exception: they take
+the end of a wire, and no other lead. Its entry in `state` lists them as
+`wire_only`, and `connect` chooses one of them only where a strip has no hole
+in the open. No two ESP32s are over one hole.
 
 ## Computers
 
@@ -88,6 +96,15 @@ the project lives, the firmware is named from there in what `save` returns.
 A [Raspberry Pi](raspberry-pi.md) is a computer in all of this: it is
 placed as kind `raspberry_pi`, and `flash` takes a `dtb` (the kernel's
 device tree) and an `sd` (the image of its card) for it besides.
+
+So is an [ESP32](esp32.md): it is placed as kind `esp32`, and `flash`
+takes for it an `image` (of its flash) or an `elf`, and none of the other
+fields. It has no picture, and `screen` answers so (`"source": null`). Its
+`state` says what its six strapping pins read as it started (`strap`), and
+which of the two buttons on its board are held
+(`"buttons": {"en": false, "boot": false}`). `press`, `release` and
+`set_switch` take a `button` for those:
+`{"cmd": "press", "id": "ESP1", "button": "en"}`.
 
 Computers run only where the session is held by a host that can start them:
 `highball serve` and the Python package both are. The core alone accepts the
@@ -129,7 +146,8 @@ on a screen as plain bytes. See [Computers](computers.md#from-a-script).
 | `pause` | Stop the clock; time then moves only on `step` and `settle` |
 | `save_file` | Write the project back to the file the server was started with |
 
-The server's `state` also carries `running`, `speed` and `file`.
+The server's `state` also carries `running`, `speed` and `file`: the whole
+path of the project file, or `null` when it was started without one.
 
 ### Who may connect
 

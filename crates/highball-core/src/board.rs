@@ -313,8 +313,44 @@ impl Strip {
 pub struct Footprint {
     /// Hole of each pin; index 0 is pin 1.
     pub pins: Vec<Hole>,
-    /// Holes hidden under the body (only wide packages cover any).
-    pub blocked: Vec<Hole>,
+    /// Holes under the body, between its two rows of pins (only wide
+    /// packages cover any).
+    pub covered: Vec<Hole>,
+}
+
+/// The row that faces `row` across the centre channel, `width` hole pitches
+/// away, if there is a row of holes there.
+fn facing_row(row: u8, width: u8) -> Option<u8> {
+    let lower = row >= 5;
+    let y = row_y(row);
+    let other = if lower {
+        y - width as i32
+    } else {
+        y + width as i32
+    };
+    y_row(other).filter(|other| (*other >= 5) != lower)
+}
+
+/// Where pin 1 of a package `width` pitches wide can go, as a refusal says
+/// it: the rows of the lower block from which the package reaches a row of
+/// the upper one, and those of the upper block, where it is turned around.
+fn where_pin_1_goes(width: u8) -> String {
+    let rows = |lower: bool| {
+        let rows: Vec<String> = (0..10)
+            .filter(|row| (*row >= 5) == lower && facing_row(*row, width).is_some())
+            .map(|row| ROW_LETTERS[row as usize].to_string())
+            .collect();
+        match rows.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            _ => rows.concat(),
+        }
+    };
+    match (rows(true), rows(false)) {
+        (lower, upper) if lower.is_empty() || upper.is_empty() => String::new(),
+        (lower, upper) => {
+            format!(" (put pin 1 in row {lower}, or in row {upper} to turn it around)")
+        }
+    }
 }
 
 /// Work out the footprint of a DIP whose pin 1 sits in `pin1`.
@@ -329,23 +365,49 @@ pub fn dip_footprint(
     pin_count: usize,
     width: u8,
 ) -> Result<Footprint> {
+    two_row_footprint(board, pin1, pin_count, width, None)
+}
+
+/// [`dip_footprint`] for something that stands on two rows of pins as a DIP
+/// does and is not one: a board 1.0" wide, say. `what` is how a refusal
+/// calls it (`"an ESP32"`).
+pub fn board_footprint(
+    board: BoardKind,
+    pin1: Hole,
+    pin_count: usize,
+    width: u8,
+    what: &str,
+) -> Result<Footprint> {
+    two_row_footprint(board, pin1, pin_count, width, Some(what))
+}
+
+/// Where two rows of pins land, and why they do not: in the words for a
+/// DIP, or for what is `named`.
+fn two_row_footprint(
+    board: BoardKind,
+    pin1: Hole,
+    pin_count: usize,
+    width: u8,
+    named: Option<&str>,
+) -> Result<Footprint> {
     let Hole::Term { row, col } = board.check(pin1)? else {
-        bail!(
-            "bad_placement",
-            "a DIP chip cannot sit on a power rail (pin 1 at {pin1})"
-        );
+        match named {
+            None => bail!(
+                "bad_placement",
+                "a DIP chip cannot sit on a power rail (pin 1 at {pin1})"
+            ),
+            Some(what) => bail!(
+                "bad_placement",
+                "{what} cannot sit on a power rail (pin 1 at {pin1})"
+            ),
+        }
     };
     let per_side = (pin_count / 2) as i32;
     let lower = row >= 5;
     let y1 = row_y(row);
-    let y2 = if lower {
-        y1 - width as i32
-    } else {
-        y1 + width as i32
-    };
-    let row2 = match y_row(y2) {
-        Some(other) if (other >= 5) != lower => other,
-        _ => bail!(
+    let row2 = match (facing_row(row, width), named) {
+        (Some(other), _) => other,
+        (None, None) => bail!(
             "bad_placement",
             "a DIP with pin 1 at {pin1} would not straddle the centre channel{}",
             if width == 3 {
@@ -354,15 +416,30 @@ pub fn dip_footprint(
                 ""
             }
         ),
+        // It may well straddle the channel, and still have its other row
+        // of pins where there are no holes.
+        (None, Some(what)) => bail!(
+            "bad_placement",
+            "{what} with pin 1 at {pin1} does not fit across the board: its two rows of pins \
+             are {width} holes apart{}",
+            where_pin_1_goes(width)
+        ),
     };
+    let y2 = row_y(row2);
     let dir: i32 = if lower { 1 } else { -1 };
     let x1 = col as i32 - 1;
     let x_last = x1 + dir * (per_side - 1);
     if x_last < 0 || x_last >= board.cols() as i32 {
-        bail!(
-            "bad_placement",
-            "a {pin_count}-pin DIP with pin 1 at {pin1} runs off the board"
-        );
+        match named {
+            None => bail!(
+                "bad_placement",
+                "a {pin_count}-pin DIP with pin 1 at {pin1} runs off the board"
+            ),
+            Some(what) => bail!(
+                "bad_placement",
+                "{what} with pin 1 at {pin1} runs off the board: it is {per_side} holes long"
+            ),
+        }
     }
     let column = |x: i32| (x + 1) as u16;
 
@@ -380,18 +457,58 @@ pub fn dip_footprint(
         });
     }
 
-    let mut blocked = Vec::new();
+    let mut covered = Vec::new();
     for y in (y1.min(y2) + 1)..y1.max(y2) {
-        if let Some(covered) = y_row(y) {
+        if let Some(under) = y_row(y) {
             for i in 0..per_side {
-                blocked.push(Hole::Term {
-                    row: covered,
+                covered.push(Hole::Term {
+                    row: under,
                     col: column(x1 + dir * i),
                 });
             }
         }
     }
-    Ok(Footprint { pins, blocked })
+    Ok(Footprint { pins, covered })
+}
+
+/// The antenna of a board that stands on two rows of pins: it reaches out
+/// beyond the end of the board where pin 1 is, in the middle of the board's
+/// width. In hundredths of a millimetre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Antenna {
+    /// How far it reaches beyond the end of the board.
+    pub reach: u32,
+    pub width: u32,
+}
+
+/// From one hole to the next, in hundredths of a millimetre.
+const PITCH: u32 = 254;
+/// How wide the opening of a hole is, in hundredths of a millimetre.
+const OPENING: u32 = 100;
+
+/// The holes under the `antenna` of a board that stands on `pins`, which
+/// count round it as a DIP's do. The board ends half a pitch beyond pin 1.
+///
+/// A hole that the antenna is over only a part of is under it as well.
+pub fn antenna_holes(board: BoardKind, pins: &[Hole], antenna: Antenna) -> Vec<Hole> {
+    let [first, second, .., last] = pins else {
+        return Vec::new();
+    };
+    let pitches = |hundredths: u32| hundredths as f32 / PITCH as f32;
+    let ((x1, y1), (x2, _), (_, facing)) = (first.pos(board), second.pos(board), last.pos(board));
+    // From pin 1 away from the others, and across from the middle between
+    // the two rows.
+    let outwards = x1 - x2;
+    let middle = (y1 + facing) / 2.0;
+    let (tip, side) = (0.5 + pitches(antenna.reach), pitches(antenna.width) / 2.0);
+    let half_a_hole = pitches(OPENING) / 2.0;
+    let mut holes = board.holes();
+    holes.retain(|hole| {
+        let (x, y) = hole.pos(board);
+        let beyond = (x - x1) * outwards;
+        beyond > 0.0 && beyond - half_a_hole < tip && (y - middle).abs() - half_a_hole < side
+    });
+    holes
 }
 
 /// Where a single row of `pin_count` pins lands when pin 1 sits in `pin1`:
@@ -569,7 +686,7 @@ mod tests {
                 "E5"
             ]
         );
-        assert!(fp.blocked.is_empty());
+        assert!(fp.covered.is_empty());
     }
 
     #[test]
@@ -591,9 +708,9 @@ mod tests {
         let fp = dip_footprint(BoardKind::Half, hole("H3"), 8, 6).unwrap();
         let names: Vec<String> = fp.pins.iter().map(Hole::to_string).collect();
         assert_eq!(names, ["H3", "H4", "H5", "H6", "D6", "D5", "D4", "D3"]);
-        let blocked: Vec<String> = fp.blocked.iter().map(Hole::to_string).collect();
+        let covered: Vec<String> = fp.covered.iter().map(Hole::to_string).collect();
         assert_eq!(
-            blocked,
+            covered,
             [
                 "E3", "E4", "E5", "E6", "F3", "F4", "F5", "F6", "G3", "G4", "G5", "G6"
             ]
@@ -605,7 +722,7 @@ mod tests {
         // Pin 1 is then at the other end of the other row: D6, not H3.
         let [one_way, turned] = ["H3", "D6"].map(|pin1| {
             let fp = dip_footprint(BoardKind::Half, hole(pin1), 8, 6).unwrap();
-            [fp.pins, fp.blocked].map(|holes| {
+            [fp.pins, fp.covered].map(|holes| {
                 let mut names: Vec<String> = holes.iter().map(Hole::to_string).collect();
                 names.sort();
                 names
@@ -651,7 +768,9 @@ mod tests {
     #[test]
     fn a_dip_goes_in_every_row_from_which_it_reaches_across_the_channel() {
         // Rows E and F are 0.3" apart and all others 0.1": a narrow package fits
-        // only there, and a wide one always covers three rows of holes.
+        // only there, and a wide one always covers three rows of holes. What is
+        // 1.0" wide reaches from the two outer rows of a block to the two outer
+        // rows of the other, and covers seven.
         for (width, expected) in [
             (3, vec!["E to F", "F to E"]),
             (
@@ -667,6 +786,15 @@ mod tests {
                     "I to E over FGH",
                 ],
             ),
+            (
+                10,
+                vec![
+                    "A to I over BCDEFGH",
+                    "B to J over CDEFGHI",
+                    "I to A over BCDEFGH",
+                    "J to B over CDEFGHI",
+                ],
+            ),
         ] {
             let rows = |holes: &[Hole]| {
                 let letters = holes.iter().map(|hole| hole.to_string().remove(0));
@@ -679,8 +807,8 @@ mod tests {
                     continue;
                 };
                 let mut place = format!("{row} to {}", rows(&fp.pins[4..]));
-                if !fp.blocked.is_empty() {
-                    place += &format!(" over {}", rows(&fp.blocked));
+                if !fp.covered.is_empty() {
+                    place += &format!(" over {}", rows(&fp.covered));
                 }
                 places.push(place);
             }
@@ -722,6 +850,144 @@ mod tests {
             let refusal = header_footprint(BoardKind::Half, hole(name), 3).unwrap_err();
             told(refusal, "bad_placement", name);
         }
+    }
+
+    #[test]
+    fn a_board_on_two_rows_of_pins_lands_as_a_dip_does_and_is_refused_as_what_it_is() {
+        // Nineteen pins a row, and the rows 1.0" apart.
+        let place = |board, pin1: &str| board_footprint(board, hole(pin1), 38, 10, "an ESP32");
+        for pin1 in ["I3", "J12", "A21", "B30"] {
+            assert_eq!(
+                place(BoardKind::Half, pin1),
+                dip_footprint(BoardKind::Half, hole(pin1), 38, 10),
+                "pin 1 at {pin1}"
+            );
+        }
+        // With pin 1 in the lower block the pins count to the right, and back
+        // along the other row; in the upper block it is turned around.
+        let fp = place(BoardKind::Half, "I3").unwrap();
+        assert_eq!(
+            [fp.pins[0], fp.pins[18], fp.pins[19], fp.pins[37]],
+            ["I3", "I21", "A21", "A3"].map(hole)
+        );
+        assert_eq!(fp.covered.len(), 7 * 19);
+        let fp = place(BoardKind::Half, "B30").unwrap();
+        assert_eq!(
+            [fp.pins[0], fp.pins[18], fp.pins[19], fp.pins[37]],
+            ["B30", "B12", "J12", "J30"].map(hole)
+        );
+
+        // It needs nineteen columns, counted from pin 1 in the direction of
+        // its row.
+        for (board, pin1, fits) in [
+            (BoardKind::Half, "I12", true),
+            (BoardKind::Half, "I13", false),
+            (BoardKind::Half, "A19", true),
+            (BoardKind::Half, "A18", false),
+            (BoardKind::Full, "J45", true),
+            (BoardKind::Full, "J46", false),
+            (BoardKind::Full, "B19", true),
+            (BoardKind::Full, "B18", false),
+        ] {
+            let placed = place(board, pin1);
+            assert_eq!(placed.is_ok(), fits, "pin 1 at {pin1}");
+            if let Err(refusal) = placed {
+                assert_eq!(refusal.code, "bad_placement");
+                assert_eq!(
+                    refusal.message,
+                    format!(
+                        "an ESP32 with pin 1 at {pin1} runs off the board: it is 19 holes long"
+                    )
+                );
+            }
+        }
+        // From any other row its second row of pins would be on a rail, or
+        // between the rails and the holes: the refusal says where it does go.
+        for row in ["C", "D", "E", "F", "G", "H"] {
+            let refusal = place(BoardKind::Half, &format!("{row}10")).unwrap_err();
+            assert_eq!(refusal.code, "bad_placement", "row {row}");
+            assert_eq!(
+                refusal.message,
+                format!(
+                    "an ESP32 with pin 1 at {row}10 does not fit across the board: its two rows \
+                     of pins are 10 holes apart (put pin 1 in row I or J, or in row A or B to \
+                     turn it around)"
+                )
+            );
+        }
+        let refusal = place(BoardKind::Half, "T-4").unwrap_err();
+        assert_eq!(refusal.code, "bad_placement");
+        assert_eq!(
+            refusal.message,
+            "an ESP32 cannot sit on a power rail (pin 1 at T-4)"
+        );
+        assert_eq!(place(BoardKind::Half, "I31").unwrap_err().code, "bad_hole");
+
+        // A chip is still refused as a chip.
+        let refusal = dip_footprint(BoardKind::Half, hole("G10"), 38, 10).unwrap_err();
+        assert_eq!(
+            refusal.message,
+            "a DIP with pin 1 at G10 would not straddle the centre channel"
+        );
+    }
+
+    #[test]
+    fn an_antenna_is_over_the_holes_beyond_pin_1_that_it_reaches_any_part_of() {
+        // The rows and columns of the holes under an antenna `reach` beyond
+        // the board and `width` across, for pin 1 of 38 in `pin1`.
+        let under = |board, pin1: &str, (reach, width): (u32, u32)| {
+            let pins = board_footprint(board, hole(pin1), 38, 10, "an ESP32").unwrap();
+            let holes = antenna_holes(board, &pins.pins, Antenna { reach, width });
+            let (mut rows, mut columns) = (BTreeSet::new(), BTreeSet::new());
+            for hole in &holes {
+                let Hole::Term { row, col } = *hole else {
+                    panic!("{pin1}: {hole} is on a rail");
+                };
+                rows.insert(ROW_LETTERS[row as usize]);
+                columns.insert(col);
+            }
+            // All of them, and each of them once.
+            assert_eq!(holes.len(), rows.len() * columns.len(), "{pin1}");
+            assert!(holes.iter().all(|hole| board.contains(*hole)), "{pin1}");
+            let distinct: BTreeSet<&Hole> = holes.iter().collect();
+            assert_eq!(distinct.len(), holes.len(), "{pin1}");
+            (
+                rows.into_iter().collect::<String>(),
+                columns.into_iter().collect::<Vec<u16>>(),
+            )
+        };
+        let found = |rows: &str, columns: &[u16]| (rows.to_string(), columns.to_vec());
+
+        // The antenna of an ESP32-DevKitC: 6.04 mm beyond the board, which
+        // is 7.31 mm from pin 1, so that it is over the edge of the holes
+        // 7.62 mm away; and 9 mm to either side of the middle, where the
+        // third row is 7.62 mm away and the fourth 10.16 mm.
+        let esp32 = (604, 1800);
+        for (board, pin1, rows, columns) in [
+            // Pins in rows I and A, then in J and B: to the left of pin 1.
+            (BoardKind::Half, "I4", "CDEFG", &[1, 2, 3][..]),
+            (BoardKind::Half, "J12", "DEFGH", &[9, 10, 11]),
+            // Turned round, to the right of it.
+            (BoardKind::Half, "A21", "CDEFG", &[22, 23, 24]),
+            (BoardKind::Full, "B60", "DEFGH", &[61, 62, 63]),
+            // As much of it as there are holes under.
+            (BoardKind::Half, "I3", "CDEFG", &[1, 2]),
+            (BoardKind::Half, "J2", "DEFGH", &[1]),
+            (BoardKind::Half, "I1", "", &[]),
+            (BoardKind::Half, "A28", "CDEFG", &[29, 30]),
+            (BoardKind::Half, "B30", "", &[]),
+            (BoardKind::Full, "A62", "CDEFG", &[63]),
+        ] {
+            assert_eq!(under(board, pin1, esp32), found(rows, columns), "{pin1}");
+        }
+
+        // A hole is 1 mm across, and any part of that counts: from 7.12 mm
+        // on for the third one, along the board and across it.
+        let at_i9 = |antenna| under(BoardKind::Half, "I9", antenna);
+        assert_eq!(at_i9((584, 1422)), found("DEF", &[7, 8]));
+        assert_eq!(at_i9((587, 1422)), found("DEF", &[6, 7, 8]));
+        assert_eq!(at_i9((584, 1426)), found("CDEFG", &[7, 8]));
+        assert_eq!(at_i9((587, 1426)), found("CDEFG", &[6, 7, 8]));
     }
 
     #[test]

@@ -12,6 +12,11 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 export const P = 24;
 const MARGIN_X = 2;
 const MARGIN_Y = 2.2;
+/** A hole, drawn as a square of this size, in hole pitches. */
+const HOLE = 0.36;
+/** How far from its middle, each way, a point is still on a hole itself: as
+ * far as it is drawn with the outline it has while it is pointed at. */
+const ON_HOLE = 0.23;
 
 export const WIRE_COLORS = {
   red: "#e03131",
@@ -124,6 +129,26 @@ const SCREEN_ROOM = SCREEN.height + 2 * SCREEN.frame + SCREEN.gap + 0.9;
 export const hangsAbove = (hole) => "ABCDE".includes(hole[0]);
 
 /**
+ * An ESP32-DevKitC V4, in hole pitches, from Espressif's drawing of it: the
+ * board is 19 by 11 (48.26 mm by 27.94 mm), so it reaches half a pitch
+ * beyond its pins all round. What stands on it is measured along the board
+ * from the edge at the antenna's end, where pin 1 is, and across it from
+ * the middle: the module's antenna, which hangs over that edge (by 6.04 mm,
+ * and the module is 18 mm wide), its metal can, the USB socket at the other
+ * end, and the two buttons beside that, each between four holes. A press on
+ * a button may miss what is drawn of it by a little (`hit`): that is a
+ * square of 24 of the window's pixels on a full-size board as small as the
+ * page draws one.
+ */
+const ESP32 = {
+  edge: 0.5,
+  antenna: { reach: 2.38, half: 3.54 },
+  can: { from: 0.4, to: 7.3, half: 3.12 },
+  usb: { from: 17.1, to: 19.35, half: 1.5 },
+  button: { at: 17, off: 3.5, size: 1.1, hit: 1.35 },
+};
+
+/**
  * Where a row of pins would land, for a preview: pin 1 in `pin1`, the rest
  * in the holes to its right.
  * @returns {string[] | null} hole ids in pin order, or null if off the board
@@ -175,6 +200,14 @@ export class BoardView {
     this.strips = new Map(layout.strips.map((strip) => [strip.id, strip.holes]));
     /** @type {Map<string, any>} hole id → net, from the last state */
     this.netOfHole = new Map();
+    /** @type {Set<string>} the holes that hold a lead, from the last state */
+    this.occupied = new Set();
+    /** @type {Map<string, string>} hole id → the part whose board it is under, where only the end of a wire fits */
+    this.under = new Map();
+    /** @type {{id: string, x: number, y: number, width: number, height: number}[]} the boards that wires run under, as drawn */
+    this.boards = [];
+    /** @type {{name: string, x: number, y: number}[]} the buttons on those boards: which it is, and where its middle is */
+    this.buttons = [];
 
     // Rounded, so that floating-point noise (513.5999999999999) does not
     // end up in the viewBox and in exported files.
@@ -183,8 +216,9 @@ export class BoardView {
     const height = tidy((layout.extent.y_max - layout.extent.y_min + 2 * MARGIN_Y) * P);
     this.width = width;
     this.height = height;
-    /** Room made beyond the top and bottom edges, for screens, in pixels. */
-    this.room = { top: 0, bottom: 0 };
+    /** Room made beyond the edges, in pixels: above and below for screens,
+     * at the ends for the antenna of an ESP32. */
+    this.room = { top: 0, bottom: 0, left: 0, right: 0 };
     svg.replaceChildren();
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
     // Scale with the window, but never so small that holes are hard to hit:
@@ -193,17 +227,22 @@ export class BoardView {
     svg.style.minWidth = `${width * 0.75}px`;
 
     this.gBoard = el("g", { class: "layer-board" });
+    // A board that wires run under (an ESP32's) is drawn in two layers: the
+    // board itself under the holes, which so show through it, and what is on
+    // it over the wires, so that no wire hides the name of a pin.
+    this.gUnder = el("g", { class: "layer-under" });
     this.gHoles = el("g", { class: "layer-holes" });
     this.gParts = el("g", { class: "layer-parts" });
     this.gWires = el("g", { class: "layer-wires" });
+    this.gOver = el("g", { class: "layer-over" });
     this.gMarks = el("g", { class: "layer-marks" });
     this.gOverlay = el("g", { class: "layer-overlay" });
-    svg.append(this.gBoard, this.gHoles, this.gParts, this.gWires, this.gMarks, this.gOverlay);
+    svg.append(this.gBoard, this.gUnder, this.gHoles, this.gParts, this.gWires, this.gOver, this.gMarks, this.gOverlay);
 
     for (const hole of layout.holes) {
       const x = (hole.x - layout.extent.x_min + MARGIN_X) * P;
       const y = (hole.y - layout.extent.y_min + MARGIN_Y) * P;
-      const size = 0.36 * P;
+      const size = HOLE * P;
       const node = el("rect", {
         class: "hole",
         "data-hole": hole.id,
@@ -304,6 +343,18 @@ export class BoardView {
     return best;
   }
 
+  /**
+   * The hole that a point is on: on the hole itself, not merely nearest to
+   * it. Between the holes under a board it is the board that is pointed at.
+   * @param {{x: number, y: number}} point in the board's own pixel coordinates
+   * @returns {string | null}
+   */
+  holeOn(point) {
+    const hole = this.holes.get(this.nearest(point));
+    const off = Math.max(Math.abs(hole.x - point.x), Math.abs(hole.y - point.y));
+    return off <= ON_HOLE * P ? hole.id : null;
+  }
+
   /** Pointer position in the board's own pixel coordinates. */
   toBoard(event) {
     const matrix = this.svg.getScreenCTM();
@@ -323,35 +374,48 @@ export class BoardView {
 
   /**
    * Make room beyond the top and bottom edges of the board for the screens
-   * that hang there. The board itself stays where it is in its own
-   * coordinates; the drawing grows around it.
+   * that hang there, and beyond its ends for the antenna of an ESP32 that
+   * stands in the first columns or the last. The board itself stays where
+   * it is in its own coordinates; the drawing grows around it.
    */
   makeRoom(parts) {
     const screens = parts.filter((part) => part.kind === "screen");
     const room = (above) => (screens.some((part) => hangsAbove(part.at) === above) ? SCREEN_ROOM * P : 0);
     const [top, bottom] = [room(true), room(false)];
-    if (top === this.room.top && bottom === this.room.bottom) return;
-    this.room = { top, bottom };
-    this.svg.setAttribute("viewBox", `0 ${-top} ${this.width} ${this.height + top + bottom}`);
+    let [left, right] = [0, 0];
+    for (const part of parts) {
+      const frame = part.kind === "esp32" ? this.esp32Frame(part) : null;
+      if (!frame) continue;
+      const tip = frame.at(-ESP32.antenna.reach, 0).x;
+      left = Math.max(left, Math.round(0.3 * P - tip));
+      right = Math.max(right, Math.round(tip - this.width + 0.3 * P));
+    }
+    if (top === this.room.top && bottom === this.room.bottom && left === this.room.left && right === this.room.right) return;
+    this.room = { top, bottom, left, right };
+    this.svg.setAttribute("viewBox", `${-left} ${-top} ${this.width + left + right} ${this.height + top + bottom}`);
   }
 
   /**
    * Redraw everything that depends on the state.
    * @param {any} state
-   * @param {{selected: string | null, library: Map<string, any>, pictures?: Map<string, {url: string}>}} ui
+   * @param {{selected: string | null, library: Map<string, any>, shapes?: Record<string, any>, pictures?: Map<string, {url: string}>}} ui
    */
   update(state, ui) {
     this.makeRoom(state.parts);
-    // Which holes hold a lead, and which net each hole is on.
+    // Which holes hold a lead, which are under a board that only the end of
+    // a wire goes under, and which net each hole is on.
     const occupied = new Set();
+    const under = new Map();
     for (const part of state.parts) {
       if (part.kind === "wire") {
         occupied.add(part.from).add(part.to);
       } else {
         for (const pin of part.pins) occupied.add(pin.hole);
       }
+      for (const hole of part.wire_only ?? []) under.set(hole, part.id);
     }
     this.occupied = occupied;
+    this.under = under;
     this.netOfHole.clear();
     for (const net of state.nets) {
       for (const strip of net.strips) {
@@ -364,6 +428,7 @@ export class BoardView {
     for (const hole of this.holes.values()) {
       const net = this.netOfHole.get(hole.id);
       const classes = ["hole", occupied.has(hole.id) ? "occupied" : "free"];
+      if (under.has(hole.id)) classes.push("under-board");
       if (net && net.level !== "Z") {
         classes.push(`lv-${net.level.toLowerCase()}`);
         if (net.strength === "weak") classes.push("weak");
@@ -382,6 +447,10 @@ export class BoardView {
 
     const parts = [];
     const wires = [];
+    const unders = [];
+    const overs = [];
+    this.boards = [];
+    this.buttons = [];
     // Chips first, so that the smaller parts are drawn over them.
     const big = (part) => ["chip", "seven_segment", "computer", "raspberry_pi", "screen"].includes(part.kind);
     const ordered = [...state.parts].sort((a, b) => big(b) - big(a));
@@ -392,10 +461,16 @@ export class BoardView {
       node.classList.add(part.kind === "wire" ? "wire" : "part", `kind-${part.kind}`);
       if (part.id === ui.selected) node.classList.add("selected");
       if (severity.has(part.id)) node.classList.add(`diag-${severity.get(part.id)}`);
-      (part.kind === "wire" ? wires : parts).push(node);
+      // A board that wires run under has a layer under the holes as well,
+      // and what is drawn of it as a part goes over the wires.
+      const board = this.drawUnder(part);
+      if (board) unders.push(board);
+      (part.kind === "wire" ? wires : board ? overs : parts).push(node);
     }
+    this.gUnder.replaceChildren(...unders);
     this.gParts.replaceChildren(...parts);
     this.gWires.replaceChildren(...wires);
+    this.gOver.replaceChildren(...overs);
 
     const marks = [];
     for (const driver of state.drivers) {
@@ -414,6 +489,7 @@ export class BoardView {
       case "chip": return this.drawChip(part);
       case "computer": return this.drawComputer(part);
       case "raspberry_pi": return this.drawPi(part);
+      case "esp32": return this.drawEsp32(part, ui.shapes?.esp32);
       case "screen": return this.drawScreen(part, ui.pictures?.get(part.id));
       case "seven_segment": return this.drawDisplay(part);
       case "resistor": return this.drawResistor(part);
@@ -423,6 +499,41 @@ export class BoardView {
       case "power": return this.drawPower(part);
       default: return null;
     }
+  }
+
+  /** What is drawn of a part under the holes: the board of an ESP32. Where
+   * it lies is kept (`boards`), for `boardAt`. */
+  drawUnder(part) {
+    if (part.kind !== "esp32") return null;
+    const frame = this.esp32Frame(part);
+    if (!frame) return null;
+    this.boards.push({ id: part.id, ...frame.board });
+    return el("rect", { class: "esp32-board", ...frame.board, rx: 3 });
+  }
+
+  /**
+   * The board that a point of the drawing is on, by its id, if wires run
+   * under that board. In Wire mode such a board lets a press through to
+   * the holes under it; this says that the press was on the board as well.
+   * @param {{x: number, y: number}} point in the board's own pixel coordinates
+   * @returns {string | null}
+   */
+  boardAt(point) {
+    const inside = (box) => point.x >= box.x && point.x <= box.x + box.width && point.y >= box.y && point.y <= box.y + box.height;
+    return this.boards.find(inside)?.id ?? null;
+  }
+
+  /**
+   * Which of the two buttons on an ESP32's board a point is on, by the name
+   * that the `press` command has for it. (A button is over the corners of
+   * the four holes it is between: ask for the hole first, see `holeOn`.)
+   * @param {{x: number, y: number}} point in the board's own pixel coordinates
+   * @returns {string | null}
+   */
+  buttonAt(point) {
+    const reach = (ESP32.button.hit / 2) * P;
+    const near = ({ x, y }) => Math.max(Math.abs(point.x - x), Math.abs(point.y - y)) <= reach;
+    return this.buttons.find(near)?.name ?? null;
   }
 
   drawWire(part) {
@@ -535,6 +646,133 @@ export class BoardView {
       el("text", { class: "computer-legend", x: body.x + body.width - 1.5 * P, y: centre.y + 0.4 * P }, status),
     );
     g.append(el("title", {}, `${part.id}: Raspberry Pi 4, ${status}${part.state?.message ? ` (${part.state.message})` : ""}. Double-click for the console`));
+    return g;
+  }
+
+  /**
+   * Where the board of an ESP32 lies, in pixels, and a way to places on it:
+   * `at(along, across)` is so many hole pitches along the board from its
+   * edge at the antenna's end, and across it from its middle towards the
+   * row that pin 1 is in. A board that is turned round is the same board:
+   * what is on it turns with it.
+   */
+  esp32Frame(part) {
+    const points = part.pins.map((pin) => this.pos(pin.hole));
+    if (points.some((point) => !point)) return null;
+    const xs = points.map((point) => point.x);
+    const ys = points.map((point) => point.y);
+    const [left, right] = [Math.min(...xs), Math.max(...xs)];
+    const [top, bottom] = [Math.min(...ys), Math.max(...ys)];
+    const edge = ESP32.edge * P;
+    const board = { x: left - edge, y: top - edge, width: right - left + 2 * edge, height: bottom - top + 2 * edge };
+    const forward = points[0].x === left ? 1 : -1;
+    const down = points[0].y === bottom ? 1 : -1;
+    const origin = { x: forward === 1 ? board.x : board.x + board.width, y: board.y + board.height / 2 };
+    // (Rounded, as the drawing's own size is: see the constructor.)
+    const tidy = (value) => Math.round(value * 100) / 100;
+    const at = (along, across) => ({ x: tidy(origin.x + forward * along * P), y: tidy(origin.y + down * across * P) });
+    /** The rectangle from one such place to another. */
+    const box = (from, to) => {
+      const [a, b] = [at(...from), at(...to)];
+      return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), width: tidy(Math.abs(b.x - a.x)), height: tidy(Math.abs(b.y - a.y)) };
+    };
+    // The middle of the centre channel, where there is no hole to cover:
+    // half a pitch to one side of the board's own middle.
+    const channel = (this.pos("E1").y + this.pos("F1").y) / 2;
+    return { points, board, at, box, top, channel };
+  }
+
+  /**
+   * An ESP32-DevKitC: a black board on two rows of nineteen pins, with the
+   * module's metal can and its antenna at the end where pin 1 is, the USB
+   * socket at the other, and the EN and Boot buttons beside that. Every pin
+   * has beside it what is printed beside it on the real board.
+   *
+   * The board stands over the holes between its rows of pins, and wires run
+   * under it. So it is drawn to be seen through: the board itself lies
+   * under the holes (`drawUnder`), and what is drawn here lies over the
+   * wires, each piece no more solid than lets a wire under it be followed.
+   * @param {any} part
+   * @param {{title: string, pins: {label: string}[]} | undefined} shape the library's entry for the kind
+   */
+  drawEsp32(part, shape) {
+    const frame = this.esp32Frame(part);
+    if (!frame) return null;
+    const { points, board, at, box, top, channel } = frame;
+    const { antenna, can, usb, button } = ESP32;
+    const g = el("g");
+    g.append(el("rect", { class: "body esp32-body", ...board, rx: 3 }));
+
+    // The module: its own small board hangs over the edge with the antenna
+    // on it, a trace that runs to and fro; the rest is under the can.
+    const [near, far] = [-0.85, -1.95];
+    const trace = [[0, 3], [far, 3]];
+    for (let across = 2; across >= -3; across--) {
+      const side = trace[trace.length - 1][0];
+      trace.push([side, across], [side === far ? near : far, across]);
+    }
+    const path = trace.map((place) => at(...place)).map(({ x, y }) => `${x} ${y}`).join(" L ");
+    g.append(
+      el("g", { class: "esp32-overhang" },
+        el("rect", { class: "esp32-antenna", ...box([-antenna.reach, -antenna.half], [0, antenna.half]), rx: 2 }),
+        el("path", { class: "esp32-antenna-trace", d: `M ${path}` })),
+      el("rect", { class: "esp32-can", ...box([can.from, -can.half], [can.to, can.half]), rx: 3 }),
+    );
+    const middle = (from, to) => (at(from, 0).x + at(to, 0).x) / 2;
+    g.append(
+      el("text", { class: "chip-name esp32-can-name", x: middle(can.from, can.to), y: channel - 0.42 * P }, "ESP32-WROOM-32E"),
+      el("text", { class: "chip-id esp32-id", x: middle(can.from, can.to), y: channel + 0.42 * P }, part.id),
+    );
+
+    g.append(
+      el("rect", { class: "esp32-usb", ...box([usb.from, -usb.half], [usb.to, usb.half]), rx: 2 }),
+      el("text", { class: "esp32-usb-name", x: middle(usb.from, usb.to), y: channel }, "USB"),
+    );
+    // The two buttons, EN on the side of pin 1. Each is an element of its
+    // own, to be found by its name, and its cap sits lower while it is held,
+    // as a push button's does. Where they are is kept, for `buttonAt`.
+    for (const [name, printed, side] of [["en", "EN", 1], ["boot", "Boot", -1]]) {
+      const centre = at(button.at, side * button.off);
+      const size = button.size * P;
+      const held = Boolean(part.state?.buttons?.[name]);
+      this.buttons.push({ name, ...centre });
+      g.append(el("g", { class: "esp32-button", "data-button": name },
+        el("rect", { class: "esp32-button-body", x: centre.x - size / 2, y: centre.y - size / 2, width: size, height: size, rx: 3 }),
+        el("circle", { class: `esp32-button-cap ${held ? "down" : "up"}`, cx: centre.x, cy: centre.y, r: held ? 0.25 * P : 0.3 * P }),
+        el("text", { class: "esp32-button-name", ...at(button.at - 1, side * button.off) }, printed),
+        el("title", {}, `${part.id}: ${printed} button, ${held ? "held" : "released"}`)));
+    }
+
+    // Between the can and the socket: what board it is, and the lamp.
+    const status = part.state?.status ?? "blank";
+    const lamp = at(14.5, 0).x;
+    g.append(
+      el("text", { class: "computer-legend esp32-legend", x: at(10.9, 0).x, y: channel }, shape?.title ?? "ESP32"),
+      el("circle", { class: `computer-lamp ${status}`, cx: lamp, cy: channel - 0.3 * P, r: 0.2 * P }),
+      el("text", { class: "computer-legend esp32-legend", x: lamp, y: channel + 0.42 * P }, status),
+    );
+
+    for (const [index, point] of points.entries()) {
+      const pin = part.pins[index];
+      const upper = point.y === top;
+      const level = `lv-${pin.level.toLowerCase()}`;
+      // Pin 1 has a square pad, as it has on a circuit board.
+      const pad = index === 0
+        ? el("rect", { class: `computer-pin chip-leg esp32-pin-1 ${level}`, x: point.x - 0.2 * P, y: point.y - 0.2 * P, width: 0.4 * P, height: 0.4 * P, rx: 1 })
+        : el("circle", { class: `computer-pin chip-leg ${level}`, cx: point.x, cy: point.y, r: 0.2 * P });
+      pad.append(el("title", {}, `${part.id}.${pin.n} ${pin.name} (${pin.hole}): ${pin.level}`));
+      // What is printed beside the pin: 34 for GPIO34, VP for GPIO36. It
+      // goes between the pin and the first hole under the board.
+      const printed = shape?.pins[index]?.label ?? pin.name.replace(/^GPIO/, "").replace(/_\d+$/, "");
+      const kind = /^\d+$/.test(printed) ? "gpio" : printed === "GND" ? "ground" : "other";
+      g.append(pad, el("text", { class: `computer-pin-name esp32-pin-name ${kind}`, x: point.x, y: point.y + (upper ? 0.52 : -0.52) * P }, printed));
+    }
+
+    // Pin 1 has a dot in the corner of the board beside it as well.
+    const corner = at(0.17, 5.33);
+    g.append(el("circle", { class: "computer-mark", cx: corner.x, cy: corner.y, r: 0.09 * P }));
+
+    g.append(el("title", {}, `${part.id}: ${shape?.title ?? "ESP32"}, ${status}${part.state?.message ? ` (${part.state.message})` : ""}. Double-click for the console`));
     return g;
   }
 
@@ -800,8 +1038,9 @@ export class BoardView {
 
   /**
    * Draw the preview of a part being placed or moved, or of a wire being
-   * drawn; `null` clears it.
-   * @param {null | {kind: string, holes: string[], valid: boolean, to?: {x: number, y: number}}} ghost
+   * drawn; `null` clears it. For a board that wires run under, `under` is
+   * the holes it would stand over, as the server's dry run names them.
+   * @param {null | {kind: string, holes: string[], valid: boolean, to?: {x: number, y: number}, under?: string[]}} ghost
    */
   drawGhost(ghost) {
     this.gOverlay.replaceChildren();
@@ -830,6 +1069,38 @@ export class BoardView {
         height: Math.max(...ys) - Math.min(...ys) - 0.6 * P,
         rx: 3,
       }));
+    } else if (ghost.kind === "board" && points.length > 2) {
+      // An ESP32's board: over its own pins, with the antenna beyond the
+      // end where pin 1 is, and the holes under it left open for wires.
+      const xs = points.map((point) => point.x);
+      const ys = points.map((point) => point.y);
+      const [left, right] = [Math.min(...xs), Math.max(...xs)];
+      const [top, bottom] = [Math.min(...ys), Math.max(...ys)];
+      const edge = ESP32.edge * P;
+      const [length, half] = [ESP32.antenna.reach * P, ESP32.antenna.half * P];
+      const body = { x: left - edge, y: top - edge, width: right - left + 2 * edge, height: bottom - top + 2 * edge };
+      const antenna = {
+        x: points[0].x === left ? left - edge - length : right + edge,
+        y: (top + bottom) / 2 - half,
+        width: length,
+        height: 2 * half,
+      };
+      g.append(
+        el("rect", { class: "ghost-body", ...body, rx: 3 }),
+        el("rect", { class: "ghost-body ghost-overhang", ...antenna, rx: 2 }),
+      );
+      // Until the server has said which holes those are, they are taken to
+      // be all that either of the two is over, if only in part, but for
+      // those of the pins.
+      const reach = (HOLE / 2) * P;
+      const isOver = (box, { x, y }) =>
+        x + reach > box.x && x - reach < box.x + box.width && y + reach > box.y && y - reach < box.y + box.height;
+      const covered = () => [...this.holes.values()]
+        .filter((hole) => (isOver(body, hole) || isOver(antenna, hole)) && !ghost.holes.includes(hole.id))
+        .map((hole) => hole.id);
+      for (const point of (ghost.under ?? covered()).map((hole) => this.pos(hole)).filter(Boolean)) {
+        g.append(el("rect", { class: "ghost-open", x: point.x - 0.3 * P, y: point.y - 0.3 * P, width: 0.6 * P, height: 0.6 * P, rx: 3 }));
+      }
     } else {
       const end = points[1] ?? ghost.to;
       if (end) g.append(el("line", { class: "ghost-line", x1: points[0].x, y1: points[0].y, x2: end.x, y2: end.y }));

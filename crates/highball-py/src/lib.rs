@@ -37,8 +37,10 @@ impl Core {
 fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Core>()?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    // Where the Spike that was built with this package is, or None.
+    // Where the Spike that was built with this package is, or None; and
+    // the two QEMUs likewise, a Raspberry Pi's and an ESP32's.
     module.add("BUNDLED_SPIKE", highball_cosim::spike::BUNDLED)?;
     module.add("BUNDLED_QEMU", highball_cosim::qemu::BUNDLED)?;
+    module.add("BUNDLED_QEMU_ESP32", highball_cosim::esp32::BUNDLED)?;
     Ok(())
 }

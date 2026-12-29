@@ -8,13 +8,15 @@
 //! in: an unknown key is an error, not something to ignore.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::{fmt, io};
 
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value as Json};
 
-use crate::board::{BoardKind, Hole, dip_footprint, header_footprint};
+use crate::board::{
+    Antenna, BoardKind, Hole, antenna_holes, board_footprint, dip_footprint, header_footprint,
+};
 use crate::chip::{ChipSpec, Library};
 use crate::error::{Error, Result, bail, err};
 
@@ -124,6 +126,10 @@ pub struct Firmware {
     /// The image of an SD card, in a Raspberry Pi's slot.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sd: String,
+    /// The image of an ESP32's flash, as ESP-IDF, Arduino or MicroPython
+    /// make it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image: String,
 }
 
 impl Firmware {
@@ -133,19 +139,48 @@ impl Firmware {
     }
 
     /// The names of the files it names, with what each is.
-    pub fn files(&self) -> [(&'static str, &str); 5] {
+    pub fn files(&self) -> [(&'static str, &str); 6] {
         [
             ("elf", &self.elf),
             ("kernel", &self.kernel),
             ("dtb", &self.dtb),
             ("initrd", &self.initrd),
             ("sd", &self.sd),
+            ("image", &self.image),
+        ]
+    }
+
+    /// The same names, to be changed: every text of it that names a file.
+    pub fn files_mut(&mut self) -> [&mut String; 6] {
+        [
+            &mut self.elf,
+            &mut self.kernel,
+            &mut self.dtb,
+            &mut self.initrd,
+            &mut self.sd,
+            &mut self.image,
         ]
     }
 
     fn check(&self, computer: ComputerKind) -> Result<()> {
         if self.is_blank() {
             return Ok(());
+        }
+        // The image of a flash chip is for the one computer that has one.
+        if !self.image.is_empty() {
+            match computer {
+                ComputerKind::Module => bail!(
+                    "bad_part",
+                    "the computer module has no flash chip to start from: \"image\" is for an \
+                     ESP32"
+                ),
+                ComputerKind::Pi4 => bail!(
+                    "bad_part",
+                    "a Raspberry Pi has no flash chip to start from: \"image\" is for an ESP32 \
+                     (the image of a Pi's card is its \"sd\")"
+                ),
+                ComputerKind::Esp32 => {}
+            }
         }
         match computer {
             ComputerKind::Module => {
@@ -180,6 +215,40 @@ impl Firmware {
                 ),
                 _ => {}
             },
+            ComputerKind::Esp32 => {
+                // Every field there is: with one more, this has to say
+                // whether it is an ESP32's.
+                let Firmware {
+                    elf,
+                    kernel,
+                    dtb,
+                    initrd,
+                    bootargs,
+                    sd,
+                    image,
+                } = self;
+                let others = [
+                    ("kernel", kernel),
+                    ("dtb", dtb),
+                    ("initrd", initrd),
+                    ("bootargs", bootargs),
+                    ("sd", sd),
+                ];
+                if let Some((what, _)) = others.iter().find(|(_, text)| !text.is_empty()) {
+                    bail!(
+                        "bad_part",
+                        "an ESP32 has no kernel to start and no card slot: it takes an \"image\" \
+                         (of its flash, as ESP-IDF, Arduino or MicroPython make it) or an \"elf\" \
+                         (a program with nothing under it), and has no use for \"{what}\""
+                    );
+                }
+                if !image.is_empty() && !elf.is_empty() {
+                    bail!(
+                        "bad_part",
+                        "an ESP32 starts in an \"image\" or in an \"elf\", not in both"
+                    );
+                }
+            }
         }
         for (what, text) in self
             .files()
@@ -282,6 +351,14 @@ pub enum PartSpec {
         #[serde(default, skip_serializing_if = "Firmware::is_blank")]
         firmware: Firmware,
     },
+    /// An ESP32-DevKitC V4: an ESP32 on its development board, which stands
+    /// on the thirty-eight pins of its two headers, 1.0" apart. `at` is the
+    /// hole of pin 1. It is fed through its USB socket, not from the board.
+    Esp32 {
+        at: Hole,
+        #[serde(default, skip_serializing_if = "Firmware::is_blank")]
+        firmware: Firmware,
+    },
     /// A screen for a computer's video output. Its three pins stand in one
     /// row, `at` being the hole of pin 1; the panel itself hangs off the edge
     /// of the board.
@@ -341,6 +418,90 @@ const PI_LINES: [usize; 28] = [
 pub const PI_HIGH: [usize; 4] = [0, 1, 3, 16];
 pub const PI_GROUND: [usize; 8] = [5, 8, 13, 19, 24, 29, 33, 38];
 
+/// The pins of an ESP32-DevKitC V4, pin 1 first, numbered round the board
+/// as a chip's are: 1 to 19 are its header J2 from the antenna end, 20 to 38
+/// its header J3 from the USB end, so that 1 and 38 face each other. A
+/// general-purpose pin is called by its GPIO number, and the grounds that
+/// come after the first have their pin number, as on a Raspberry Pi. `D2`,
+/// `D3`, `CMD`, `CLK`, `D0` and `D1` are the six positions that this board
+/// connects to nothing: its module keeps those pads for its own flash.
+pub const ESP32_PINS: [&str; 38] = [
+    "3V3", "EN", "GPIO36", "GPIO39", "GPIO34", "GPIO35", "GPIO32", "GPIO33", "GPIO25", "GPIO26",
+    "GPIO27", "GPIO14", "GPIO12", "GND", "GPIO13", "D2", "D3", "CMD", "5V", "CLK", "D0", "D1",
+    "GPIO15", "GPIO2", "GPIO0", "GPIO4", "GPIO16", "GPIO17", "GPIO5", "GPIO18", "GPIO19", "GND_32",
+    "GPIO21", "GPIO3", "GPIO1", "GPIO22", "GPIO23", "GND_38",
+];
+/// What is printed on the board beside each pin of [`ESP32_PINS`].
+pub const ESP32_LABELS: [&str; 38] = [
+    "3V3", "EN", "VP", "VN", "34", "35", "32", "33", "25", "26", "27", "14", "12", "GND", "13",
+    "D2", "D3", "CMD", "5V", "CLK", "D0", "D1", "15", "2", "0", "4", "16", "17", "5", "18", "19",
+    "GND", "21", "RX", "TX", "22", "23", "GND",
+];
+/// Row spacing of the board's two headers, in hole pitches (1.0").
+pub const ESP32_WIDTH: u8 = 10;
+/// Its module's antenna, which hangs over the end of the board at pin 1:
+/// 6.04 mm beyond it, and 18 mm wide, as Espressif draws the board.
+pub const ESP32_ANTENNA: Antenna = Antenna {
+    reach: 604,
+    width: 1800,
+};
+/// Where `GPIO0` to `GPIO39` are in [`ESP32_PINS`], as the names there say:
+/// fourteen of them are not on the headers, and have no pin.
+const ESP32_LINES: [Option<usize>; 40] = {
+    let mut lines = [None; 40];
+    let mut pin = 0;
+    while pin < ESP32_PINS.len() {
+        if let [b'G', b'P', b'I', b'O', digits @ ..] = ESP32_PINS[pin].as_bytes() {
+            let (mut line, mut digit) = (0, 0);
+            while digit < digits.len() {
+                line = 10 * line + (digits[digit] - b'0') as usize;
+                digit += 1;
+            }
+            lines[line] = Some(pin);
+        }
+        pin += 1;
+    }
+    lines
+};
+/// The enable pin in [`ESP32_PINS`]: pulled high on the board, and held
+/// low to keep the ESP32 in reset.
+pub const ESP32_EN: usize = 1;
+/// The pins of [`ESP32_PINS`] that the board's own supply holds high (3.3 V
+/// and 5 V), and those it holds at ground.
+pub const ESP32_HIGH: [usize; 2] = [0, 18];
+pub const ESP32_GROUND: [usize; 3] = [13, 31, 37];
+/// The six positions of [`ESP32_PINS`] that are connected to nothing.
+pub const ESP32_UNCONNECTED: [usize; 6] = [15, 16, 17, 19, 20, 21];
+
+/// A push button on the board that a computer comes on: for as long as it
+/// is held, a pin of the computer is at the board's own ground.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnButton {
+    /// What a command calls it.
+    pub name: &'static str,
+    /// What is printed beside it.
+    pub label: &'static str,
+    /// The pin, by its place among the pins of the computer.
+    pub pin: usize,
+}
+
+/// The two buttons of the ESP32's board, beside its USB socket. EN is on the
+/// enable pin, and so holds the ESP32 in reset. Boot is on `GPIO0`: what is
+/// on that pin as the ESP32 starts says whether it starts what is in its
+/// flash, and from then on it is a pin like any other.
+pub const ESP32_BUTTONS: [OwnButton; 2] = [
+    OwnButton {
+        name: "en",
+        label: "EN",
+        pin: ESP32_EN,
+    },
+    OwnButton {
+        name: "boot",
+        label: "Boot",
+        pin: 24,
+    },
+];
+
 /// The computers there are to put on a board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputerKind {
@@ -349,6 +510,8 @@ pub enum ComputerKind {
     Module,
     /// A Raspberry Pi 4 Model B.
     Pi4,
+    /// An ESP32-DevKitC V4, carrying an ESP32-WROOM-32E.
+    Esp32,
 }
 
 impl ComputerKind {
@@ -357,6 +520,7 @@ impl ComputerKind {
         match self {
             ComputerKind::Module => &COMPUTER_PINS,
             ComputerKind::Pi4 => &PI_PINS,
+            ComputerKind::Esp32 => &ESP32_PINS,
         }
     }
 
@@ -365,30 +529,56 @@ impl ComputerKind {
         match self {
             ComputerKind::Module => COMPUTER_WIDTH,
             ComputerKind::Pi4 => PI_WIDTH,
+            ComputerKind::Esp32 => ESP32_WIDTH,
         }
     }
 
-    /// How many general-purpose pins it has.
+    /// How many general-purpose lines its processor has, counted from 0:
+    /// `GP0` or `GPIO0` is line 0. An ESP32 numbers its own up to `GPIO39`,
+    /// and not every number has a pin (see [`ComputerKind::line_pin`]).
     pub fn lines(self) -> usize {
         match self {
             ComputerKind::Module => COMPUTER_GPIOS,
             ComputerKind::Pi4 => PI_LINES.len(),
+            ComputerKind::Esp32 => ESP32_LINES.len(),
         }
     }
 
-    /// The place among its pins of general-purpose pin `line`: `GP0` or
-    /// `GPIO0` is line 0.
-    pub fn line_pin(self, line: usize) -> usize {
+    /// The place among its pins of general-purpose line `line`, if that
+    /// line has a pin.
+    pub fn line_pin(self, line: usize) -> Option<usize> {
         match self {
-            ComputerKind::Module => computer_gpio_pin(line),
-            ComputerKind::Pi4 => PI_LINES[line],
+            ComputerKind::Module => (line < COMPUTER_GPIOS).then(|| computer_gpio_pin(line)),
+            ComputerKind::Pi4 => PI_LINES.get(line).copied(),
+            ComputerKind::Esp32 => ESP32_LINES.get(line).copied().flatten(),
         }
     }
 
     /// Whether its pins count across the two rows, as a header's do (1 and
     /// 2 face each other), and not around them as a chip's.
     pub fn counts_across(self) -> bool {
-        self == ComputerKind::Pi4
+        match self {
+            ComputerKind::Module | ComputerKind::Esp32 => false,
+            ComputerKind::Pi4 => true,
+        }
+    }
+
+    /// The pins that a supply of its own holds high, and those it holds at
+    /// ground. The module has none: it is powered from the board.
+    pub fn supply(self) -> (&'static [usize], &'static [usize]) {
+        match self {
+            ComputerKind::Module => (&[], &[]),
+            ComputerKind::Pi4 => (&PI_HIGH, &PI_GROUND),
+            ComputerKind::Esp32 => (&ESP32_HIGH, &ESP32_GROUND),
+        }
+    }
+
+    /// The push buttons that are on its own board.
+    pub fn buttons(self) -> &'static [OwnButton] {
+        match self {
+            ComputerKind::Module | ComputerKind::Pi4 => &[],
+            ComputerKind::Esp32 => &ESP32_BUTTONS,
+        }
     }
 
     /// What it is called in a message.
@@ -396,6 +586,7 @@ impl ComputerKind {
         match self {
             ComputerKind::Module => "computer",
             ComputerKind::Pi4 => "Raspberry Pi",
+            ComputerKind::Esp32 => "ESP32",
         }
     }
 }
@@ -406,11 +597,12 @@ pub const SCREEN_PINS: [&str; 3] = ["VCC", "GND", "IN"];
 pub const SCREEN_SIZE: (u32, u32) = (640, 480);
 
 /// The kinds accepted by `place`, in palette order.
-pub const KINDS: [&str; 11] = [
+pub const KINDS: [&str; 12] = [
     "power",
     "chip",
     "computer",
     "raspberry_pi",
+    "esp32",
     "screen",
     "resistor",
     "led",
@@ -433,6 +625,7 @@ impl PartSpec {
             PartSpec::SevenSegment { .. } => "seven_segment",
             PartSpec::Computer { .. } => "computer",
             PartSpec::RaspberryPi { .. } => "raspberry_pi",
+            PartSpec::Esp32 { .. } => "esp32",
             PartSpec::Screen { .. } => "screen",
         }
     }
@@ -443,16 +636,25 @@ impl PartSpec {
         match self {
             PartSpec::Computer { at, firmware } => Some((ComputerKind::Module, *at, firmware)),
             PartSpec::RaspberryPi { at, firmware } => Some((ComputerKind::Pi4, *at, firmware)),
-            _ => None,
+            PartSpec::Esp32 { at, firmware } => Some((ComputerKind::Esp32, *at, firmware)),
+            PartSpec::Wire { .. }
+            | PartSpec::Resistor { .. }
+            | PartSpec::Led { .. }
+            | PartSpec::Button { .. }
+            | PartSpec::Switch { .. }
+            | PartSpec::Power { .. }
+            | PartSpec::Chip { .. }
+            | PartSpec::SevenSegment { .. }
+            | PartSpec::Screen { .. } => None,
         }
     }
 
     /// The firmware of a computer, to be changed.
     pub fn firmware_mut(&mut self) -> Option<&mut Firmware> {
         match self {
-            PartSpec::Computer { firmware, .. } | PartSpec::RaspberryPi { firmware, .. } => {
-                Some(firmware)
-            }
+            PartSpec::Computer { firmware, .. }
+            | PartSpec::RaspberryPi { firmware, .. }
+            | PartSpec::Esp32 { firmware, .. } => Some(firmware),
             _ => None,
         }
     }
@@ -469,6 +671,7 @@ impl PartSpec {
             PartSpec::SevenSegment { .. } => "DS",
             PartSpec::Computer { .. } => "CPU",
             PartSpec::RaspberryPi { .. } => "PI",
+            PartSpec::Esp32 { .. } => "ESP",
             PartSpec::Screen { .. } => "SCR",
         }
     }
@@ -489,6 +692,7 @@ impl PartSpec {
             | PartSpec::SevenSegment { .. }
             | PartSpec::Computer { .. }
             | PartSpec::RaspberryPi { .. }
+            | PartSpec::Esp32 { .. }
             | PartSpec::Screen { .. } => None,
         }
     }
@@ -522,6 +726,7 @@ impl PartSpec {
             }
             PartSpec::Computer { firmware, .. } => firmware.check(ComputerKind::Module),
             PartSpec::RaspberryPi { firmware, .. } => firmware.check(ComputerKind::Pi4),
+            PartSpec::Esp32 { firmware, .. } => firmware.check(ComputerKind::Esp32),
             _ => Ok(()),
         }
     }
@@ -571,7 +776,8 @@ impl Part {
                 .collect();
             return Ok(Placed {
                 pins,
-                blocked: footprint.blocked,
+                blocked: footprint.covered,
+                wire_only: Vec::new(),
             });
         }
         if let PartSpec::SevenSegment { at, .. } = &self.spec {
@@ -589,12 +795,21 @@ impl Part {
                 .collect();
             return Ok(Placed {
                 pins,
-                blocked: footprint.blocked,
+                blocked: footprint.covered,
+                wire_only: Vec::new(),
             });
         }
         if let Some((computer, at, _)) = self.spec.computer() {
             let names = computer.pins();
-            let footprint = dip_footprint(board, at, names.len(), computer.width())?;
+            let footprint = match computer {
+                ComputerKind::Module | ComputerKind::Pi4 => {
+                    dip_footprint(board, at, names.len(), computer.width())?
+                }
+                // It sits as a DIP does, but is none, and is not refused as one.
+                ComputerKind::Esp32 => {
+                    board_footprint(board, at, names.len(), computer.width(), "an ESP32")?
+                }
+            };
             // A chip's pins count along one row and back along the other;
             // a header's count across, the odd ones in the row of pin 1.
             let hole = |i: usize| match computer.counts_across() {
@@ -611,9 +826,23 @@ impl Part {
                     hole: hole(i),
                 })
                 .collect();
+            let (blocked, wire_only) = match computer {
+                ComputerKind::Module | ComputerKind::Pi4 => (footprint.covered, Vec::new()),
+                // An ESP32's board stands on its two rows of pins, clear of
+                // the breadboard: a wire can be run under it, and under its
+                // antenna.
+                ComputerKind::Esp32 => {
+                    let antenna = antenna_holes(board, &footprint.pins, ESP32_ANTENNA);
+                    let under = |over: Over| move |hole: Hole| (hole, over);
+                    let holes = footprint.covered.into_iter().map(under(Over::Board));
+                    let beyond = antenna.into_iter().map(under(Over::Antenna));
+                    (Vec::new(), holes.chain(beyond).collect())
+                }
+            };
             return Ok(Placed {
                 pins,
-                blocked: footprint.blocked,
+                blocked,
+                wire_only,
             });
         }
         if let PartSpec::Screen { at } = &self.spec {
@@ -631,6 +860,7 @@ impl Part {
             return Ok(Placed {
                 pins,
                 blocked: Vec::new(),
+                wire_only: Vec::new(),
             });
         }
         let mut placed = Placed::default();
@@ -677,6 +907,26 @@ pub struct Placed {
     pub pins: Vec<Pin>,
     /// Holes covered by the part's body.
     pub blocked: Vec<Hole>,
+    /// Holes under the part that still take the end of a wire, and nothing
+    /// else, and what of it they are under: the board of an ESP32, or its
+    /// antenna.
+    pub wire_only: Vec<(Hole, Over)>,
+}
+
+/// What of a part is over a hole and leaves room for the end of a wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    Board,
+    Antenna,
+}
+
+impl fmt::Display for Over {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Over::Board => "board",
+            Over::Antenna => "antenna",
+        })
+    }
 }
 
 /// Which holes are in use.
@@ -686,11 +936,22 @@ pub struct Occupancy {
     pub leads: BTreeMap<Hole, (String, String)>,
     /// Hole → id of the chip whose body covers it.
     pub blocked: BTreeMap<Hole, String>,
+    /// Hole → id of the part whose board or antenna is over it, with room
+    /// under it for the end of a wire and for nothing else.
+    pub wire_only: BTreeMap<Hole, (String, Over)>,
 }
 
 impl Occupancy {
+    /// Whether the end of a wire could go in this hole: nothing is plugged
+    /// into it, and no body covers it.
     pub fn is_free(&self, hole: Hole) -> bool {
         !self.leads.contains_key(&hole) && !self.blocked.contains_key(&hole)
+    }
+
+    /// Whether the hole is free and out in the open, with no board over
+    /// it: a lead of any part could go in it.
+    pub fn is_open(&self, hole: Hole) -> bool {
+        self.is_free(hole) && !self.wire_only.contains_key(&hole)
     }
 }
 
@@ -787,7 +1048,9 @@ impl Project {
     /// Check the whole project and report which holes are taken.
     ///
     /// The physical rules: every lead goes in a hole that exists, a hole
-    /// takes one lead, and nothing can be plugged in under a chip body.
+    /// takes one lead, nothing can be plugged in under a chip body, and
+    /// nothing but a wire under the board of an ESP32 or its antenna, of
+    /// which no two are over one hole.
     pub fn validate(&self, library: &Library) -> Result<Occupancy> {
         self.validate_for(library, None)
     }
@@ -831,6 +1094,56 @@ impl Project {
                 )
             }
         };
+        // A lead that is no wire's wants a hole under a board, or its
+        // antenna, that only a wire fits under. When neither of the two is
+        // the subject, it is the later one in the list that does not fit:
+        // `board_is_later` says which that is.
+        let wire_only = |hole: Hole,
+                         lead: (&str, &str),
+                         (board, over): (&str, Over),
+                         board_is_later: bool| {
+            let board_moved = match subject {
+                Some(subject) if subject == board => true,
+                Some(subject) if subject == lead.0 => false,
+                _ => board_is_later,
+            };
+            if board_moved {
+                err!(
+                    "hole_blocked",
+                    "{board} would cover hole {hole}, where {}.{} is plugged in: only the end of \
+                     a wire fits under its {over}",
+                    lead.0,
+                    lead.1
+                )
+            } else {
+                err!(
+                    "hole_blocked",
+                    "{}.{} cannot go in {hole}: that hole is under the {over} of {board}, where \
+                     only the end of a wire fits",
+                    lead.0,
+                    lead.1
+                )
+            }
+        };
+        // Two boards want to be over the same hole, one of them with its
+        // antenna. Told about whichever of the two is the subject, as two
+        // leads in one hole are.
+        let both_over = |hole: Hole, new: (&str, Over), old: (&str, Over)| {
+            let (mover, stays) = if subject == Some(old.0) {
+                (old, new)
+            } else {
+                (new, old)
+            };
+            err!(
+                "hole_blocked",
+                "{} would cover hole {hole} with its {}, and that hole is under the {} of {}: the \
+                 antenna of an ESP32 reaches over the three columns beyond its pin 1",
+                mover.0,
+                mover.1,
+                stays.1,
+                stays.0
+            )
+        };
         if self.schema_version != SCHEMA_VERSION {
             bail!(
                 "bad_project",
@@ -840,6 +1153,8 @@ impl Project {
         }
         let mut occupancy = Occupancy::default();
         let mut seen = BTreeSet::new();
+        // The wires so far, by id.
+        let mut wires = BTreeSet::new();
         for part in &self.parts {
             check_id(&part.id)?;
             if !seen.insert(part.id.to_ascii_lowercase()) {
@@ -847,10 +1162,17 @@ impl Project {
             }
             part.spec.check_params().map_err(|e| e.prefixed(&part.id))?;
             let placed = part.placed(self.board, library)?;
+            let is_wire = matches!(part.spec, PartSpec::Wire { .. });
+            if is_wire {
+                wires.insert(part.id.as_str());
+            }
             for pin in &placed.pins {
                 let (id, name, hole) = (&part.id, &pin.name, pin.hole);
                 if let Some(owner) = occupancy.blocked.get(&hole) {
                     return Err(blocked(hole, (id, name), owner));
+                }
+                if let Some((owner, over)) = occupancy.wire_only.get(&hole).filter(|_| !is_wire) {
+                    return Err(wire_only(hole, (id, name), (owner, *over), false));
                 }
                 if let Some((other, other_pin)) = occupancy.leads.get(&hole) {
                     if other == id {
@@ -868,6 +1190,19 @@ impl Project {
                     return Err(blocked(hole, (other, other_pin), &part.id));
                 }
                 occupancy.blocked.insert(hole, part.id.clone());
+            }
+            for (hole, over) in placed.wire_only {
+                // The end of a wire that is there already stays where it is.
+                let lead = occupancy.leads.get(&hole);
+                if let Some((other, other_pin)) =
+                    lead.filter(|(other, _)| !wires.contains(&**other))
+                {
+                    return Err(wire_only(hole, (other, other_pin), (&part.id, over), true));
+                }
+                if let Some((other, theirs)) = occupancy.wire_only.get(&hole) {
+                    return Err(both_over(hole, (&part.id, over), (other, *theirs)));
+                }
+                occupancy.wire_only.insert(hole, (part.id.clone(), over));
             }
         }
         Ok(occupancy)
@@ -921,6 +1256,8 @@ mod tests {
             json!({"id": "SW2", "kind": "switch", "a": "D5", "b": "D7", "closed": true}),
             json!({"id": "PWR1", "kind": "power", "vcc": "T+1", "gnd": "T-1", "volts": 5}),
             json!({"id": "U1", "kind": "chip", "chip": "74HC00", "at": "F10"}),
+            json!({"id": "ESP1", "kind": "esp32", "at": "I3"}),
+            json!({"id": "ESP2", "kind": "esp32", "at": "B30", "firmware": {"image": "flash.bin"}}),
         ];
         for case in cases {
             let parsed = part(case.clone());
@@ -1173,8 +1510,14 @@ mod tests {
         let pi = json!({"id": "PI1", "kind": "raspberry_pi", "at": "G5", "firmware": {
             "kernel": "Image", "dtb": "pi4.dtb", "initrd": "rootfs.cpio", "bootargs": "quiet", "sd": "card.img"
         }});
+        let esp32 = json!({"id": "ESP1", "kind": "esp32", "at": "I3", "firmware": {
+            "image": "flash.bin"
+        }});
+        let bare_esp32 = json!({"id": "ESP1", "kind": "esp32", "at": "I3", "firmware": {
+            "elf": "blink.elf"
+        }});
         let check = |computer: &Json| project(json!([computer])).validate(&Library::default());
-        for computer in [module, pi] {
+        for computer in [module, pi, esp32, bare_esp32] {
             assert!(check(&computer).is_ok(), "{computer}");
             for field in computer["firmware"].as_object().unwrap().keys() {
                 let mut computer = computer.clone();
@@ -1185,6 +1528,332 @@ mod tests {
                 assert_eq!(error.code, "bad_part", "{field}");
                 // The message says which of them it is.
                 assert!(error.message.contains(field), "{field}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_esp32_stands_on_two_rows_of_pins_ten_holes_apart() {
+        let library = Library::default();
+        let placed = part(json!({"id": "ESP1", "kind": "esp32", "at": "I3"}))
+            .placed(BoardKind::Half, &library)
+            .unwrap();
+        // Round the board as round a chip: header J2 along the row of pin 1,
+        // header J3 back along the other one.
+        let at = |number: usize| {
+            let pin = &placed.pins[number - 1];
+            assert_eq!(pin.number, number);
+            (pin.name.as_str(), pin.hole.to_string())
+        };
+        assert_eq!(placed.pins.len(), 38);
+        assert_eq!(at(1), ("3V3", "I3".to_string()));
+        assert_eq!(at(2), ("EN", "I4".to_string()));
+        assert_eq!(at(19), ("5V", "I21".to_string()));
+        assert_eq!(at(20), ("CLK", "A21".to_string()));
+        assert_eq!(at(25), ("GPIO0", "A16".to_string()));
+        assert_eq!(at(38), ("GND_38", "A3".to_string()));
+        // Its board covers nothing for good: the seven rows between its pins
+        // are left to wires, and so are the five in the middle for as far as
+        // its antenna reaches beyond pin 1.
+        assert!(placed.blocked.is_empty());
+        let under = |over: Over| -> BTreeSet<Hole> {
+            let holes = placed.wire_only.iter().filter(|(_, what)| *what == over);
+            holes.map(|(hole, _)| *hole).collect()
+        };
+        let block = |rows: &str, columns: std::ops::RangeInclusive<u16>| -> BTreeSet<Hole> {
+            rows.chars()
+                .flat_map(|row| columns.clone().map(move |column| format!("{row}{column}")))
+                .map(|name| name.parse().unwrap())
+                .collect()
+        };
+        assert_eq!(under(Over::Board), block("BCDEFGH", 3..=21));
+        assert_eq!(under(Over::Antenna), block("CDEFG", 1..=2));
+        assert_eq!(placed.wire_only.len(), 7 * 19 + 5 * 2);
+
+        // A module that sits on the board covers its holes as a chip does.
+        let module = part(json!({"id": "CPU1", "kind": "computer", "at": "G3"}))
+            .placed(BoardKind::Half, &library)
+            .unwrap();
+        assert_eq!(module.blocked.len(), 3 * 10);
+        assert!(module.wire_only.is_empty());
+    }
+
+    #[test]
+    fn every_pin_of_an_esp32_is_printed_as_it_is_named_but_for_the_gpio_numbers() {
+        assert_eq!(ESP32_PINS.len(), ESP32_LABELS.len());
+        for (name, label) in ESP32_PINS.iter().zip(ESP32_LABELS) {
+            // The board prints a bare number for a general-purpose pin, and
+            // what they are for beside four of them. A ground is a ground
+            // wherever it is.
+            let expected = match *name {
+                "GPIO36" => "VP",
+                "GPIO39" => "VN",
+                "GPIO1" => "TX",
+                "GPIO3" => "RX",
+                name => {
+                    let unnumbered = name.split('_').next().unwrap();
+                    unnumbered.strip_prefix("GPIO").unwrap_or(unnumbered)
+                }
+            };
+            assert_eq!(label, expected, "{name}");
+        }
+        // No two pins have one name, so that each can be called by its own.
+        let names: BTreeSet<&str> = ESP32_PINS.into_iter().collect();
+        assert_eq!(names.len(), ESP32_PINS.len());
+    }
+
+    #[test]
+    fn the_lines_of_an_esp32_are_its_gpio_numbers_and_not_all_of_them_have_a_pin() {
+        let kind = ComputerKind::Esp32;
+        assert_eq!(kind.lines(), 40);
+        let mut on_the_headers = Vec::new();
+        for line in 0..kind.lines() {
+            let name = format!("GPIO{line}");
+            let named = ESP32_PINS.iter().position(|pin| *pin == name);
+            assert_eq!(kind.line_pin(line), named, "{name}");
+            on_the_headers.extend(named.map(|_| line));
+        }
+        assert_eq!(
+            on_the_headers,
+            [
+                0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33,
+                34, 35, 36, 39
+            ]
+        );
+        // Beyond the last one there is none, for any computer.
+        for kind in [ComputerKind::Module, ComputerKind::Pi4, ComputerKind::Esp32] {
+            assert!(kind.line_pin(kind.lines() - 1).is_some(), "{kind:?}");
+            assert_eq!(kind.line_pin(kind.lines()), None, "{kind:?}");
+        }
+        // Every pin is one thing: a line, a supply pin, the enable pin, or a
+        // position that is connected to nothing.
+        let (high, ground) = kind.supply();
+        let mut pins: Vec<usize> = (0..kind.lines())
+            .filter_map(|line| kind.line_pin(line))
+            .chain(high.iter().chain(ground).copied())
+            .chain([ESP32_EN])
+            .chain(ESP32_UNCONNECTED)
+            .collect();
+        pins.sort();
+        assert_eq!(pins, (0..ESP32_PINS.len()).collect::<Vec<_>>());
+        let named = |pins: &[usize]| pins.iter().map(|&pin| ESP32_PINS[pin]).collect::<Vec<_>>();
+        assert_eq!(named(high), ["3V3", "5V"]);
+        assert_eq!(named(ground), ["GND", "GND_32", "GND_38"]);
+        assert_eq!(named(&[ESP32_EN]), ["EN"]);
+        assert_eq!(
+            named(&ESP32_UNCONNECTED),
+            ["D2", "D3", "CMD", "CLK", "D0", "D1"]
+        );
+    }
+
+    #[test]
+    fn the_buttons_of_an_esp32_are_on_its_enable_pin_and_on_gpio0() {
+        // As Espressif's schematic of the board has them, with what is
+        // printed beside them. No other computer brings any.
+        let buttons = ComputerKind::Esp32.buttons();
+        let named: Vec<_> = buttons
+            .iter()
+            .map(|button| (button.name, button.label, ESP32_PINS[button.pin]))
+            .collect();
+        assert_eq!(named, [("en", "EN", "EN"), ("boot", "Boot", "GPIO0")]);
+        for kind in [ComputerKind::Module, ComputerKind::Pi4] {
+            assert!(kind.buttons().is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_wire_goes_under_an_esp32_whichever_of_the_two_was_there_first() {
+        // One end of it under the board, the other under the antenna.
+        let esp32 = json!({"id": "ESP1", "kind": "esp32", "at": "I3"});
+        let wire = json!({"id": "W1", "kind": "wire", "from": "C5", "to": "D2"});
+        let hole = |name: &str| name.parse::<Hole>().unwrap();
+        for parts in [json!([esp32, wire]), json!([wire, esp32])] {
+            let occupancy = project(parts.clone())
+                .validate(&Library::default())
+                .unwrap_or_else(|e| panic!("{parts}: {e}"));
+            assert_eq!(occupancy.wire_only.len(), 7 * 19 + 5 * 2);
+            assert!(occupancy.blocked.is_empty());
+            for (end, taken, beside, over) in [
+                ("from", "C5", "C6", Over::Board),
+                ("to", "D2", "D1", Over::Antenna),
+            ] {
+                assert_eq!(occupancy.wire_only[&hole(taken)], ("ESP1".into(), over));
+                // The end of the wire has its hole, under the board. The hole
+                // beside it takes another wire, and only that.
+                assert_eq!(occupancy.leads[&hole(taken)], ("W1".into(), end.into()));
+                assert!(!occupancy.is_free(hole(taken)));
+                assert!(occupancy.is_free(hole(beside)) && !occupancy.is_open(hole(beside)));
+            }
+            // Beside the two of them a hole is as free as on an empty board.
+            for open in ["J5", "C22", "B2", "H1"] {
+                let open = hole(open);
+                assert!(occupancy.is_free(open) && occupancy.is_open(open), "{open}");
+            }
+        }
+        // But two wires do not share a hole there either.
+        let second = json!({"id": "W2", "kind": "wire", "from": "T-3", "to": "C5"});
+        assert_eq!(code(json!([esp32, wire, second])), "hole_occupied");
+        assert_eq!(code(json!([wire, second, esp32])), "hole_occupied");
+    }
+
+    #[test]
+    fn nothing_but_a_wire_goes_under_an_esp32_and_the_refusal_says_so() {
+        let esp32 = json!({"id": "ESP1", "kind": "esp32", "at": "I3"});
+        let library = Library::default();
+        for (hole, lead, board) in [
+            (
+                "C5",
+                "R1.a cannot go in C5: that hole is under the board of ESP1, where only the end \
+                 of a wire fits",
+                "ESP1 would cover hole C5, where R1.a is plugged in: only the end of a wire fits \
+                 under its board",
+            ),
+            (
+                "D2",
+                "R1.a cannot go in D2: that hole is under the antenna of ESP1, where only the \
+                 end of a wire fits",
+                "ESP1 would cover hole D2, where R1.a is plugged in: only the end of a wire fits \
+                 under its antenna",
+            ),
+        ] {
+            let resistor = json!({"id": "R1", "kind": "resistor", "a": hole, "b": "A25"});
+            // Told about the one that was placed or moved, or else about the
+            // later of the two.
+            for (parts, about_neither) in [
+                (json!([esp32, resistor]), lead),
+                (json!([resistor, esp32]), board),
+            ] {
+                let p = project(parts);
+                for (subject, expected) in [
+                    (None, about_neither),
+                    (Some("R1"), lead),
+                    (Some("ESP1"), board),
+                ] {
+                    let refusal = p.validate_for(&library, subject).unwrap_err();
+                    assert_eq!(refusal.code, "hole_blocked");
+                    assert_eq!(refusal.message, expected, "about {subject:?}");
+                }
+            }
+        }
+
+        // A lead of whatever kind, and a pin of whatever package.
+        let small = [buffer("NARROW", "DIP-4"), buffer("WIDE", "DIP-4W")];
+        let small = small.map(|spec| (spec.name.clone(), spec));
+        let library = Library::from_specs(&small.into()).unwrap();
+        for other in [
+            json!({"id": "X1", "kind": "resistor", "a": "A25", "b": "B3"}),
+            json!({"id": "X1", "kind": "led", "anode": "E21", "cathode": "A25"}),
+            json!({"id": "X1", "kind": "button", "a": "F3", "b": "A25"}),
+            json!({"id": "X1", "kind": "switch", "a": "A25", "b": "H21"}),
+            json!({"id": "X1", "kind": "power", "vcc": "D10", "gnd": "T-1"}),
+            json!({"id": "X1", "kind": "chip", "chip": "74HC00", "at": "F5"}),
+            json!({"id": "X1", "kind": "chip", "chip": "74HC00", "at": "F18"}),
+            json!({"id": "X1", "kind": "seven_segment", "at": "H18"}),
+            json!({"id": "X1", "kind": "computer", "at": "G20"}),
+            json!({"id": "X1", "kind": "screen", "at": "G20"}),
+            json!({"id": "X1", "kind": "esp32", "at": "J12"}),
+            // Under the antenna, in each of its rows.
+            json!({"id": "X1", "kind": "resistor", "a": "A25", "b": "C1"}),
+            json!({"id": "X1", "kind": "led", "anode": "G2", "cathode": "A25"}),
+            json!({"id": "X1", "kind": "button", "a": "D1", "b": "A25"}),
+            json!({"id": "X1", "kind": "power", "vcc": "E2", "gnd": "T-1"}),
+            // A chip that is under it has a pin there, however wide it is.
+            json!({"id": "X1", "kind": "chip", "chip": "NARROW", "at": "F1"}),
+            json!({"id": "X1", "kind": "chip", "chip": "WIDE", "at": "F1"}),
+            json!({"id": "X1", "kind": "chip", "chip": "WIDE", "at": "G1"}),
+            json!({"id": "X1", "kind": "chip", "chip": "WIDE", "at": "H1"}),
+            json!({"id": "X1", "kind": "chip", "chip": "WIDE", "at": "I1"}),
+        ] {
+            for parts in [json!([esp32, other]), json!([other, esp32])] {
+                let Err(refusal) = project(parts.clone()).validate(&library) else {
+                    panic!("{parts} is taken as it is");
+                };
+                assert_eq!(refusal.code, "hole_blocked", "{parts}");
+                assert!(
+                    refusal.message.contains("only the end of a wire fits"),
+                    "{parts}: {refusal}"
+                );
+            }
+        }
+        // Beside it, and in the one row that it leaves free, they all fit.
+        for other in [
+            json!({"id": "X1", "kind": "resistor", "a": "J3", "b": "J21"}),
+            json!({"id": "X1", "kind": "chip", "chip": "74HC00", "at": "F22"}),
+            json!({"id": "X1", "kind": "screen", "at": "J19"}),
+        ] {
+            assert_eq!(refused(other.clone()), None, "{other}");
+            let parts = json!([esp32, other]);
+            assert!(project(parts.clone()).validate(&library).is_ok(), "{parts}");
+        }
+    }
+
+    #[test]
+    fn a_hole_is_under_one_esp32_at_most_and_the_refusal_says_what_is_in_the_way() {
+        // Where ESP1 and ESP2 are on a full-size board, and which hole both
+        // of them would be over, with what: nothing, if there is room for
+        // the antennas. The board is over nineteen columns from pin 1 on,
+        // and the antenna over three on the other side of it.
+        let (board, antenna) = ("board", "antenna");
+        for (one, two, wanted) in [
+            // Both the same way round: three free columns between them, in
+            // whichever rows their pins are.
+            ("I3", "I25", None),
+            ("I3", "I24", Some(("C21", board, antenna))),
+            ("I3", "I22", Some(("C19", board, antenna))),
+            ("I3", "J25", None),
+            ("I3", "J24", Some(("D21", board, antenna))),
+            ("J3", "I25", None),
+            ("J3", "I24", Some(("C21", board, antenna))),
+            ("A21", "A43", None),
+            ("A21", "A42", Some(("C24", antenna, board))),
+            ("B21", "A42", Some(("D24", antenna, board))),
+            // USB socket to USB socket: there is no antenna between them.
+            ("I3", "A40", None),
+            ("J3", "A40", None),
+            // Antenna to antenna: there are two.
+            ("A21", "I28", None),
+            ("A21", "I27", Some(("C24", antenna, antenna))),
+            ("A21", "J27", Some(("D24", antenna, antenna))),
+            ("A21", "I25", Some(("C22", antenna, antenna))),
+        ] {
+            let esp32 = |id: &str, at: &str| json!({"id": id, "kind": "esp32", "at": at});
+            let (one, two) = (esp32("ESP1", one), esp32("ESP2", two));
+            for parts in [json!([one, two]), json!([two, one])] {
+                let p: Project =
+                    serde_json::from_value(json!({"board": "full", "parts": parts})).unwrap();
+                let checked = |subject| p.validate_for(&Library::default(), subject);
+                let Some((hole, of_one, of_two)) = wanted else {
+                    for subject in [None, Some("ESP1"), Some("ESP2")] {
+                        checked(subject).unwrap_or_else(|e| panic!("{parts}: {e}"));
+                    }
+                    continue;
+                };
+                // Told about the one that was placed or moved, or else about
+                // the later of the two.
+                let about = |mover: (&str, &str), stays: (&str, &str)| {
+                    format!(
+                        "{} would cover hole {hole} with its {}, and that hole is under the {} of \
+                         {}: the antenna of an ESP32 reaches over the three columns beyond its \
+                         pin 1",
+                        mover.0, mover.1, stays.1, stays.0
+                    )
+                };
+                let about_one = about(("ESP1", of_one), ("ESP2", of_two));
+                let about_two = about(("ESP2", of_two), ("ESP1", of_one));
+                let later = if parts[1] == one {
+                    &about_one
+                } else {
+                    &about_two
+                };
+                for (subject, expected) in [
+                    (None, later),
+                    (Some("ESP1"), &about_one),
+                    (Some("ESP2"), &about_two),
+                ] {
+                    let refusal = checked(subject).unwrap_err();
+                    assert_eq!(refusal.code, "hole_blocked", "{parts}");
+                    assert_eq!(refusal.message, *expected, "{parts} about {subject:?}");
+                }
             }
         }
     }

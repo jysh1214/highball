@@ -511,12 +511,15 @@ pub fn serve(options: Options) -> std::result::Result<(), String> {
         true => PathBuf::from("."),
         false => dir.to_path_buf(),
     }));
+    // By its whole path, by which the page tells one project from another.
+    let file = options.project.as_ref();
+    let file = file.map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone()));
     let (updates, _) = broadcast::channel(64);
     let mut hub = Hub {
         host,
         running: !options.paused,
         speed: 1.0,
-        file: options.project.clone(),
+        file,
         web_dir: options.web_dir.clone(),
         updates,
         pushed: None,

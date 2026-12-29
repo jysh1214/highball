@@ -7,7 +7,9 @@ import json
 import os
 import pathlib
 import random
+import re
 import runpy
+import shutil
 import socket
 import subprocess
 import sys
@@ -91,9 +93,14 @@ COMPUTERS = {
     "pi_blink": machines.pi_missing,
     "pi_linux": machines.pi_linux_missing,
     "pi_raspios": machines.pi_os_missing,
+    "esp32_blink": machines.esp32_missing,
+    "esp32_micropython": machines.esp32_micropython_missing,
+    "esp32_idf": machines.esp32_idf_missing,
 }
-# Raspberry Pi OS takes half a minute to get to a shell: once is enough.
-SLOW = {"pi_raspios"}
+# Raspberry Pi OS takes half a minute to get to a shell, and an ESP32 two
+# seconds at each of its starts: once is enough. (`esp32_blink`, the quickest
+# of the three, is run again for them all.)
+SLOW = {"pi_raspios", "esp32_micropython", "esp32_idf"}
 
 
 @pytest.mark.parametrize(
@@ -130,6 +137,9 @@ EXAMPLES = [
     "pi_blink",
     "pi_linux",
     "pi_raspios",
+    "esp32_blink",
+    "esp32_micropython",
+    "esp32_idf",
 ]
 
 
@@ -567,6 +577,28 @@ def test_docstring_examples():
     assert results.attempted >= 6 and results.failed == 0
 
 
+def test_the_docstring_of_diagnostics_says_what_is_in_one_and_where_the_codes_are(demo):
+    said = hb.Session.diagnostics.__doc__
+    # The pages of the documentation that have a list of codes, all of them
+    # and no other.
+    lists = {page.name for page in (ROOT / "docs").glob("*.md") if "\n## Diagnostics\n" in page.read_text()}
+    assert "simulation.md" in lists and set(re.findall(r"``docs/([\w-]+\.md)``", said)) == lists
+
+    # The spare gates of the example's chip; then a chip without power as
+    # well, and the supply shorted.
+    found = demo.diagnostics()
+    demo.place("74HC00", at="F20")
+    demo.wire("A30", "T+20")
+    demo.wire("B30", "T-20")
+    found += demo.diagnostics()
+    assert {entry["severity"] for entry in found} == {"info", "warning", "error"}
+    for entry in found:
+        assert {"severity", "code", "message"} <= entry.keys() <= {"severity", "code", "message", "parts", "nets"}
+        assert all(f"``{word}``" in said for word in (*entry, entry["severity"])), entry
+        assert entry.get("parts") != [] and entry.get("nets") != []
+    assert [("parts" in entry, "nets" in entry) for entry in found[1:]] == [(True, True), (True, False), (True, False)]
+
+
 # ------------------------------------------------------------ computers
 
 
@@ -891,7 +923,7 @@ def test_a_computer_example_saved_somewhere_else_runs_all_the_same(name, tmp_pat
     # The file names the firmware from where the file is: the same files.
     here = json.loads(machines.project(name).read_text())
     there = json.loads(saved.read_text())
-    computer = next(part for part in here["parts"] if part["kind"] in ("computer", "raspberry_pi"))
+    computer = next(part for part in here["parts"] if part["kind"] in ("computer", "raspberry_pi", "esp32"))
     firmware = lambda project: next(part["firmware"] for part in project["parts"] if part["id"] == computer["id"])
     for which, named in firmware(here).items():
         if which == "bootargs":
@@ -910,6 +942,65 @@ def test_a_computer_example_saved_somewhere_else_runs_all_the_same(name, tmp_pat
     s.step("1ms")
     state = s.part(computer["id"])["state"]
     assert state["status"] in ("running", "halted"), state
+
+
+@pytest.mark.parametrize(
+    ("name", "firmware", "said"),
+    [
+        ("esp32_micropython", "image/micropython.bin", "not fetched yet: {} (run python3 {}/fetch.py)"),
+        ("esp32_idf", "firmware/flash.bin", "not built yet: {} (run {}/firmware/build.sh)"),
+    ],
+)
+def test_an_esp32_example_without_its_firmware_says_how_to_come_by_it(name, firmware, said, tmp_path, monkeypatch):
+    monkeypatch.delenv("HIGHBALL_FIRMWARE", raising=False)
+    # The example as it is in the repository, where that file is not kept.
+    there = tmp_path / name
+    shutil.copytree(machines.EXAMPLES / name, there, ignore=shutil.ignore_patterns("image", "build", "flash.bin"))
+    run = subprocess.run([sys.executable, str(there / f"{name}.py")], capture_output=True, text=True, timeout=60)
+    assert (run.returncode, run.stdout, run.stderr) == (1, "", said.format(firmware, there) + "\n")
+    # What it says to run is there, and the saved project opens all the same.
+    assert (there / said.rpartition("{}/")[2].rstrip(")")).is_file()
+    s = hb.load(there / f"{name}.json")
+    s.step("1ms")
+    assert s.part("ESP1")["state"]["status"] == "failed"
+    if machines.esp32_missing() is None:
+        [problem] = s.diagnostics()
+        assert problem["code"] == "emulator_failed" and f'the firmware file "{firmware}" was not found' in problem["message"]
+
+
+def test_the_micropython_example_is_for_the_release_that_its_script_fetches():
+    """The release is named in three places, and so is the file it is left in:
+    here it is made sure that they agree."""
+    fetch = runpy.run_path(str(machines.EXAMPLES / "esp32_micropython" / "fetch.py"))
+    example = runpy.run_path(str(machines.script("esp32_micropython")))
+    assert example["BANNER"] == fetch["BANNER"]
+    assert example["FIRMWARE"] == {"image": f"image/{fetch['IMAGE']}"}
+    assert machines.ESP32_MICROPYTHON.name == fetch["IMAGE"]
+    page = (machines.EXAMPLES / "esp32_micropython" / "README.md").read_text()
+    assert f"release {fetch['RELEASE']} " in page and "(`ESP32_GENERIC`," in page and "ESP32_GENERIC-" in fetch["NAME"]
+
+
+@machines.needs_esp32_micropython
+def test_what_the_page_of_the_micropython_example_says_to_type_does_what_it_says():
+    page = (machines.EXAMPLES / "esp32_micropython" / "README.md").read_text()
+    example = runpy.run_path(str(machines.script("esp32_micropython")))
+    s = hb.Session()
+    example["build"](s)
+    s.expect("ESP1", ">>> ", within="1s")
+    [typed] = re.findall(r"^```python\n(.*?)^```", page, re.MULTILINE | re.DOTALL)
+    lit = {}
+    for line in typed.splitlines():
+        assert "Error" not in example["enter"](s, line), line
+        lit[line.partition("#")[0].strip()] = s.lit("LED1")
+    assert lit["led.on()"] and not lit["led.off()"]
+    # The last line has the LED lit for as long as the button is held.
+    for held in (True, False, True, False):
+        s.set_switch("SW1", held)
+        s.step("10ms")
+        assert s.lit("LED1") is held
+    # The page has main.py written to the flash as the script does it.
+    before, after = example["KEEP"].split(example["PROGRAM"])
+    assert f"`{before}`" in page and f"`{after}`" in page
 
 
 def test_a_project_is_saved_where_it_lives_or_as_a_copy_for_elsewhere(tmp_path, monkeypatch):
@@ -1169,6 +1260,283 @@ def test_a_raspberry_pi_starts_again_when_linux_says_reboot():
     assert s.lit("LED1")
     s.expect("PI1", "# ", within="1s")
     assert not s.lit("LED1")
+
+
+def esp32(firmware: dict | None = None) -> hb.Session:
+    """An ESP32 with an LED on GPIO2 and a button from GPIO0 to ground. Both
+    pins are in the row whose strips lie wholly under its board, so the
+    wires from them start there."""
+    s = hb.Session()
+    s.set_dir(ROOT / "examples")
+    s.place("esp32", at="I3", **({"firmware": firmware} if firmware else {}))
+    s.wire("D17", "A24", "yellow")
+    s.place("resistor", a="B24", b="B28", ohms=330)
+    s.place("led", anode="C28", cathode="C30")
+    s.wire("A30", "E3", "black")
+    s.place("button", id="SW1", a="G25", b="G28")
+    s.wire("C16", "H25", "blue")
+    s.wire("J28", "J16", "black")
+    return s
+
+
+def test_an_esp32_is_placed_by_its_two_rows_of_pins_and_powers_the_board():
+    s = esp32()
+    esp = s.part("ESP1")
+    assert esp["kind"] == "esp32" and len(esp["pins"]) == 38
+    # Numbered round, as a chip's are: along one row from the antenna's end
+    # and back along the other. The rows are an inch apart: I and A.
+    named = {pin["n"]: (pin["name"], pin["hole"]) for pin in esp["pins"]}
+    assert named[1] == ("3V3", "I3") and named[2] == ("EN", "I4") and named[19] == ("5V", "I21")
+    assert named[20] == ("CLK", "A21") and named[24] == ("GPIO2", "A17") and named[38] == ("GND_38", "A3")
+    assert esp["state"] == {
+        "powered": True, "reset": False, "on": True, "status": "blank",
+        "buttons": {"en": False, "boot": False},
+    }
+    # By name and by number; its own supply is on its pins, and it pulls
+    # its EN up by itself.
+    pins = ("ESP1.3V3", "ESP1.1", "ESP1.5V", "ESP1.GND", "ESP1.GND_38", "ESP1.EN", "ESP1.GPIO2", "ESP1.24")
+    assert [s.read(pin) for pin in pins] == ["1", "1", "1", "0", "0", "1", "Z", "Z"]
+    assert s.probe("ESP1.EN")["strength"] == "weak"
+    assert [d["code"] for d in s.diagnostics()] == ["no_firmware"]
+    assert "ESP1 (ESP32) has nothing to run" in s.diagnostics()[0]["message"]
+    # What is wired to it is wired with nothing flashed: the LED lights when
+    # its pin is driven, and the button pulls its pin to the board's ground.
+    s.drive("ESP1.GPIO2", 1)
+    s.press("SW1")
+    s.settle()
+    assert s.lit("LED1") and s.read("ESP1.GPIO0") == "0"
+    # The library has what is printed beside each pin on the real board.
+    shape = s.library()["esp32"]
+    assert (shape["title"], shape["width"], len(shape["pins"])) == ("ESP32-DevKitC V4", 10, 38)
+    assert [pin["label"] for pin in shape["pins"][:5]] == ["3V3", "EN", "VP", "VN", "34"]
+
+    # It reaches across the board from four rows only, and says which. Turned
+    # round, in row A, it stands in the holes it stood in, with its antenna
+    # over those at the other end.
+    with pytest.raises(hb.HighballError) as refused:
+        s.update("ESP1", at="G3")
+    assert refused.value.code == "bad_placement"
+    assert "put pin 1 in row I or J, or in row A or B to turn it around" in refused.value.message
+    s.update("ESP1", at="A21")
+    turned = {pin["n"]: (pin["name"], pin["hole"]) for pin in s.part("ESP1")["pins"]}
+    assert turned[1] == ("3V3", "A21") and turned[19] == ("5V", "A3") and turned[20] == ("CLK", "I3")
+    under, turned_under = set(esp["wire_only"]), set(s.part("ESP1")["wire_only"])
+    assert under - turned_under == {row + column for row in "CDEFG" for column in ("1", "2")}
+    assert turned_under - under == {row + column for row in "CDEFG" for column in ("22", "23", "24")}
+
+
+def test_an_esp32_is_flashed_with_an_image_or_with_a_program_of_its_own():
+    s = esp32()
+    # The image of its flash, as the tools for it make one. A path will do.
+    s.flash("ESP1", image=pathlib.Path("esp32_micropython") / "firmware.bin")
+    assert s.part("ESP1")["firmware"] == {"image": "esp32_micropython/firmware.bin"}
+    assert s.part("ESP1")["state"]["status"] == "ready"
+    # Or a program with nothing under it: the first argument, as it is for
+    # the other computers.
+    s.flash("ESP1", "firmware/esp32/blink.elf")
+    assert s.part("ESP1")["firmware"] == {"elf": "firmware/esp32/blink.elf"}
+    # One of the two, and nothing of what a computer with a kernel takes.
+    for wrong, why in (
+        ({"image": "a.bin", "elf": "b.elf"}, 'an ESP32 starts in an "image" or in an "elf", not in both'),
+        ({"kernel": "Image"}, 'has no use for "kernel"'),
+        ({"elf": "b.elf", "sd": "card.img"}, 'has no use for "sd"'),
+    ):
+        with pytest.raises(hb.HighballError) as refused:
+            s.flash("ESP1", **wrong)
+        assert refused.value.code == "bad_part" and why in refused.value.message, refused.value.message
+    assert s.part("ESP1")["firmware"] == {"elf": "firmware/esp32/blink.elf"}, "a refusal changes nothing"
+    s.flash("ESP1")
+    assert "firmware" not in s.part("ESP1") and s.part("ESP1")["state"]["status"] == "blank"
+    # An image is an ESP32's alone.
+    for board, id in ((raspberry_pi, "PI1"), (computer, "CPU1")):
+        with pytest.raises(hb.HighballError) as refused:
+            board().flash(id, image="a.bin")
+        assert refused.value.code == "bad_part" and '"image" is for an ESP32' in refused.value.message
+    # It is placed with what it runs, as any computer is.
+    placed = esp32({"image": "esp32_micropython/firmware.bin"})
+    assert placed.part("ESP1")["firmware"] == {"image": "esp32_micropython/firmware.bin"}
+    assert placed.part("ESP1")["state"]["status"] == "ready"
+
+
+@machines.needs_esp32
+def test_an_esp32_is_run_and_typed_at_and_started_again():
+    # The program says "echo" and sends back what is typed at it. For every
+    # byte of that it turns GPIO2 over, and at a full stop it counts them.
+    s = esp32()
+    s.watch("ESP1.GPIO2", "led")
+    s.flash("ESP1", ROOT / "tests" / "firmware" / "esp32" / "echo.elf")
+    assert s.part("ESP1")["state"]["status"] == "ready" and s.console("ESP1") == ""
+    with pytest.raises(hb.HighballError) as refused:
+        s.type("ESP1", "h")
+    assert refused.value.code == "not_running" and "ESP1 is not running (ready)" in refused.value.message
+
+    # It runs as soon as time moves. What its ROM has to say comes first.
+    s.step("1ms")
+    state = s.part("ESP1")["state"]
+    assert (state["status"], state["boot"]) == ("running", 1) and s.console("ESP1") == ""
+    first = s.expect("ESP1", "echo\n", within="1s")
+    assert first.startswith("ets ") and "rst:0x1 (POWERON_RESET)" in first and first.endswith("\necho\n")
+    assert s.read("ESP1.GPIO2") == "0" and not s.lit("LED1")
+
+    # Nothing is typed in no time. Then a byte is on the board as it comes.
+    s.type("ESP1", "h")
+    assert s.console("ESP1") == first and not s.lit("LED1")
+    assert s.expect("ESP1", "h", within="5ms", every="100us") == first + "h" and s.lit("LED1")
+    s.type("ESP1", "i")
+    assert s.expect("ESP1", "i", within="5ms", every="100us") == first + "hi" and not s.lit("LED1")
+    s.type("ESP1", ".")
+    assert s.expect("ESP1", "done\n", within="5ms") == first + "hi.\ngot 3 bytes\ndone\n"
+    assert [level for _, level in s.trace()["led"]] == ["L", "0", "1", "0", "1"]
+    # It has no picture, and nothing is wrong with the board.
+    assert s.screen("ESP1") is None and s.diagnostics() == []
+
+    # Held in reset by EN it is off: it lets go of its pins, its console is
+    # over, and nobody is there to type at.
+    s.press("ESP1", "en")
+    s.step("1ms")
+    assert s.part("ESP1")["state"]["status"] == "off" and s.console("ESP1") == ""
+    assert s.read("ESP1.GPIO2") == "Z" and not s.lit("LED1")
+    with pytest.raises(hb.HighballError) as refused:
+        s.type("ESP1", "h")
+    assert refused.value.code == "not_running" and "ESP1 is not running (off)" in refused.value.message
+    # Let go, it starts from the beginning, with a console of its own.
+    s.release("ESP1", "en")
+    assert s.expect("ESP1", "echo\n", within="1s") == first
+    state = s.part("ESP1")["state"]
+    assert (state["status"], state["boot"]) == ("running", 2)
+    s.type("ESP1", "h")
+    assert s.expect("ESP1", "h", within="5ms", every="100us") == first + "h" and s.lit("LED1")
+
+
+def test_the_two_buttons_on_the_board_of_an_esp32_are_pressed_by_name():
+    s = esp32()
+
+    def held() -> tuple[bool, bool]:
+        buttons = s.part("ESP1")["state"]["buttons"]
+        assert list(buttons) == ["en", "boot"]
+        return buttons["en"], buttons["boot"]
+
+    # EN holds the ESP32 in reset, and Boot puts GPIO0 at the board's ground.
+    s.press("ESP1", "en")
+    assert held() == (True, False) and s.read("ESP1.EN") == "0"
+    assert s.probe("ESP1.EN")["strength"] == "supply"
+    state = s.part("ESP1")["state"]
+    assert (state["reset"], state["on"], state["status"]) == (True, False, "off")
+    assert [d["code"] for d in s.diagnostics()] == ["in_reset"]
+    s.press("ESP1", button="boot")
+    assert held() == (True, True) and s.read("ESP1.GPIO0") == "0"
+    s.release("ESP1", button="en")
+    s.step("1ms")
+    assert held() == (False, True) and s.part("ESP1")["state"]["on"]
+    s.release("ESP1", "boot")
+    assert held() == (False, False) and s.read("ESP1.GPIO0") == "Z"
+    # The third way of saying it, as for any button.
+    s.set_switch("ESP1", True, "boot")
+    assert held() == (False, True)
+    s.set_switch("ESP1", closed=False, button="boot")
+    assert held() == (False, False)
+
+    # To hold a button is not to change the project, and a reset lets go.
+    before = s.save()
+    s.press("ESP1", "en")
+    s.press("SW1")
+    assert s.save() == before
+    s.reset()
+    assert held() == (False, False) and not s.part("SW1")["state"]["closed"]
+
+    # Which of the two has to be said, and nothing else has a button to name.
+    for call, code, why in (
+        (lambda: s.press("ESP1"), "bad_request", 'say which one with "button", "en" or "boot"'),
+        (lambda: s.release("ESP1"), "bad_request", 'say which one with "button", "en" or "boot"'),
+        (lambda: s.set_switch("ESP1", True), "bad_request", 'say which one with "button", "en" or "boot"'),
+        (lambda: s.press("ESP1", "rst"), "unknown_button", 'ESP1 has no button "rst" (its buttons: en, boot)'),
+        (lambda: s.press("SW1", "en"), "unknown_button", 'SW1 has no button "en": only an ESP32 has buttons'),
+        (lambda: s.release("LED1", "boot"), "unknown_button", 'LED1 has no button "boot": only an ESP32'),
+    ):
+        with pytest.raises(hb.HighballError) as refused:
+            call()
+        assert refused.value.code == code and why in refused.value.message, refused.value.message
+    assert held() == (False, False) and not s.part("SW1")["state"]["closed"]
+
+
+def test_wires_go_under_the_board_of_an_esp32_and_no_other_lead_does():
+    s = esp32()
+    # Seven rows of nineteen holes between its two rows of pins, B to H, and
+    # under its antenna five rows of the two columns beside pin 1, C to G.
+    under = s.part("ESP1")["wire_only"]
+    assert len(under) == 143 and (under[0], under[-1]) == ("B3", "H21")
+    # A wire goes there by the name of the hole, as the three above did.
+    assert [s.part(wire)["from"] for wire in ("W1", "W3")] == ["D17", "C16"]
+    assert "D17" in under and "C16" in under and "E3" in under
+    # `connect` takes a hole in the open where the pin's strip has one. The
+    # strips of the row in A have none: there it takes one under the board.
+    assert s.command("connect", a="ESP1.EN", b="T+", dry_run=True)["from"] == "J4"
+    assert s.command("connect", a="ESP1.GPIO23", b="T-", dry_run=True)["from"] == "B4"
+    wire = s.connect("ESP1.GPIO23", "T-")
+    assert s.part(wire)["from"] == "B4" and "B4" in under
+    # The end of a wire is moved there as it is moved anywhere.
+    s.update(wire, from_="D4")
+    assert s.part(wire)["from"] == "D4"
+    s.settle()
+    assert s.read("ESP1.GPIO23") == "Z"  # T- is a rail with nothing on it: the wire joins, and drives nothing
+    assert s.probe("T-")["net"] == s.probe("ESP1.GPIO23")["net"]
+
+    # One lead to a hole, there as everywhere. And no lead but a wire's:
+    # not a part's when it is placed, nor when it is moved, nor a chip's.
+    before = s.save()
+    for call, code, why in (
+        (lambda: s.wire("D17", "A27"), "hole_occupied", "W1.from is already there"),
+        (
+            lambda: s.place("resistor", a="C6", b="A26"),
+            "hole_blocked",
+            "R2.a cannot go in C6: that hole is under the board of ESP1, where only the end of a wire fits",
+        ),
+        (lambda: s.update("R1", b="E20"), "hole_blocked", "R1.b cannot go in E20: that hole is under the board of ESP1"),
+        (lambda: s.place("74HC00", at="F10"), "hole_blocked", "that hole is under the board of ESP1"),
+        (lambda: s.update("R1", b="D2"), "hole_blocked", "R1.b cannot go in D2: that hole is under the antenna of ESP1"),
+    ):
+        with pytest.raises(hb.HighballError) as refused:
+            call()
+        assert refused.value.code == code and why in refused.value.message, refused.value.message
+    assert s.save() == before
+
+
+def test_an_esp32_and_the_wires_under_it_are_saved_and_loaded(tmp_path):
+    (tmp_path / "home" / "firmware").mkdir(parents=True)
+    (tmp_path / "home" / "firmware" / "app.bin").touch()  # it has to be there, but is never run
+    (tmp_path / "copies").mkdir()
+    s = esp32({"image": "firmware/app.bin"})
+    s.set_dir(tmp_path / "home")
+    path = tmp_path / "home" / "board.json"
+    project = s.save(path)
+    # A line of its own, like every part.
+    saved = next(json.loads(line.strip(" ,")) for line in path.read_text().splitlines() if '"ESP1"' in line)
+    assert saved == {"id": "ESP1", "kind": "esp32", "at": "I3", "firmware": {"image": "firmware/app.bin"}}
+    # In a copy for somewhere else the image is named from there, as the
+    # other firmware files are.
+    copy = s.save(tmp_path / "copies" / "board.json")
+    assert copy["parts"][0]["firmware"] == {"image": "../home/firmware/app.bin"}
+
+    # Loaded, it is the same board: the wires are under it where they were,
+    # and still join what they joined.
+    reopened = hb.load(path)
+    assert reopened.save() == project
+    assert [reopened.part(wire)["from"] for wire in ("W1", "W3")] == ["D17", "C16"]
+    assert reopened.netlist() == s.netlist()
+    # (Wiped before any time passes, so that this is a matter of the wires
+    # and not of what would run the image.)
+    reopened.flash("ESP1")
+    reopened.drive("ESP1.GPIO2", 1)
+    reopened.settle()
+    assert reopened.lit("LED1")
+
+    # A file that has another lead under the board is refused, wherever in
+    # the file that part comes.
+    resistor = {"id": "R9", "kind": "resistor", "a": "C6", "b": "A26", "ohms": 1000}
+    for parts in ([*project["parts"], resistor], [resistor, *project["parts"]]):
+        with pytest.raises(hb.HighballError) as refused:
+            hb.Session().load({**project, "parts": parts})
+        assert refused.value.code == "hole_blocked" and "only the end of a wire fits" in refused.value.message
 
 
 def test_a_spike_named_wrongly_is_an_error_not_a_reason_to_look_further(monkeypatch, tmp_path):

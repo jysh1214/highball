@@ -365,6 +365,13 @@ class Session:
           G), ``firmware``. Pins by the Pi's own numbers (``PI1.11``) or
           names: ``GPIO0``-``GPIO27``, ``3V3``, ``5V``, ``GND``. It has a
           supply of its own, and brings it to the board on those pins
+        * ``"esp32"``: ``at`` (pin 1 of an ESP32-DevKitC; its two rows of
+          nineteen pins are an inch apart, so row I or J), ``firmware``.
+          Pins by number (``ESP1.24``) or name: ``GPIO2`` and the other
+          GPIO numbers the board brings out, ``EN``, ``3V3``, ``5V``,
+          ``GND``. It has a supply of its own as well, and two buttons on
+          its board, EN and Boot (see :meth:`press`). Wires run under its
+          board: a hole there takes the end of a wire and no other lead
         * ``"screen"``: ``at`` (pin 1 of three in a row: ``VCC``, ``GND``,
           ``IN``)
         * ``"resistor"``: ``a``, ``b``, ``ohms``
@@ -375,7 +382,8 @@ class Session:
         * ``"wire"``: ``from_``, ``to``, ``color`` (or use :meth:`wire`)
 
         One lead per hole: placing into an occupied hole raises
-        ``HighballError("hole_occupied")``.
+        ``HighballError("hole_occupied")``, and into one that a part covers
+        ``HighballError("hole_blocked")``.
 
         With ``dry_run=True`` nothing is placed: the call only checks that
         the part would fit (raising if not) and returns the id it would get.
@@ -396,6 +404,9 @@ class Session:
         ``a`` and ``b`` are targets (hole, rail or pin). Returns the new
         wire's id, or ``None`` if the two were already connected. With
         ``dry_run=True`` the wire is only planned, not added.
+
+        A hole in the open is chosen before one under the board of an
+        ESP32; where a pin's strip has only those, the wire starts there.
         """
         return self.command("connect", a=a, b=b, color=color, dry_run=dry_run or None)["id"]
 
@@ -444,6 +455,7 @@ class Session:
         initrd: str | os.PathLike[str] | None = None,
         bootargs: str | None = None,
         sd: str | os.PathLike[str] | None = None,
+        image: str | os.PathLike[str] | None = None,
     ) -> None:
         """Say what a computer runs: its firmware, by file name.
 
@@ -452,7 +464,11 @@ class Session:
         ``initrd`` and ``bootargs``. A Raspberry Pi starts in the ``kernel``
         itself, which needs the Pi's device tree (``dtb``), and may have an
         SD card image in its slot (``sd``); or in an ``elf``, a program with
-        no system under it. With no file at all the computer is wiped.
+        no system under it. An ESP32 starts in the ``image`` of its flash,
+        as ESP-IDF, Arduino or MicroPython make it; or in an ``elf``, a
+        program with nothing under it. It takes one of the two and none of
+        the other fields, and only an ESP32 takes an ``image``. With no
+        file at all the computer is wiped.
 
         The files are named, not copied: the project remembers the names. A
         relative name is looked for next to the project file (if the session
@@ -461,10 +477,11 @@ class Session:
 
         A flashed computer starts from the beginning the next time simulated
         time moves, if it has power. The module needs the Spike simulator,
-        and a Raspberry Pi a QEMU with highball's bridge in it; without,
-        :meth:`diagnostics` says what is missing.
+        a Raspberry Pi a QEMU with highball's bridge in it, and an ESP32
+        Espressif's QEMU with the same; without, :meth:`diagnostics` says
+        what is missing.
         """
-        names = {"elf": elf, "kernel": kernel, "dtb": dtb, "initrd": initrd, "sd": sd}
+        names = {"elf": elf, "kernel": kernel, "dtb": dtb, "initrd": initrd, "sd": sd, "image": image}
         files = {key: os.fspath(name) for key, name in names.items() if name is not None}
         self.command("flash", id=id, bootargs=bootargs, **files)
 
@@ -536,8 +553,8 @@ class Session:
         (no power, no video signal, or a computer that is not running).
 
         ``id`` may also name a computer, for its picture whether or not a
-        screen is wired to it. ``screen("SCR1").save("screen.png")`` writes
-        the picture to a file.
+        screen is wired to it (an ESP32 has none: this is ``None`` for it).
+        ``screen("SCR1").save("screen.png")`` writes the picture to a file.
         """
         reply = self.command("screen", id=id)
         if reply["data"] is None:
@@ -572,17 +589,27 @@ class Session:
         ``clock("U1.1A", freq="1MHz")``. It starts low."""
         self.command("clock", target=target, period=period, freq=freq, duty=duty)
 
-    def set_switch(self, id: str, closed: bool) -> None:
-        """Close or open a toggle switch (or hold / let go of a push button)."""
-        self.command("set_switch", id=id, closed=closed)
+    def set_switch(self, id: str, closed: bool, button: str | None = None) -> None:
+        """Close or open a toggle switch (or hold / let go of a push button).
+        ``button`` is for an ESP32, as it is for :meth:`press`."""
+        self.command("set_switch", id=id, closed=closed, button=button)
 
-    def press(self, id: str) -> None:
-        """Hold a button down (or close a switch)."""
-        self.command("press", id=id)
+    def press(self, id: str, button: str | None = None) -> None:
+        """Hold a button down (or close a switch).
 
-    def release(self, id: str) -> None:
-        """Let a button go (or open a switch)."""
-        self.command("release", id=id)
+        An ESP32 has two buttons on its board, and ``button`` says which:
+        ``press("ESP1", "en")`` holds it in reset, and its firmware starts
+        again when :meth:`release` lets the button go. ``"boot"`` puts
+        ``GPIO0`` at ground: a button that firmware can read, and with which
+        an ESP32 that comes out of reset starts no firmware but waits for a
+        program on its serial port.
+        """
+        self.command("press", id=id, button=button)
+
+    def release(self, id: str, button: str | None = None) -> None:
+        """Let a button go (or open a switch). ``button`` is for an ESP32, as
+        it is for :meth:`press`."""
+        self.command("release", id=id, button=button)
 
     # ------------------------------------------------------------ time
 
@@ -590,7 +617,8 @@ class Session:
         """Advance simulated time by ``duration``.
 
         Raises ``HighballError("event_budget")`` if the circuit is so busy
-        (usually: oscillating) that the event budget runs out first.
+        (usually: oscillating) that the event budget runs out first, or if a
+        computer on the board is started over and over.
         """
         self.command("step", duration=duration, max_events=max_events)
 
@@ -598,7 +626,8 @@ class Session:
         """Advance until no chip output is still on its way to a new value.
 
         Raises ``HighballError("not_settled")`` if that does not happen within
-        ``max`` (default 1 ms of simulated time).
+        ``max`` (default 1 ms of simulated time), or if a computer on the
+        board is started over and over.
         """
         self.command("settle", max=max, max_events=max_events)
 
@@ -636,7 +665,8 @@ class Session:
     def part(self, id: str) -> dict[str, Any]:
         """One part from :meth:`state`: its fields, its pins with their holes
         and levels, and its live ``state`` (an LED's ``lit``, a button's
-        ``closed``, a chip's ``powered`` and the ``registers`` it holds)."""
+        ``closed``, a chip's ``powered`` and the ``registers`` it holds,
+        which ``buttons`` of an ESP32 are held)."""
         for part in self.state()["parts"]:
             if part["id"].lower() == id.lower():
                 return part
@@ -669,11 +699,15 @@ class Session:
     def diagnostics(self) -> list[dict[str, Any]]:
         """What is wrong with the circuit right now, most severe first.
 
-        Each entry has ``severity`` (error / warning / info), a stable
-        ``code`` (``power_short``, ``contention``, ``overdriven``,
-        ``divider``, ``unpowered``, ``floating_input``, ``unused_input``,
-        ``led_overcurrent``), a ``message`` and the ``parts`` / ``nets``
-        involved.
+        Each entry has a ``severity`` (``error``, ``warning`` or ``info``), a
+        stable ``code`` such as ``floating_input``, a ``message`` in words,
+        and the ``parts`` and ``nets`` involved (each left out if there are
+        none).
+
+        The codes and what they mean are listed in the documentation, under
+        "Diagnostics": those of any circuit in ``docs/simulation.md``, what
+        computers and screens add to them in ``docs/computers.md``, and what
+        an ESP32 adds in ``docs/esp32.md``.
         """
         return self.command("diagnostics")
 

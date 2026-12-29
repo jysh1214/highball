@@ -15,8 +15,10 @@
 //! * LEDs only watch: lit when the anode reads 1 and the cathode reads 0.
 //! * A computer's pins drive whatever they are told to, from outside: the
 //!   engine does not run its processor. It does decide whether the module
-//!   has power, and takes its pins away the moment it has not. A screen only
-//!   watches which computer's video output reaches it.
+//!   has power, and takes its pins away the moment it has not; likewise
+//!   whether a reset pin holds a computer in reset. A button on a computer's
+//!   own board puts one of its pins at that board's ground while it is held.
+//!   A screen only watches which computer's video output reaches it.
 //!
 //! What this deliberately does not model: voltages and currents. Two
 //! resistors pulling a net in opposite directions give `X` and a diagnostic,
@@ -40,7 +42,8 @@ use crate::chip::PinRole;
 use crate::logic::{Signal, Strength, Value};
 use crate::netlist::{Element, NetId, Netlist};
 use crate::project::{
-    COMPUTER_GND, COMPUTER_RST, COMPUTER_VCC, COMPUTER_VIDEO, ComputerKind, PI_GROUND, PI_HIGH,
+    COMPUTER_GND, COMPUTER_RST, COMPUTER_VCC, COMPUTER_VIDEO, ComputerKind, ESP32_EN,
+    ESP32_UNCONNECTED, OwnButton,
 };
 use crate::time::Time;
 use crate::util::UnionFind;
@@ -87,9 +90,9 @@ pub enum Severity {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Diagnostic {
     pub severity: Severity,
-    /// Stable identifier: `power_short`, `contention`, `overdriven`,
-    /// `divider`, `unpowered`, `floating_input`, `unused_input`,
-    /// `led_overcurrent`.
+    /// Stable identifier, such as `contention` or `led_overcurrent`: they
+    /// are listed in docs/simulation.md, and those about computers and
+    /// screens in docs/computers.md.
     pub code: &'static str,
     pub message: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -101,10 +104,10 @@ pub struct Diagnostic {
 /// Whether a computer is in a state to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComputerState {
-    /// The module's power pins are at solid 1 and 0. (A Raspberry Pi has
-    /// a supply of its own: it always is.)
+    /// The module's power pins are at solid 1 and 0. (A Raspberry Pi and
+    /// an ESP32 have a supply of their own: they always are.)
     pub powered: bool,
-    /// Its reset pin is held low.
+    /// Its reset pin is held low: the module's `RST`, an ESP32's `EN`.
     pub held: bool,
     /// How many times it has been switched off or put in reset. Whatever
     /// was running in an earlier epoch is gone.
@@ -123,8 +126,9 @@ impl ComputerState {
 pub struct Outcome {
     /// Events processed.
     pub events: u64,
-    /// `run_until`: the target time was reached. `settle`: the circuit went
-    /// quiet. False means the event budget or the deadline ran out first.
+    /// `run_until`: the target time was reached. `run_until_enable`: that,
+    /// or what it stops at came first. `settle`: the circuit went quiet.
+    /// False means the event budget or the deadline ran out first.
     pub complete: bool,
 }
 
@@ -159,6 +163,9 @@ enum Runtime {
         state: ComputerState,
         /// What each pin is made to drive, by whoever runs the processor.
         drive: Vec<Signal>,
+        /// Which of the buttons on its own board are held down, in the
+        /// order of [`ComputerKind::buttons`].
+        buttons: Vec<bool>,
     },
     Screen {
         powered: bool,
@@ -168,7 +175,7 @@ enum Runtime {
     Passive,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum EventKind {
     Output {
         element: usize,
@@ -181,7 +188,7 @@ enum EventKind {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Event {
     time: Time,
     /// Unique and increasing: breaks ties between simultaneous events.
@@ -220,6 +227,11 @@ enum Source<'a> {
         number: usize,
         name: &'a str,
     },
+    /// A button on a computer's own board, while it is held.
+    Button {
+        part: &'a str,
+        label: &'static str,
+    },
     Driver {
         key: &'a str,
     },
@@ -230,13 +242,16 @@ impl Source<'_> {
         match self {
             Source::Supply { part, lead } => format!("{part}.{lead}"),
             Source::Output { part, number, name } => format!("{part}.{number} ({name})"),
+            Source::Button { part, label } => format!("the {label} button of {part}"),
             Source::Driver { key } => format!("the signal driver at {key}"),
         }
     }
 
     fn part(&self) -> Option<&str> {
         match self {
-            Source::Supply { part, .. } | Source::Output { part, .. } => Some(part),
+            Source::Supply { part, .. }
+            | Source::Output { part, .. }
+            | Source::Button { part, .. } => Some(part),
             Source::Driver { .. } => None,
         }
     }
@@ -289,6 +304,9 @@ pub struct Sim {
     probes: Vec<Probe>,
     /// Bumped whenever anything observable changes.
     changes: u64,
+    /// Bumped whenever the enable pin of an ESP32 puts it in reset, and
+    /// whenever it lets it go.
+    enables: u64,
     events: u64,
     scratch: Vec<Value>,
 }
@@ -310,6 +328,7 @@ impl Sim {
             drivers: BTreeMap::new(),
             probes: Vec::new(),
             changes: 0,
+            enables: 0,
             events: 0,
             scratch: Vec::new(),
         };
@@ -433,20 +452,44 @@ impl Sim {
                     lit: [false; 8],
                     overcurrent: false,
                 },
-                // A computer goes on running through an edit of the board.
-                (Element::Computer { pins, .. }, Some((_, Runtime::Computer { state, drive })))
-                    if drive.len() == pins.len() =>
-                {
-                    Runtime::Computer { state, drive }
-                }
-                (Element::Computer { pins, kind, .. }, _) => Runtime::Computer {
-                    state: ComputerState {
-                        powered: *kind == ComputerKind::Pi4,
-                        held: false,
-                        epoch: 0,
-                    },
-                    drive: vec![Signal::Z; pins.len()],
+                // A computer goes on running through an edit of the board,
+                // and a button of its own that is held stays held.
+                (
+                    Element::Computer { pins, .. },
+                    Some((
+                        _,
+                        Runtime::Computer {
+                            state,
+                            drive,
+                            buttons,
+                        },
+                    )),
+                ) if drive.len() == pins.len() => Runtime::Computer {
+                    state,
+                    drive,
+                    buttons,
                 },
+                (Element::Computer { pins, kind, .. }, _) => {
+                    // What is true of a new one before the nets have been
+                    // looked at: the module has no power yet, and an ESP32
+                    // is in reset until its `EN` is seen to be high. (So one
+                    // whose `EN` is tied low from the start has not been on
+                    // and gone off again.)
+                    let (powered, held) = match kind {
+                        ComputerKind::Module => (false, false),
+                        ComputerKind::Pi4 => (true, false),
+                        ComputerKind::Esp32 => (true, true),
+                    };
+                    Runtime::Computer {
+                        state: ComputerState {
+                            powered,
+                            held,
+                            epoch: 0,
+                        },
+                        drive: vec![Signal::Z; pins.len()],
+                        buttons: vec![false; kind.buttons().len()],
+                    }
+                }
                 (Element::Screen { .. }, _) => Runtime::Screen {
                     powered: false,
                     source: None,
@@ -550,6 +593,18 @@ impl Sim {
     pub fn computer(&self, id: &str) -> Option<ComputerState> {
         match self.runtime.get(*self.index.get(id)?)? {
             Runtime::Computer { state, .. } => Some(*state),
+            _ => None,
+        }
+    }
+
+    /// The buttons that a computer has on its own board, and whether each
+    /// is held. Most have none.
+    pub fn computer_buttons(&self, id: &str) -> Option<Vec<(&'static OwnButton, bool)>> {
+        let &element = self.index.get(id)?;
+        match (&self.netlist.elements[element], &self.runtime[element]) {
+            (Element::Computer { kind, .. }, Runtime::Computer { buttons, .. }) => {
+                Some(kind.buttons().iter().zip(buttons.iter().copied()).collect())
+            }
             _ => None,
         }
     }
@@ -678,6 +733,27 @@ impl Sim {
         true
     }
 
+    /// Hold a button on a computer's own board, or let it go: `button` is
+    /// its place in [`ComputerKind::buttons`]. Returns false if `id` is not
+    /// a computer that has it.
+    pub fn set_computer_button(&mut self, id: &str, button: usize, held: bool) -> bool {
+        let Some(&element) = self.index.get(id) else {
+            return false;
+        };
+        let Runtime::Computer { buttons, .. } = &mut self.runtime[element] else {
+            return false;
+        };
+        let Some(state) = buttons.get_mut(button) else {
+            return false;
+        };
+        if *state != held {
+            *state = held;
+            self.changes += 1;
+            self.propagate();
+        }
+        true
+    }
+
     /// Say what every pin of a computer drives from now on, in pin order:
     /// `Signal::Z` for a pin that is an input or is left alone. Returns
     /// false, and does nothing, if `id` is not a computer that is on: a
@@ -689,19 +765,27 @@ impl Sim {
         let Element::Computer { kind, .. } = self.netlist.elements[element] else {
             return false;
         };
-        let Runtime::Computer { state, drive } = &mut self.runtime[element] else {
+        let Runtime::Computer { state, drive, .. } = &mut self.runtime[element] else {
             return false;
         };
         if !state.on() || pins.len() != drive.len() {
             return false;
         }
         let mut changed = false;
+        let (high, ground) = kind.supply();
         for (pin, (now, &wanted)) in drive.iter_mut().zip(pins).enumerate() {
             // The power and reset pins are not the processor's to drive.
-            let own = match kind {
-                ComputerKind::Module => [COMPUTER_VCC, COMPUTER_GND, COMPUTER_RST].contains(&pin),
-                ComputerKind::Pi4 => PI_HIGH.contains(&pin) || PI_GROUND.contains(&pin),
-            };
+            // Nor are the positions that an ESP32's board connects to
+            // nothing.
+            let own = high.contains(&pin)
+                || ground.contains(&pin)
+                || match kind {
+                    ComputerKind::Module => {
+                        [COMPUTER_VCC, COMPUTER_GND, COMPUTER_RST].contains(&pin)
+                    }
+                    ComputerKind::Pi4 => false,
+                    ComputerKind::Esp32 => pin == ESP32_EN || ESP32_UNCONNECTED.contains(&pin),
+                };
             let wanted = if own { Signal::Z } else { wanted };
             if *now != wanted {
                 *now = wanted;
@@ -742,6 +826,25 @@ impl Sim {
     /// Advance to `until`, processing at most `max_events` events. If the
     /// budget runs out first, time stops at the last event processed.
     pub fn run_until(&mut self, until: Time, max_events: u64) -> Outcome {
+        self.run(until, max_events, false)
+    }
+
+    /// [`Sim::run_until`], but no further than the moment at which the
+    /// enable pin of an ESP32 puts it in reset or lets it go, if that comes
+    /// first: [`Sim::time`] is then that moment, short of `until`, and
+    /// everything due at it has happened.
+    ///
+    /// This is for whoever runs the processors of the computers. What an
+    /// ESP32 ran is over at that moment, or begins at it, and `EN` may be
+    /// low for a nanosecond: at the end of a longer run nobody could tell
+    /// how often it had been, or when. (The reset pin of a computer module
+    /// does not end a run.)
+    pub fn run_until_enable(&mut self, until: Time, max_events: u64) -> Outcome {
+        self.run(until, max_events, true)
+    }
+
+    fn run(&mut self, until: Time, max_events: u64, stop_at_enable: bool) -> Outcome {
+        let enables = self.enables;
         let mut events = 0;
         while let Some(next) = self.next_event_time() {
             if next > until {
@@ -756,6 +859,12 @@ impl Sim {
             self.time = next;
             events += self.apply_due();
             self.propagate();
+            if stop_at_enable && self.enables != enables {
+                return Outcome {
+                    events,
+                    complete: true,
+                };
+            }
         }
         self.time = self.time.max(until);
         Outcome {
@@ -794,6 +903,75 @@ impl Sim {
         Outcome {
             events,
             complete: true,
+        }
+    }
+
+    /// Which of these computers, by their ids, the chips leave on for `span`
+    /// from now: those that are on, and that neither the output changes in
+    /// flight nor any that they lead to switch off or put in reset before
+    /// `span` is over, not even for a moment.
+    ///
+    /// Just after time zero, say, a computer may be on for no better reason
+    /// than that the chip which holds it in reset has not put anything out
+    /// yet. What is asked is what the chips make of the circuit as it is
+    /// driven now, with every clock standing still: see [`Sim::ahead`].
+    ///
+    /// Nothing is looked at that is `max_events` events away or more.
+    pub fn left_on(&self, computers: &[&str], span: Time, max_events: u64) -> Vec<bool> {
+        let now: Vec<_> = computers.iter().map(|id| self.computer(id)).collect();
+        let mut left: Vec<bool> = now
+            .iter()
+            .map(|state| state.is_some_and(|state| state.on()))
+            .collect();
+        let until = self.time.saturating_add(span);
+        let (mut ahead, mut events) = (self.ahead(), 0);
+        while events < max_events && left.contains(&true) {
+            match ahead.next_event_time() {
+                Some(next) if next < until => ahead.time = next,
+                _ => break,
+            }
+            events += ahead.apply_due();
+            ahead.propagate();
+            for ((left, id), now) in left.iter_mut().zip(computers).zip(&now) {
+                *left &= ahead.computer(id) == *now;
+            }
+        }
+        left
+    }
+
+    /// A copy of this simulation to look ahead in, which leaves the
+    /// simulation itself as it is and where it is. The chip output changes
+    /// that are in flight are in the copy, and nothing else that is to
+    /// happen by itself: every clock stands still at the level it has. It
+    /// has no probes either. It is for looking at, not for running on.
+    ///
+    /// Just after time zero, say, no chip has put anything out yet. The
+    /// copy, once it has been let settle, tells what the chips make of the
+    /// circuit as it is driven now, without time having to pass first.
+    pub fn ahead(&self) -> Sim {
+        // (One that has been superseded is skipped there as it is here.)
+        let outputs = self
+            .queue
+            .iter()
+            .filter(|Reverse(event)| matches!(event.kind, EventKind::Output { .. }));
+        Sim {
+            netlist: self.netlist.clone(),
+            runtime: self.runtime.clone(),
+            index: self.index.clone(),
+            fanout: self.fanout.clone(),
+            signals: self.signals.clone(),
+            time: self.time,
+            queue: outputs.cloned().collect(),
+            seq: self.seq,
+            pending_outputs: self.pending_outputs,
+            dirty: self.dirty.clone(),
+            is_dirty: self.is_dirty.clone(),
+            drivers: self.drivers.clone(),
+            probes: Vec::new(),
+            changes: self.changes,
+            enables: self.enables,
+            events: self.events,
+            scratch: Vec::new(),
         }
     }
 
@@ -921,12 +1099,27 @@ impl Sim {
                         }
                     }
                 }
-                (Element::Computer { id, kind, pins }, Runtime::Computer { state, drive }) => {
+                (
+                    Element::Computer { id, kind, pins },
+                    Runtime::Computer {
+                        state,
+                        drive,
+                        buttons,
+                    },
+                ) => {
                     let output = |pin: usize| Source::Output {
                         part: id,
                         number: pin + 1,
                         name: kind.pins()[pin],
                     };
+                    // A supply of its own is on its pins: 3.3 V, 5 V, ground.
+                    let (high, ground) = kind.supply();
+                    for &pin in high {
+                        visit(pins[pin], Signal::supply(Value::One), output(pin));
+                    }
+                    for &pin in ground {
+                        visit(pins[pin], Signal::supply(Value::Zero), output(pin));
+                    }
                     match kind {
                         // The reset pin is pulled high inside the module.
                         ComputerKind::Module if state.powered => visit(
@@ -934,15 +1127,23 @@ impl Sim {
                             Signal::weak(Value::One),
                             output(COMPUTER_RST),
                         ),
-                        ComputerKind::Module => {}
-                        // A Pi's supply is on its header: 3.3 V, 5 V, ground.
-                        ComputerKind::Pi4 => {
-                            for pin in PI_HIGH {
-                                visit(pins[pin], Signal::supply(Value::One), output(pin));
-                            }
-                            for pin in PI_GROUND {
-                                visit(pins[pin], Signal::supply(Value::Zero), output(pin));
-                            }
+                        ComputerKind::Module | ComputerKind::Pi4 => {}
+                        // An ESP32's enable pin is pulled high on its board,
+                        // which always has power.
+                        ComputerKind::Esp32 => {
+                            visit(pins[ESP32_EN], Signal::weak(Value::One), output(ESP32_EN))
+                        }
+                    }
+                    // A button that is held puts its pin at the ground of
+                    // the board it is on, which is as firm as the ground
+                    // pins are, whether the processor runs or not.
+                    for (button, &held) in kind.buttons().iter().zip(buttons) {
+                        if held {
+                            let source = Source::Button {
+                                part: id,
+                                label: button.label,
+                            };
+                            visit(pins[button.pin], Signal::supply(Value::Zero), source);
                         }
                     }
                     if state.on() {
@@ -1086,8 +1287,10 @@ impl Sim {
                 ),
                 // With a supply of its own and no reset pin on its header.
                 ComputerKind::Pi4 => (true, false),
+                // Fed through its USB socket, and in reset while `EN` is low.
+                ComputerKind::Esp32 => (true, self.signals[pins[ESP32_EN]].is_low()),
             };
-            let Runtime::Computer { state, drive } = &mut self.runtime[element] else {
+            let Runtime::Computer { state, drive, .. } = &mut self.runtime[element] else {
                 unreachable!("computer elements always have computer runtime state")
             };
             if (state.powered, state.held) == (powered, held) {
@@ -1096,6 +1299,9 @@ impl Sim {
             let was_on = state.on();
             (state.powered, state.held) = (powered, held);
             changed = true;
+            if *kind == ComputerKind::Esp32 {
+                self.enables += 1;
+            }
             if was_on && !state.on() {
                 // Whatever was running is gone, and its pins with it.
                 state.epoch += 1;
@@ -1114,7 +1320,7 @@ impl Sim {
             // (The module's. A Raspberry Pi's picture does not come out of
             // its header.)
             let module = ComputerKind::Module;
-            if let (Element::Computer { pins, kind, .. }, Runtime::Computer { state, drive }) =
+            if let (Element::Computer { pins, kind, .. }, Runtime::Computer { state, drive, .. }) =
                 (&self.netlist.elements[element], runtime)
                 && *kind == module
             {
@@ -1602,14 +1808,7 @@ impl Sim {
                         });
                     }
                 }
-                (
-                    Element::Computer {
-                        id,
-                        kind: kind @ ComputerKind::Module,
-                        pins,
-                    },
-                    Runtime::Computer { state, .. },
-                ) => {
+                (Element::Computer { id, kind, pins }, Runtime::Computer { state, .. }) => {
                     let reads = |pin: usize| {
                         format!(
                             "{} (pin {}) reads {}",
@@ -1618,26 +1817,33 @@ impl Sim {
                             self.signals[pins[pin]].level()
                         )
                     };
-                    if !state.powered {
+                    // The pins it is fed through, if the board feeds it,
+                    // and the pin that holds it in reset, if it has one.
+                    let (power, reset) = match kind {
+                        ComputerKind::Module => {
+                            (Some((COMPUTER_VCC, COMPUTER_GND)), Some(COMPUTER_RST))
+                        }
+                        ComputerKind::Pi4 => (None, None),
+                        ComputerKind::Esp32 => (None, Some(ESP32_EN)),
+                    };
+                    let noun = kind.noun();
+                    if let (false, Some((vcc, gnd))) = (state.powered, power) {
                         found.push(Diagnostic {
                             severity: Severity::Warning,
                             code: "unpowered",
                             message: format!(
-                                "{id} (computer) is not powered: {}, {}",
-                                reads(COMPUTER_VCC),
-                                reads(COMPUTER_GND)
+                                "{id} ({noun}) is not powered: {}, {}",
+                                reads(vcc),
+                                reads(gnd)
                             ),
                             parts: vec![id.clone()],
                             nets: Vec::new(),
                         });
-                    } else if state.held {
+                    } else if let (true, Some(reset)) = (state.held, reset) {
                         found.push(Diagnostic {
                             severity: Severity::Info,
                             code: "in_reset",
-                            message: format!(
-                                "{id} (computer) is held in reset: {}",
-                                reads(COMPUTER_RST)
-                            ),
+                            message: format!("{id} ({noun}) is held in reset: {}", reads(reset)),
                             parts: vec![id.clone()],
                             nets: Vec::new(),
                         });
@@ -2429,6 +2635,303 @@ mod tests {
         // It stopped at the last of them, long before its deadline.
         assert_eq!(sim.time(), start + 100 * 9 * NS);
         assert!(sim.pending_outputs() > 0);
+    }
+
+    #[test]
+    fn what_a_circuit_settles_to_can_be_asked_without_time_passing() {
+        let mut sim = nand_circuit(vec![button("LOOP", 4, 3)]);
+        sim.add_probe("y", "y", 4);
+        sim.drive_level("a", 2, Value::One);
+        sim.drive_level("b", 3, Value::One);
+        // Gate 1 has yet to answer: its output is nothing, and will be 0.
+        assert_eq!(sim.signal(4), Signal::Z);
+        let settled = |sim: &Sim, max_events| {
+            let mut ahead = sim.ahead();
+            let complete = ahead.settle(Time::MAX, max_events).complete;
+            assert_eq!(complete, ahead.pending_outputs() == 0);
+            ahead
+        };
+        let ahead = settled(&sim, u64::MAX);
+        assert_eq!(ahead.signal(4), Signal::strong(Value::Zero));
+        assert_eq!((ahead.time(), ahead.pending_outputs()), (9 * NS, 0));
+        assert!(ahead.probes().is_empty());
+        // The circuit itself is where it was, and goes on as it would have.
+        assert_eq!((sim.time(), sim.pending_outputs(), sim.events()), (0, 4, 0));
+        assert_eq!(sim.signal(4), Signal::Z);
+        sim.run_until(9 * NS, u64::MAX);
+        assert_eq!(sim.signal(4), ahead.signal(4));
+        assert_eq!(sim.events(), ahead.events());
+        assert_eq!(
+            sim.probes()[0].changes,
+            [(0, Signal::Z), (9 * NS, Signal::strong(Value::Zero))]
+        );
+        // One that has settled is what it settles to, at once.
+        sim.run_until(50 * NS, u64::MAX);
+        let ahead = settled(&sim, u64::MAX);
+        assert_eq!((ahead.time(), ahead.events()), (50 * NS, sim.events()));
+        assert_eq!(ahead.signal(4), sim.signal(4));
+
+        // A clock stands still in the copy: what is asked is what the
+        // chips make of the levels that are there now. Here input A of the
+        // gate is low for 5 ns and then high, which a gate that takes 9 ns
+        // to answer never shows: it is high by the time the gate has
+        // answered that it is low.
+        sim.remove_driver("a");
+        sim.drive_clock("a", 2, 10 * NS, 5 * NS);
+        let ahead = settled(&sim, u64::MAX);
+        assert_eq!(ahead.signal(2), Signal::strong(Value::Zero));
+        assert_eq!(ahead.signal(4), Signal::strong(Value::One));
+        assert_eq!(ahead.time(), 59 * NS);
+        sim.run_until(59 * NS, u64::MAX);
+        assert_eq!(sim.signal(2), Signal::strong(Value::One));
+        assert_eq!(sim.signal(4), Signal::strong(Value::Zero));
+        sim.remove_driver("a");
+        sim.drive_level("a", 2, Value::One);
+        sim.run_until(100 * NS, u64::MAX);
+
+        // And one that never settles is taken as it is after so many
+        // events: here a ring oscillator that flips every 9 ns.
+        sim.remove_driver("b");
+        sim.set_switch("LOOP", true);
+        let start = sim.time();
+        let ahead = settled(&sim, 100);
+        assert_eq!(ahead.time(), start + 100 * 9 * NS);
+        assert!(ahead.pending_outputs() > 0);
+        assert_eq!(sim.time(), start);
+    }
+
+    #[test]
+    fn whether_the_chips_leave_a_computer_on_can_be_asked_without_time_passing() {
+        // Three inverters in a row, 8 ns each, and a NAND gate, 9 ns, of
+        // what goes into the first and what comes out of the last: when A
+        // goes high, the NAND gate is low for the 24 ns that the row takes.
+        // It has the enable pin of an ESP32. The row has the reset pin of a
+        // computer module, which goes low after those 24 ns and stays low.
+        let [a, b, c, d, en]: [NetId; 5] = [2, 3, 4, 5, 6];
+        const ESP32: NetId = 7;
+        const MODULE: NetId = ESP32 + 38;
+        let mut esp32: Vec<NetId> = (ESP32..MODULE).collect();
+        esp32[ESP32_EN] = en;
+        let mut module: Vec<NetId> = (MODULE..MODULE + 20).collect();
+        (module[COMPUTER_VCC], module[COMPUTER_GND]) = (VCC, GND);
+        module[COMPUTER_RST] = d;
+        let row = vec![a, b, b, c, c, d, GND, 65, GND, 66, GND, 67, GND, VCC];
+        let gate = vec![a, d, en, GND, GND, 68, GND, 69, GND, GND, 70, GND, GND, VCC];
+        let mut sim = circuit(
+            71,
+            vec![
+                power(VCC, GND),
+                chip("U1", "74HC04", row),
+                chip("U2", "74HC00", gate),
+                Element::Computer {
+                    id: "ESP1".into(),
+                    kind: ComputerKind::Esp32,
+                    pins: esp32,
+                },
+                Element::Computer {
+                    id: "CPU1".into(),
+                    kind: ComputerKind::Module,
+                    pins: module,
+                },
+            ],
+        );
+        let both = ["ESP1", "CPU1"];
+        let on = |sim: &Sim| both.map(|id| sim.computer(id).unwrap().on());
+        // Before anything has been put out, both are on. With A high from
+        // the start, the ten outputs that there are change after 8 ns and 9
+        // ns, and then C after 16 and D after 24: twelve changes, and it is
+        // the last of them that puts the module in reset.
+        sim.drive_level("a", a, Value::One);
+        for (events, left) in [(11, [true, true]), (12, [true, false])] {
+            let answer = sim.left_on(&both, 1000 * NS, events);
+            assert_eq!(answer, left, "{events} events from the start");
+        }
+
+        sim.drive_level("a", a, Value::Zero);
+        assert!(sim.settle(1000 * NS, u64::MAX).complete);
+        assert_eq!(on(&sim), [true, true]);
+        // With nothing in flight, there is nothing to wait for.
+        assert_eq!(sim.left_on(&both, Time::MAX, u64::MAX), [true, true]);
+
+        sim.drive_level("a", a, Value::One);
+        let start = sim.time();
+        let seen = (sim.computer("ESP1"), sim.events(), sim.pending_outputs());
+        // Off by the end of that time is not left on: at the end is.
+        for (span, left) in [
+            (0, [true, true]),
+            (9 * NS, [true, true]),
+            (9 * NS + 1, [false, true]),
+            (24 * NS, [false, true]),
+            (24 * NS + 1, [false, false]),
+            // The ESP32 is on again after 33 ns, and has been off.
+            (1000 * NS, [false, false]),
+            (Time::MAX, [false, false]),
+        ] {
+            assert_eq!(sim.left_on(&both, span, u64::MAX), left, "{span} ps");
+        }
+        let mut whole = sim.ahead();
+        assert!(whole.settle(Time::MAX, u64::MAX).complete);
+        assert_eq!(on(&whole), [true, false]);
+        // The answers are in the order of the questions, and about whom
+        // they ask. One that is not there is not left on.
+        let ask = |ids: &[&str]| sim.left_on(ids, 20 * NS, u64::MAX);
+        assert_eq!(ask(&["CPU1", "ESP1"]), [true, false]);
+        assert_eq!(ask(&["CPU1"]), [true]);
+        assert_eq!(ask(&["CPU2", "CPU1"]), [false, true]);
+        assert!(ask(&[]).is_empty());
+        // The changes come one after the other, B, EN, C and D: what is
+        // more events away than it may take is not seen.
+        for (events, left) in [
+            (0, [true, true]),
+            (1, [true, true]),
+            (2, [false, true]),
+            (3, [false, true]),
+            (4, [false, false]),
+        ] {
+            let answer = sim.left_on(&both, 1000 * NS, events);
+            assert_eq!(answer, left, "{events} events");
+        }
+        // Nothing of all this has happened.
+        assert_eq!((sim.time(), on(&sim)), (start, [true, true]));
+        assert_eq!(
+            (sim.computer("ESP1"), sim.events(), sim.pending_outputs()),
+            seen
+        );
+
+        // One that is off is not left on, whatever becomes of it.
+        sim.run_until(start + 10 * NS, u64::MAX);
+        assert_eq!(on(&sim), [false, true]);
+        assert_eq!(sim.left_on(&both, 5 * NS, u64::MAX), [false, true]);
+        assert_eq!(sim.left_on(&both, 1000 * NS, u64::MAX), [false, false]);
+
+        // A clock is not a chip: its next edge would have the NAND gate go
+        // low, and it is not asked about that.
+        sim.drive_level("a", a, Value::Zero);
+        sim.settle(sim.time() + 1000 * NS, u64::MAX);
+        sim.remove_driver("a");
+        sim.drive_clock("a", a, 200 * NS, 100 * NS);
+        while sim.signal(a).is_high() || sim.pending_outputs() > 0 {
+            sim.run_until(sim.time() + NS, u64::MAX);
+        }
+        let epoch = |sim: &Sim| sim.computer("ESP1").unwrap().epoch;
+        let before = epoch(&sim);
+        assert_eq!(sim.left_on(&both, Time::MAX, u64::MAX), [true, true]);
+        sim.run_until(sim.time() + 200 * NS, u64::MAX);
+        assert_eq!(epoch(&sim), before + 1);
+    }
+
+    #[test]
+    fn a_run_can_end_where_the_enable_pin_of_an_esp32_acts() {
+        // An ESP32 whose enable pin a clock has low for the first
+        // nanosecond of every microsecond, and beside it a computer module
+        // whose reset pin another clock has low for 100 ns of every 300.
+        const ESP32: NetId = 2;
+        const MODULE: NetId = ESP32 + 38;
+        let computer = |id: &str, kind: ComputerKind, first: NetId| Element::Computer {
+            id: id.into(),
+            kind,
+            pins: (first..first + kind.pins().len()).collect(),
+        };
+        let board = || {
+            let mut sim = circuit(
+                MODULE + 20,
+                vec![
+                    power(MODULE + COMPUTER_VCC, MODULE + COMPUTER_GND),
+                    computer("ESP1", ComputerKind::Esp32, ESP32),
+                    computer("CPU1", ComputerKind::Module, MODULE),
+                ],
+            );
+            sim.drive_clock("en", ESP32 + ESP32_EN, 1000 * NS, 999 * NS);
+            sim.drive_clock("rst", MODULE + COMPUTER_RST, 300 * NS, 200 * NS);
+            sim
+        };
+        let until = 2500 * NS;
+        let mut sim = board();
+        let (mut ends, mut events) = (Vec::new(), 0);
+        while sim.time() < until {
+            let outcome = sim.run_until_enable(until, u64::MAX);
+            assert!(outcome.complete);
+            events += outcome.events;
+            ends.push((sim.time(), sim.computer("ESP1").unwrap().on()));
+        }
+        // It ends each time the ESP32 is let go and each time it is put in
+        // reset, and not for the module.
+        assert_eq!(
+            ends,
+            [
+                (NS, true),
+                (1000 * NS, false),
+                (1001 * NS, true),
+                (2000 * NS, false),
+                (2001 * NS, true),
+                (until, true),
+            ]
+        );
+        // What happens on the way is what happens in any other run, which
+        // passes over all of that.
+        let mut whole = board();
+        let outcome = whole.run_until(until, u64::MAX);
+        assert_eq!((whole.time(), outcome.complete), (until, true));
+        assert_eq!(outcome.events, events);
+        for (id, epoch) in [("ESP1", 3), ("CPU1", 9)] {
+            assert_eq!(sim.computer(id), whole.computer(id), "{id}");
+            assert_eq!(sim.computer(id).unwrap().epoch, epoch, "{id}");
+        }
+        // It has a budget of events as any other has.
+        assert_eq!(
+            board().run_until_enable(until, 0),
+            Outcome {
+                events: 0,
+                complete: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_run_ends_as_well_where_an_esp32_is_in_reset_for_no_time_at_all() {
+        // GPIO2 of an ESP32 is wired to its own enable pin and is low, and
+        // a buffer drives the two of them high against that, which leaves
+        // them at neither level, and so not low. When the buffer lets go
+        // the enable pin is low: the ESP32 is in reset and lets go of
+        // GPIO2, and the enable pin is high again.
+        const OE: NetId = 2;
+        const ESP32: NetId = 3;
+        let (gpio2, en) = (ComputerKind::Esp32.line_pin(2).unwrap(), ESP32 + ESP32_EN);
+        let mut pins: Vec<NetId> = (ESP32..ESP32 + 38).collect();
+        pins[gpio2] = en;
+        // (The other three buffers have nothing to do.)
+        let buffer = vec![
+            OE, VCC, en, VCC, GND, 41, GND, 42, GND, VCC, 43, GND, VCC, VCC,
+        ];
+        let mut sim = circuit(
+            44,
+            vec![
+                power(VCC, GND),
+                chip("U1", "74HC125", buffer),
+                Element::Computer {
+                    id: "ESP1".into(),
+                    kind: ComputerKind::Esp32,
+                    pins,
+                },
+            ],
+        );
+        sim.drive_level("oe", OE, Value::Zero);
+        sim.settle(100 * NS, u64::MAX);
+        let mut low = vec![Signal::Z; 38];
+        low[gpio2] = Signal::strong(Value::Zero);
+        assert!(sim.set_computer_pins("ESP1", &low));
+        let before = sim.computer("ESP1").unwrap();
+        assert!(before.on());
+
+        let start = sim.time();
+        sim.drive_level("oe", OE, Value::One);
+        // Which is not to be left on, however short it is.
+        assert_eq!(sim.left_on(&["ESP1"], 10 * NS, u64::MAX), [true]);
+        assert_eq!(sim.left_on(&["ESP1"], 1000 * NS, u64::MAX), [false]);
+        assert!(sim.run_until_enable(start + 1000 * NS, u64::MAX).complete);
+        assert_eq!(sim.time(), start + 10 * NS);
+        let after = sim.computer("ESP1").unwrap();
+        assert_eq!((after.on(), after.epoch), (true, before.epoch + 1));
     }
 
     #[test]

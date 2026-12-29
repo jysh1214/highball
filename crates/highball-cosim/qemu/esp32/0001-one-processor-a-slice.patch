@@ -1,0 +1,292 @@
+One processor a slice.
+
+Under -icount QEMU runs the two processors of an ESP32 in one thread, in
+turn: each gets a share of the instructions up to the next timer of the
+virtual clock, and a turn ends early whenever any thread asks. So which
+processor has got how far when depends on where every timer falls (the
+leases of highball's bridge among them: cut the board's time differently
+and the machine does something else) and on what the host is busy with. A
+reset that the firmware asks for waits for QEMU's main loop while the other
+processor runs on; and when every processor sleeps it is the main loop that
+moves the clock, from a count that may be out of date, and to a moment that
+no instruction ends on. No two runs of dual-core firmware are the same.
+
+With this patch a device can set icount_slice_ns (highball's bridge sets it
+to 5000 when it is realized; 0, as it is otherwise, leaves QEMU as it was).
+The virtual clock is then cut into slices of that length, and slice n
+belongs to processor n modulo their number:
+
+  - only the processor whose slice it is executes; a timer or a kick still
+    ends its turn, but the next turn is its own again, so that where turns
+    are cut is nothing the firmware can see;
+  - a processor with nothing to do lets its slice pass, as far as the next
+    timer or the end of the slice; when all have nothing to do, time goes
+    straight to the next timer;
+  - while any processor is stopped or about to be (a reset or a pause on
+    its way through the main loop), nobody executes, no timer runs and no
+    time passes: the reset happens at the instruction that asked for it;
+  - the clock is moved by the processors' thread alone, and only ever by
+    whole instructions, so that a timer set for a moment an instruction
+    ends on goes off at exactly that moment.
+
+The timer that makes QEMU move on from a busy processor every 100 ms is
+not started: turns end with their slices.
+
+--- a/include/sysemu/cpu-timers.h
++++ b/include/sysemu/cpu-timers.h
+@@ -68,6 +68,19 @@
+ /* used by tcg vcpu thread to calc icount budget */
+ int64_t icount_round(int64_t count);
+ 
++/*
++ * If not zero, the length in nanoseconds of a slice of QEMU_CLOCK_VIRTUAL
++ * that the single-threaded TCG gives to one vCPU: slice n, counted from the
++ * clock's zero, belongs to vCPU n modulo the number of vCPUs, and no other
++ * executes in it. Zero, the default: the vCPUs share out the instructions
++ * up to the next timer between them. To be a whole number of instructions
++ * long, and to be set before the vCPUs first run.
++ */
++extern int64_t icount_slice_ns;
++
++/* no vCPU executes: let the virtual clock pass @ns, in whole instructions */
++void icount_skip(int64_t ns);
++
+ /* if the CPUs are idle, start accounting real time to virtual clock. */
+ void icount_start_warp_timer(void);
+ void icount_account_warp_timer(void);
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -51,6 +51,9 @@
+ /* Do not count executed instructions */
+ ICountMode use_icount = ICOUNT_DISABLED;
+ 
++/* See sysemu/cpu-timers.h */
++int64_t icount_slice_ns;
++
+ static void icount_enable_precise(void)
+ {
+     /* Fixed conversion of insn to ns via "shift" option */
+@@ -158,6 +161,25 @@
+ }
+ 
+ /*
++ * No vCPU executes: let QEMU_CLOCK_VIRTUAL pass @ns by itself, or as much
++ * more as instructions filling @ns would have taken. The clock then stays
++ * a whole number of instructions from its zero, and a timer goes off at
++ * the same moment whether the vCPUs were busy or idle before it.
++ */
++void icount_skip(int64_t ns)
++{
++    assert(qemu_in_vcpu_thread());
++
++    seqlock_write_lock(&timers_state.vm_clock_seqlock,
++                       &timers_state.vm_clock_lock);
++    qatomic_set_i64(&timers_state.qemu_icount_bias,
++                    timers_state.qemu_icount_bias +
++                    icount_to_ns(icount_round(ns)));
++    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                         &timers_state.vm_clock_lock);
++}
++
++/*
+  * Correlation between real and virtual time is always going to be
+  * fairly approximate, so ignore small variation.
+  * When the guest is idle real and virtual time will be aligned in
+@@ -303,6 +325,15 @@
+         return;
+     }
+ 
++    /*
++     * With slices the vCPU thread lets the time of idle vCPUs pass itself,
++     * between two turns (see rr_slice()): at a moment that does not depend
++     * on when another thread got here, and from a clock that is up to date.
++     */
++    if (icount_slice_ns > 0) {
++        return;
++    }
++
+     if (replay_mode != REPLAY_MODE_PLAY) {
+         if (!all_cpu_threads_idle()) {
+             return;
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -87,8 +87,28 @@
+     rr_kick_next_cpu();
+ }
+ 
++/*
++ * Slices
++ *
++ * With icount_slice_ns set, QEMU_CLOCK_VIRTUAL is cut into slices of that
++ * length and each slice belongs to one vCPU: the first slice to the first
++ * vCPU, the next to the next, and round again. A vCPU executes only in its
++ * own slices, so which vCPU runs when is a matter of the clock alone. A
++ * timer that falls within a slice, or a kick from another thread, ends a
++ * turn as it always did, but the next turn is the same vCPU's again: the
++ * guest cannot tell where its turns were cut.
++ */
++static bool rr_sliced(void)
++{
++    return icount_enabled() && icount_slice_ns > 0;
++}
++
+ static void rr_start_kick_timer(void)
+ {
++    if (rr_sliced()) {
++        /* A turn ends with its slice: there is nobody to move on from. */
++        return;
++    }
+     if (!rr_kick_vcpu_timer && CPU_NEXT(first_cpu)) {
+         rr_kick_vcpu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                            rr_kick_thread, NULL);
+@@ -105,11 +125,101 @@
+     }
+ }
+ 
++/*
++ * A vCPU is stopped or about to be (a pause or a reset is on its way
++ * through the main loop), or has work queued for it. Until that is done
++ * with, no vCPU executes, no timer runs and no time passes: it then
++ * happens at the moment of QEMU_CLOCK_VIRTUAL at which it was asked for,
++ * whenever the thread that does it gets round to it.
++ */
++static bool rr_slice_frozen(void)
++{
++    CPUState *cpu;
++
++    CPU_FOREACH(cpu) {
++        if (cpu->stop || cpu_is_stopped(cpu) || !cpu_work_list_empty(cpu)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* Is there nothing to do until another thread says so? */
++static bool rr_slice_must_wait(void)
++{
++    CPUState *cpu;
++    bool stopped = false;
++
++    CPU_FOREACH(cpu) {
++        if (cpu->stop || !cpu_work_list_empty(cpu)) {
++            return false;
++        }
++        stopped |= cpu_is_stopped(cpu);
++    }
++    /* Idle vCPUs are no reason to wait while there is a timer to come. */
++    return stopped ||
++           (all_cpu_threads_idle() &&
++            qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
++                                       QEMU_TIMER_ATTR_ALL) < 0);
++}
++
++/*
++ * Run the timers that are due, then say which vCPU is to execute now and
++ * for how many instructions. NULL: none in this round of the loop.
++ *
++ * The time of a vCPU that has nothing to do passes here and nowhere else
++ * (see icount_start_warp_timer()), between two turns: to the next timer
++ * if every vCPU is idle, and otherwise to the next timer or the end of the
++ * idle vCPU's slice, whichever comes first.
++ */
++static CPUState *rr_slice(int cpu_count, int64_t *budget)
++{
++    CPUState *cpu;
++    int64_t deadline, now, left;
++
++    if (rr_slice_frozen()) {
++        return NULL;
++    }
++    icount_handle_deadline();
++    /* A timer may have asked for a reset. */
++    if (rr_slice_frozen()) {
++        return NULL;
++    }
++
++    for (;;) {
++        deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
++                                              QEMU_TIMER_ATTR_ALL);
++        if (deadline == 0) {
++            /* A timer comes first: in the next round. */
++            return NULL;
++        }
++        if (all_cpu_threads_idle()) {
++            /* Only a timer can wake a vCPU. */
++            if (deadline > 0) {
++                icount_skip(deadline);
++            }
++            return NULL;
++        }
++
++        now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        left = icount_slice_ns - now % icount_slice_ns;
++        cpu = first_cpu;
++        for (int n = now / icount_slice_ns % cpu_count; n > 0; n--) {
++            cpu = CPU_NEXT(cpu);
++        }
++        if (!cpu_thread_is_idle(cpu)) {
++            *budget = icount_round(left);
++            return cpu;
++        }
++        icount_skip(deadline > 0 ? MIN(deadline, left) : left);
++    }
++}
++
+ static void rr_wait_io_event(void)
+ {
+     CPUState *cpu;
+ 
+-    while (all_cpu_threads_idle()) {
++    while (rr_sliced() ? rr_slice_must_wait() : all_cpu_threads_idle()) {
+         rr_stop_kick_timer();
+         qemu_cond_wait_bql(first_cpu->halt_cond);
+     }
+@@ -227,18 +337,22 @@
+ 
+             /* Account partial waits to QEMU_CLOCK_VIRTUAL.  */
+             icount_account_warp_timer();
+-            /*
+-             * Run the timers here.  This is much more efficient than
+-             * waking up the I/O thread and waiting for completion.
+-             */
+-            icount_handle_deadline();
++            if (rr_sliced()) {
++                cpu = rr_slice(cpu_count, &cpu_budget);
++            } else {
++                /*
++                 * Run the timers here.  This is much more efficient than
++                 * waking up the I/O thread and waiting for completion.
++                 */
++                icount_handle_deadline();
+ 
+-            cpu_budget = icount_percpu_budget(cpu_count);
++                cpu_budget = icount_percpu_budget(cpu_count);
++            }
+         }
+ 
+         replay_mutex_unlock();
+ 
+-        if (!cpu) {
++        if (!cpu && !rr_sliced()) {
+             cpu = first_cpu;
+         }
+ 
+@@ -280,7 +394,7 @@
+                 break;
+             }
+ 
+-            cpu = CPU_NEXT(cpu);
++            cpu = rr_sliced() ? NULL : CPU_NEXT(cpu);
+         } /* while (cpu && !cpu->exit_request).. */
+ 
+         /* Does not need a memory barrier because a spurious wakeup is okay.  */
+@@ -290,7 +404,7 @@
+             qatomic_set_mb(&cpu->exit_request, 0);
+         }
+ 
+-        if (icount_enabled() && all_cpu_threads_idle()) {
++        if (icount_enabled() && !rr_sliced() && all_cpu_threads_idle()) {
+             /*
+              * When all cpus are sleeping (e.g in WFI), to avoid a deadlock
+              * in the main_loop, wake it up in order to start the warp timer.

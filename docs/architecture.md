@@ -3,7 +3,7 @@
 | Path | What |
 |---|---|
 | `crates/highball-core` | The simulator: board, chip specs, netlist, engine, circuit board layout, command protocol. Pure library; no I/O, threads or wall clock |
-| `crates/highball-cosim` | The processors of computers: starts Spike for a computer module and QEMU for a Raspberry Pi, and keeps them in step with the board. The one place that runs other programs |
+| `crates/highball-cosim` | The processors of computers: starts Spike for a computer module, QEMU for a Raspberry Pi and Espressif's QEMU for an ESP32, and keeps them in step with the board. The one place that runs other programs |
 | `crates/highball` | The `highball` binary: `serve`, `check`, `chip` |
 | `crates/highball-py` | The Python extension: one function, JSON in and out |
 | `python/highball` | The Python API, a thin wrapper over the protocol |
@@ -12,6 +12,7 @@
 | `tests` | Python, server and browser tests, and firmware that only they run |
 | `third-party/spike` | The source of Spike, as it is upstream. Built by `highball-cosim`'s build script into `target/spike`, unless `HIGHBALL_BUILD_SPIKE=0` |
 | `third-party/qemu` | The source of QEMU, as it is released, with what its build would otherwise download beside it (`dtc`, `python-wheels`). Built by `highball-cosim`'s build script, through `third-party/build-qemu.sh`, into `target/qemu`, with highball's bridge added; unless `HIGHBALL_BUILD_QEMU=0`, or it cannot be built |
+| `third-party/qemu-esp32` | The source of Espressif's QEMU, one commit of it as it is published. Built by the same build script, through `third-party/build-qemu-esp32.sh`, into `target/qemu-esp32`, with highball's bridge and patches for it added (`crates/highball-cosim/qemu/esp32`); unless `HIGHBALL_BUILD_QEMU_ESP32=0`, or it cannot be built |
 
 ## One session, one protocol
 
@@ -154,6 +155,73 @@ What the Pi prints goes to a file that is read back at each stop, as with
 Spike; what is typed is handed to its serial port by the bridge, on a fixed
 beat of the Pi's clock; its display is written to a file when somebody
 asks for the picture.
+
+## An ESP32
+
+An [ESP32](esp32.md) is that arrangement once more, with a third simulator
+in it: Espressif's QEMU, which has the chip and the chip's own ROM. The
+core knows it as thirty-eight pins, some of which are a supply and one a
+reset, on a board whose covered holes take the ends of wires: the one rule
+of placement that is its own. The `Host` runs a QEMU for it, and holds
+with that the conversation it holds with a Pi's.
+
+```
+Host ── Session (the board)
+  │
+  ├── a flash for every ESP32: a file of its own, kept from one start
+  │   of it to the next
+  └── one QEMU process per running ESP32: its esp32 machine
+        └── bridge.c, a device of ours built into it: the pins, the
+            clock, and a Unix socket back to the Host
+```
+
+What is different from a Pi's:
+
+- **QEMU's own source is changed.** A device cannot do all of it here.
+  Beside the bridge
+  ([`crates/highball-cosim/qemu/esp32`](../crates/highball-cosim/qemu/esp32))
+  lie patches, each with its reason at its head, which
+  [`third-party/build-qemu-esp32.sh`](../third-party/build-qemu-esp32.sh)
+  applies, in the order of their names, to the copy of the source that it
+  builds. The source in `third-party/qemu-esp32` stays as it is.
+- **Two processors.** An ESP32's firmware starts the second and waits for
+  it: there is no leaving one out. QEMU by itself gives each a share of
+  the time to its next timer, whichever timer that is, the board's own
+  among them, so the same firmware would run otherwise for a board that
+  cut its time otherwise. The first patch makes QEMU give each slice of
+  the machine's time (5 µs, which the bridge says) to one processor by the
+  machine's clock alone: the first slice to the first, the next to the
+  second, and so on, whether or not the one whose turn it is has anything
+  to do.
+- **The pins.** Espressif's machine has the registers of the chip's pins
+  in name only. The bridge lays its own model over the three blocks of
+  registers that an ESP32 keeps its pins in (the GPIO block, IO_MUX, and
+  the pads' part of the RTC block): what a pin drives and reads, its
+  pulls, its interrupts. A pin drives the board as a plain GPIO only.
+- **Time.** `-icount` again, at four nanoseconds an instruction. The Host
+  only ever says to go to the end of a slice, as for a Pi.
+- **The start.** The Host makes the flash: from an image, or from a
+  program with nothing under it, of which it makes the image itself. The
+  file is in a directory of the ESP32's own, beside those of its machines:
+  it outlasts each of them, and goes when the ESP32 is flashed anew or is
+  no more. The Host reads the six strapping pins off the board, and tells
+  QEMU on its command line what they read. The machine then starts by its
+  ROM, as a chip does.
+- **Resets.** One that the firmware makes stays inside QEMU, at an instant
+  of the machine's time; the bridge knows which of them reach the pins.
+  `EN` is the board's: the core stops at the very change of one
+  (`Sim::run_until_enable`), so that no pulse is too short to count. The
+  Host then tells that QEMU to go, which first writes out what it still
+  holds of the flash, and starts another on the same file. (Before it starts
+  any computer it asks the core whether the chips leave it on for a
+  microsecond, `Sim::left_on`: when time begins, no chip has put out anything
+  yet, and it may be a chip that holds the computer in reset.)
+- **Chance.** The machine's random numbers come from QEMU's own source
+  for them, seeded the same every time, and are given on the spot.
+
+What an ESP32 prints goes to a file that is read back at each stop, and
+what is typed is handed to its serial port by the bridge at stops, a byte
+at a time on a fixed beat of the machine's clock: both as for a Pi.
 
 ## Time
 

@@ -91,6 +91,42 @@
 .pi-pin-name.other { fill: #ffe08a; }
 .pi-pin-name.ground { fill: #c9b7bd; }
 
+/* An ESP32-DevKitC: a black board that wires run under, so that it is drawn
+   to be seen through. The board itself lies under the holes; what stands on
+   it lies over the wires, each piece no more solid than lets a wire under
+   it be followed. The names of the pins have a dark edge of their own, to
+   be read over a wire of any color. */
+.esp32-board { fill: #17181a; fill-opacity: 0.5; }
+.esp32-body { fill: #17181a; fill-opacity: 0.2; stroke: #0b0c0d; stroke-width: 1; }
+.esp32-antenna { fill: #17181a; fill-opacity: 0.4; stroke: #0b0c0d; stroke-width: 1; }
+.esp32-antenna-trace { fill: none; stroke: #d9c77c; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+.esp32-can { fill: #c9cdd2; fill-opacity: 0.55; stroke: #8d939a; stroke-width: 1; }
+.esp32-can-name { fill: #17181a; }
+.esp32-id { fill: #343a40; }
+.esp32-usb { fill: #c9cdd2; fill-opacity: 0.55; stroke: #8d939a; stroke-width: 1; }
+.esp32-usb-name { font-size: 6.5px; fill: #343a40; }
+.esp32-button-body { fill: #2b2d31; fill-opacity: 0.55; stroke: #0b0c0d; stroke-width: 0.8; }
+.esp32-button-cap.up { fill: #ced4da; }
+.esp32-button-cap.down { fill: #6b7682; }
+.esp32-button-name, .esp32-legend {
+  font-size: 7.5px;
+  font-weight: 600;
+  fill: #f1f3f5;
+  paint-order: stroke;
+  stroke: #17181a;
+  stroke-width: 1.6px;
+  stroke-linejoin: round;
+}
+.esp32-pin-name {
+  font: 700 8px system-ui, -apple-system, "Segoe UI", sans-serif;
+  fill: #f1f3f5;
+  paint-order: stroke;
+  stroke: #17181a;
+  stroke-width: 2px;
+  stroke-linejoin: round;
+}
+.esp32-pin-name.ground { fill: #adb5bd; }
+
 /* A screen: a strip of three pins, a ribbon, and the panel off the board. */
 .screen-ribbon { fill: none; stroke-width: 2.2; stroke-linecap: round; opacity: 0.85; }
 .screen-header { fill: #2b2d31; }

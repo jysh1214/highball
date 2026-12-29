@@ -22,14 +22,18 @@ takes to run, and what to try.
 | [`pi_blink`](pi_blink/) | A Raspberry Pi 4; a program blinks an LED | |
 | [`pi_linux`](pi_linux/) | Linux on the Raspberry Pi, built small | Build Linux: `pi_linux/linux/build.sh` |
 | [`pi_raspios`](pi_raspios/) | Raspberry Pi OS itself on the Raspberry Pi | Fetch it: `pi_raspios/fetch.py` |
+| [`esp32_blink`](esp32_blink/) | An ESP32; a program blinks an LED | |
+| [`esp32_micropython`](esp32_micropython/) | MicroPython on the ESP32, typed at its prompt | Fetch it: `esp32_micropython/fetch.py` |
+| [`esp32_idf`](esp32_idf/) | A program built with ESP-IDF, on both processors of the ESP32 | Build it: `esp32_idf/firmware/build.sh` |
 
 The first seven are circuits of chips, switches and LEDs, and take nothing
 but highball. The rest have a computer on the board, which runs in a
 simulator of its own: Spike for the RISC-V computer module, QEMU for the
-Raspberry Pi. Both are built along with highball. Three of them boot an
-operating system, which is too big to keep in the repository: it is built
-or fetched once, by the script the table names, and each of their READMEs
-says what that takes.
+Raspberry Pi, and Espressif's own QEMU for the ESP32. All three are built
+along with highball. Five of these examples run an operating system,
+MicroPython, or a program with ESP-IDF in it, none of which is kept in the
+repository: it is built or fetched once, by the script the table names, and
+each of their READMEs says what that takes.
 
 ## Running an example
 
@@ -56,9 +60,9 @@ and run the script's own check of what the circuit does (`uv run pytest`).
 
 | Directory | |
 |---|---|
-| [`firmware/`](firmware/) | The programs that the computers in these examples run with no operating system under them, and what it takes to write another: for the RISC-V computer module, and in `firmware/pi/` for the Raspberry Pi |
+| [`firmware/`](firmware/) | The programs that the computers in these examples run with no operating system under them, and what it takes to write another: for the RISC-V computer module, in `firmware/pi/` for the Raspberry Pi, and in `firmware/esp32/` for the ESP32 |
 
 The pages in [`docs/`](../docs/README.md) have the rest: the
 [browser UI](../docs/ui.md), [computers](../docs/computers.md), the
-[Raspberry Pi](../docs/raspberry-pi.md), and [chip specs](../docs/chip-specs.md)
-like the one in `hex_display`.
+[Raspberry Pi](../docs/raspberry-pi.md), the [ESP32](../docs/esp32.md), and
+[chip specs](../docs/chip-specs.md) like the one in `hex_display`.

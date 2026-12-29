@@ -261,6 +261,16 @@ def test_save_file_writes_the_project_back(server):
     assert hb.load(project).save() == s.save()
 
 
+def test_the_project_file_is_named_by_its_whole_path(serve, tmp_path):
+    # However it was named to the server: a page tells one project from
+    # another by it, and every directory may have a board.json.
+    s = hb.attach(serve("board.json", "--new", "--paused", cwd=tmp_path))
+    project = str(tmp_path / "board.json")
+    assert s.state()["file"] == project
+    assert s.command("save_file") == {"file": project}
+    assert pathlib.Path(project).is_file()
+
+
 def test_a_project_that_cannot_be_written_is_not_said_to_be_saved(serve, tmp_path):
     project = tmp_path / "board.json"
     s = hb.attach(serve(project, "--new"))

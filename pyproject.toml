@@ -37,6 +37,13 @@ cache-keys = [
     { file = "third-party/build-qemu.sh" },
     { file = "crates/highball-cosim/qemu/bridge.c" },
     { env = "HIGHBALL_BUILD_QEMU" },
+    # And Espressif's QEMU, for an ESP32: which one, with which bridge and
+    # which patches, and whether at all.
+    { file = "third-party/QEMU_ESP32_VERSION" },
+    { file = "third-party/build-qemu-esp32.sh" },
+    { file = "crates/highball-cosim/qemu/esp32/bridge.c" },
+    { file = "crates/highball-cosim/qemu/esp32/*.patch" },
+    { env = "HIGHBALL_BUILD_QEMU_ESP32" },
 ]
 
 [tool.pytest.ini_options]

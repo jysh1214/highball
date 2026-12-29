@@ -487,6 +487,7 @@ mod tests {
     use super::super::footprint::Footprint;
     use super::super::{Net, Pad, Part};
     use super::*;
+    use crate::project::ESP32_ANTENNA;
 
     fn part(id: &str, footprint: Footprint, nets: &[Option<usize>]) -> Part {
         Part {
@@ -750,6 +751,11 @@ mod tests {
             Footprint::Terminal,
             Footprint::Header { pins: 3 },
             Footprint::Header2 { pins: 40 },
+            Footprint::Sockets {
+                pins: 38,
+                width: 10,
+                antenna: ESP32_ANTENNA,
+            },
         ];
         let parts = (0..4 * kinds.len()).map(|i| part(&format!("P{i}"), kinds[i / 4], &[]));
         let input = Input {

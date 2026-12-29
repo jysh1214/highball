@@ -1,6 +1,6 @@
 [package]
 name = "highball-cosim"
-description = "Runs the processors of highball's computer modules in the Spike RISC-V simulator, in step with the board"
+description = "Runs the processors of the computers on highball's board in step with it: a computer module in the Spike RISC-V simulator, a Raspberry Pi and an ESP32 in QEMU"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

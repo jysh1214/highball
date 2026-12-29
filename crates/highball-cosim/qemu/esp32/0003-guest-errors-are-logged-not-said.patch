@@ -1,0 +1,243 @@
+What firmware gets wrong is not for QEMU to shout about.
+
+Where a program reads the serial port when nothing has arrived, writes to
+it when it is full, or does the like to the I2C controller, the interrupt
+matrix or the RSA accelerator, Espressif's devices say so on QEMU's standard
+error, every time. So does the frame buffer that this QEMU has at an address
+where an ESP32 has nothing. A program that does it in a loop (and to read the
+serial port's data register without first asking whether there is anything
+is an easy thing to write) has QEMU print sixty megabytes a second, into a
+file that highball keeps for what QEMU has to say for itself, and run eight
+times slower for the printing. The chip itself says nothing: such a read
+gives a byte of no meaning and that is all.
+
+With this patch they are logged as QEMU's own devices log such things:
+under -d guest_errors (or -d unimp, for what the device does not do), and
+otherwise not at all. That goes too for what the flash encryption says of
+eFuses with settings that it does not know, whenever a program has them read
+again, and for the one warning of QEMU's own that a program can bring about:
+it comes when the SD host is told to fetch its orders from its own registers.
+
+--- a/hw/char/esp32_uart.c
++++ b/hw/char/esp32_uart.c
+@@ -96,7 +96,8 @@
+     case A_UART_FIFO:
+         if (s->rx_cnt == 0 && s->rx_rd == s->rx_wr) {
+             r = 0xEE;
+-            error_report("esp_uart: read UART FIFO while it is empty");
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "esp_uart: read UART FIFO while it is empty\n");
+         } else {
+             /* After an overflow the pointers differ while the count is 0. Reads
+              * still advance, which IDF's ESP32 FIFO reset relies on.
+@@ -150,7 +151,8 @@
+     switch (addr) {
+     case A_UART_FIFO:
+         if (fifo8_num_free(&s->tx_fifo) == 0) {
+-            error_report("esp_uart: write to UART FIFO while it is full");
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "esp_uart: write to UART FIFO while it is full\n");
+         } else {
+             fifo8_push(&s->tx_fifo, (uint8_t) (value & 0xff));
+             uart_transmit(NULL, G_IO_OUT, s);
+@@ -228,7 +230,8 @@
+ 
+     default:
+         if (addr > sizeof(s->reg)) {
+-            error_report("esp_uart: write to addr=0x%x out of bounds\n", (uint32_t) addr);
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "esp_uart: write to addr=0x%x out of bounds\n", (uint32_t) addr);
+         } else {
+             s->reg[addr / 4] = value;
+         }
+--- a/hw/display/esp_rgb.c
++++ b/hw/display/esp_rgb.c
+@@ -17,6 +17,7 @@
+ #include "hw/display/esp_rgb.h"
+ #include "ui/console.h"
+ #include "qemu/error-report.h"
++#include "qemu/log.h"
+ #include "sysemu/dma.h"
+ 
+ #define RGB_WARNING 1
+@@ -43,7 +44,7 @@
+             );
+             break;
+         default:
+-            warn_report("[ESP RGB] Invalid %d bpp value", s->bpp);
++            qemu_log_mask(LOG_GUEST_ERROR, "[ESP RGB] Invalid %d bpp value\n", s->bpp);
+             return;
+     }
+     surface->flags = QEMU_ALLOCATED_FLAG;
+@@ -95,7 +96,8 @@
+ 
+         default:
+ #if RGB_WARNING
+-            warn_report("[ESP RGB] Unsupported read to 0x%lx", (unsigned long) addr);
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "[ESP RGB] Unsupported read to 0x%lx\n", (unsigned long) addr);
+ #endif
+             break;
+     }
+@@ -165,7 +167,8 @@
+ 
+         default:
+ #if RGB_WARNING
+-            warn_report("[ESP RGB] Unsupported write to 0x%lx (%08lx)", (unsigned long) addr, (unsigned long) value);
++            qemu_log_mask(LOG_GUEST_ERROR, "[ESP RGB] Unsupported write to 0x%lx (%08lx)\n",
++                          (unsigned long) addr, (unsigned long) value);
+ #endif
+             break;
+     }
+@@ -204,7 +207,7 @@
+         } else {
+             s->update_area = false;
+ #if RGB_WARNING
+-            warn_report("[ESP RGB] Invalid color content address or length");
++            qemu_log_mask(LOG_GUEST_ERROR, "[ESP RGB] Invalid color content address or length\n");
+ #endif
+             return;
+         }
+@@ -228,7 +231,7 @@
+         }
+ #if RGB_WARNING
+         else {
+-            warn_report("[ESP RGB] Invalid drawing area");
++            qemu_log_mask(LOG_GUEST_ERROR, "[ESP RGB] Invalid drawing area\n");
+         }
+ #endif
+ 
+--- a/hw/i2c/esp32_i2c.c
++++ b/hw/i2c/esp32_i2c.c
+@@ -59,7 +59,8 @@
+         return esp32_i2c_get_status_reg(s);
+     case A_I2C_FIFO_DATA: {
+         if (fifo8_num_used(&s->rx_fifo) == 0) {
+-            error_report("esp32_i2c: read I2C FIFO while it is empty");
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "esp32_i2c: read I2C FIFO while it is empty\n");
+             return 0xee;
+         }
+         uint8_t res = fifo8_pop(&s->rx_fifo);
+@@ -103,7 +104,7 @@
+     switch(addr) {
+     case A_I2C_CTR:
+         if (FIELD_EX32(value, I2C_CTR, MS_MODE) != 1) {
+-            error_report("esp32_i2c: slave mode not implemented");
++            qemu_log_mask(LOG_UNIMP, "esp32_i2c: slave mode not implemented\n");
+         }
+         if (FIELD_EX32(value, I2C_CTR, TRANS_START)) {
+             esp32_i2c_do_transaction(s);
+@@ -113,7 +114,7 @@
+         break;
+     case A_I2C_FIFO_CONF:
+         if (FIELD_EX32(value, I2C_FIFO_CONF, NONFIFO_EN)) {
+-            error_report("esp32_i2c: APB mode not implemented");
++            qemu_log_mask(LOG_UNIMP, "esp32_i2c: APB mode not implemented\n");
+         }
+         if (FIELD_EX32(value, I2C_FIFO_CONF, RX_FIFO_RST)) {
+             fifo8_reset(&s->rx_fifo);
+@@ -124,7 +125,8 @@
+         break;
+     case A_I2C_FIFO_DATA:
+         if (fifo8_num_free(&s->tx_fifo) == 0) {
+-            error_report("esp32_i2c: write to I2C TX FIFO while it is full");
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "esp32_i2c: write to I2C TX FIFO while it is full\n");
+         } else {
+             fifo8_push(&s->tx_fifo, value);
+         }
+@@ -213,7 +215,8 @@
+                 size_t length = FIELD_EX32(cmd, I2C_CMD, BYTE_NUM);
+                 for (size_t nbytes = 0; nbytes < length; ++nbytes) {
+                     if (fifo8_num_free(&s->rx_fifo) == 0) {
+-                        error_report("esp32_i2c: RX FIFO overflow");
++                        qemu_log_mask(LOG_GUEST_ERROR,
++                                      "esp32_i2c: RX FIFO overflow\n");
+                     } else {
+                         uint8_t data = i2c_recv(s->bus);
+                         fifo8_push(&s->rx_fifo, data);
+@@ -232,7 +235,8 @@
+                 stop_or_end = true;
+                 break;
+             default:
+-                error_report("esp32_i2c: Invalid command %d opcode %d", i_cmd, opcode);
++                qemu_log_mask(LOG_GUEST_ERROR,
++                              "esp32_i2c: Invalid command %d opcode %d\n", i_cmd, opcode);
+                 break;
+         }
+         s->cmd_reg[i_cmd] = FIELD_DP32(s->cmd_reg[i_cmd], I2C_CMD, DONE, 1);
+--- a/hw/misc/esp32_flash_enc.c
++++ b/hw/misc/esp32_flash_enc.c
+@@ -231,11 +231,12 @@
+     s->efuse_encrypt_enabled = (ctpop32(efuse->efuse_rd.blk0_d0.flash_crypt_cnt) % 2) == 1;
+     uint32_t flash_crypt_config = efuse->efuse_rd.blk0_d5.flash_crypt_config;
+     if (s->efuse_encrypt_enabled && flash_crypt_config != 0xf) {
+-        qemu_log("%s: Unsupported value of flash_crypt_config: 0x%x\n", __func__, flash_crypt_config);
++        qemu_log_mask(LOG_UNIMP, "%s: Unsupported value of flash_crypt_config: 0x%x\n",
++                      __func__, flash_crypt_config);
+     }
+     if (efuse->efuse_rd.blk0_d6.coding_scheme != 0) {
+-        qemu_log("%s: Unsupported value of coding_scheme: 0x%x\n",
+-                 __func__, efuse->efuse_rd.blk0_d6.coding_scheme);
++        qemu_log_mask(LOG_UNIMP, "%s: Unsupported value of coding_scheme: 0x%x\n",
++                      __func__, efuse->efuse_rd.blk0_d6.coding_scheme);
+     }
+     /* Copy the key */
+     memcpy(s->efuse_key, &efuse->efuse_rd.blk1[0], sizeof(s->efuse_key));
+--- a/hw/misc/esp32_rsa.c
++++ b/hw/misc/esp32_rsa.c
+@@ -58,11 +58,13 @@
+     copy_reversed(temp_buffer, n_bytes, mem_u8, n_bytes);
+     gcry_error_t err = gcry_mpi_scan(out, GCRYMPI_FMT_USG, temp_buffer, n_bytes, &scanned);
+     if (err) {
+-        fprintf(stderr, "%s: gcry_mpi_scan failed with error: %s (%d)", __func__, gcry_strerror(err), err);
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: gcry_mpi_scan failed with error: %s (%d)\n",
++                      __func__, gcry_strerror(err), err);
+         return false;
+     }
+     if (scanned != n_bytes) {
+-        fprintf(stderr, "%s: gcry_mpi_scan scanned %zu, expected %zu", __func__, scanned, n_bytes);
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: gcry_mpi_scan scanned %zu, expected %zu\n",
++                      __func__, scanned, n_bytes);
+         return false;
+     }
+     return true;
+@@ -78,7 +80,8 @@
+     unsigned char temp_buffer[ESP32_RSA_MEM_BLK_SIZE] = {};
+     gcry_error_t err = gcry_mpi_print(GCRYMPI_FMT_USG, temp_buffer, ESP32_RSA_MEM_BLK_SIZE, &written, in);
+     if (err) {
+-        fprintf(stderr, "%s: gcry_mpi_print failed with error: %s (%d)", __func__, gcry_strerror(err), err);
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: gcry_mpi_print failed with error: %s (%d)\n",
++                      __func__, gcry_strerror(err), err);
+         return false;
+     }
+     copy_reversed(mem_u8, ESP32_RSA_MEM_BLK_SIZE, temp_buffer, written);
+--- a/hw/xtensa/esp32_intc.c
++++ b/hw/xtensa/esp32_intc.c
+@@ -88,7 +88,8 @@
+ {
+     int source_index = addr / sizeof(uint32_t);
+     if (source_index >= ESP32_INT_MATRIX_INPUTS * ESP32_CPU_COUNT) {
+-        error_report("%s: source_index %d out of range", __func__, source_index);
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: source_index %d out of range\n",
++                      __func__, source_index);
+         return NULL;
+     }
+     *cpu = source_index / ESP32_INT_MATRIX_INPUTS;
+--- a/system/memory.c
++++ b/system/memory.c
+@@ -551,9 +551,10 @@
+     if (mr->dev && !mr->disable_reentrancy_guard &&
+         !mr->ram_device && !mr->ram && !mr->rom_device && !mr->readonly) {
+         if (mr->dev->mem_reentrancy_guard.engaged_in_io) {
+-            warn_report_once("Blocked re-entrant IO on MemoryRegion: "
+-                             "%s at addr: 0x%" HWADDR_PRIX,
+-                             memory_region_name(mr), addr);
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "Blocked re-entrant IO on MemoryRegion: "
++                          "%s at addr: 0x%" HWADDR_PRIX "\n",
++                          memory_region_name(mr), addr);
+             return MEMTX_ACCESS_ERROR;
+         }
+         mr->dev->mem_reentrancy_guard.engaged_in_io = true;
