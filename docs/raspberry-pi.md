@@ -66,9 +66,11 @@ adds.
 | `HIGHBALL_QEMU=/path/to/qemu-system-aarch64` | running | Uses that QEMU, in preference to the one that was built with highball. It has to have the bridge in it |
 
 A `HIGHBALL_QEMU` that names no file is an error, not a reason to look
-further. A QEMU whose bridge is older than this highball is refused when a
-Pi starts, with a message that says so. To leave the build out for good,
-say so once in `.cargo/config.toml`: `HIGHBALL_BUILD_QEMU = "0"` under
+further. A QEMU whose bridge does not talk the way this highball does is
+refused when a Pi starts, with a message that says so. One that does, and is
+only older, is not: it runs without what has been repaired in the bridge
+since, so build it again when highball changes. To leave the build out for
+good, say so once in `.cargo/config.toml`: `HIGHBALL_BUILD_QEMU = "0"` under
 `[env]`.
 
 This has been run with QEMU 11.2.0, on Linux, on x86-64.

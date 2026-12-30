@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use highball_cosim::qemu::{Emulator, Qemu};
+use highball_cosim::qemu::{Boot, Emulator, Qemu};
 use highball_cosim::spike::Spike;
 use highball_cosim::{Host, esp32};
 use serde_json::{Value as Json, json};
@@ -1706,6 +1706,80 @@ fn a_raspberry_pi_reads_its_pins_at_the_same_moments_however_time_is_cut() {
 }
 
 #[test]
+fn a_raspberry_pi_sees_in_the_next_slice_what_the_last_instruction_of_one_did_to_a_pin() {
+    if !qemu() {
+        return;
+    }
+    // The program turns GPIO17 over 5100 times, each time one instruction
+    // later in a slice of its time than the time before, and a wire takes
+    // that to GPIO27. GPIO18 says of every change whether GPIO27 has
+    // followed by the thousandth instruction after it.
+    let ways = each_at_once(&[WHOLE, EVERY_SLICE, ODD], |cut| {
+        let mut host = pi_board("tests/firmware/pi/sweep.elf");
+        for request in [
+            json!({"cmd": "connect", "a": "PI1.GPIO17", "b": "PI1.GPIO27"}),
+            json!({"cmd": "watch", "target": "PI1.GPIO18", "name": "followed"}),
+        ] {
+            ok(&mut host, request);
+        }
+        play(&mut host, &[], 77 * MS, cut);
+        assert_eq!(console(&mut host, "PI1"), "sweep\r\ndone\r\n");
+        let changes = changes_of(&mut host, "led");
+        (changes, changes_of(&mut host, "followed"))
+    });
+    for (changes, followed) in &ways {
+        // (The last is that the Pi has switched itself off.)
+        assert_eq!(levels_of(changes), format!("L0{}Z", "10".repeat(2550)));
+        let mut at_an_end = 0;
+        for (made, _) in &changes[2..5102] {
+            // It has if the slice that the change was made in is over by
+            // then, and a slice's last instruction ends with the slice.
+            let over = made.div_ceil(SLICE) < (made + US).div_ceil(SLICE);
+            let said = followed.iter().rfind(|(time, _)| *time <= made + 2 * US);
+            assert_eq!(said.unwrap().1 == "1", over, "made at {made} ps");
+            at_an_end += u32::from(made % SLICE == 0);
+        }
+        assert_eq!(at_an_end, 1);
+    }
+    assert!(ways.iter().all(|way| *way == ways[0]));
+}
+
+/// A Raspberry Pi's machine with no board around it, for what a board does
+/// not show.
+fn pi_without_a_board(elf: &str) -> Emulator {
+    let boot = Boot {
+        kernel: top().join(elf),
+        dtb: None,
+        initrd: None,
+        bootargs: String::new(),
+        sd: None,
+    };
+    Emulator::start(&Qemu::locate().unwrap(), &boot).unwrap()
+}
+
+#[test]
+fn a_raspberry_pi_stops_at_the_end_of_the_slice_in_which_a_pin_changed() {
+    if !qemu() {
+        return;
+    }
+    // It is told to run for five seconds. If the last instruction of a slice
+    // made the change, it stops before the next one. (The second program is
+    // here for the changes it makes after two seconds, of which the
+    // nanoseconds take more than 31 bits.)
+    for (elf, until) in [
+        ("tests/firmware/pi/sweep.elf", 76 * MS),
+        ("examples/firmware/pi/blink.elf", 2300 * MS),
+    ] {
+        let mut pi = pi_without_a_board(elf);
+        while pi.time() * NS < until {
+            let ran = pi.run(5000 * MS / NS, 0);
+            let changed = ran.changes[0].0 * NS;
+            assert_eq!(ran.time * NS, changed.next_multiple_of(SLICE), "{elf}");
+        }
+    }
+}
+
+#[test]
 fn what_is_typed_at_a_raspberry_pi_arrives_at_the_same_moments_however_time_is_cut() {
     if !qemu() {
         return;
@@ -2473,8 +2547,8 @@ fn play(host: &mut Host, acts: &[(u64, Json)], until: u64, cut: &[u64]) {
 const NS: u64 = 1_000;
 const US: u64 = 1_000 * NS;
 const MS: u64 = 1_000 * US;
-/// A slice of an ESP32's time, of which each of its two processors has
-/// every other one: the first processor the first.
+/// A slice of a Raspberry Pi's time, and of an ESP32's, of which each of its
+/// two processors has every other one: the first processor the first.
 const SLICE: u64 = 5 * US;
 
 /// Ways of cutting time into steps: in one piece, in slices of 5 us, and

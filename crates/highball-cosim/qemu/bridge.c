@@ -67,9 +67,10 @@
  *
  * Times are nanoseconds of the machine's clock, which is cut into slices
  * of equal length from its start. The machine stops when it gets to
- * <until>, or at the end of the slice in which its pins first changed,
- * whichever is sooner. <levels> is what the board presents on GPIO0 to
- * GPIO27, read for the whole of the run. A board that only ever says to
+ * <until>, or at the end of the slice in which its pins first changed
+ * (which is the moment itself, if the last instruction of a slice changed
+ * them), whichever is sooner. <levels> is what the board presents on GPIO0
+ * to GPIO27, read for the whole of the run. A board that only ever says to
  * run to the end of a slice has a machine that only ever stops between
  * slices, and so one that reads its pins at the same moments however the
  * board's own time was cut up.
@@ -270,7 +271,14 @@ static void hb_tell_pins(HighballState *s)
     g_string_append_printf(s->report, "o %" PRId64 " %x %x %x %x\n",
                            time, now[0], now[1], now[2], now[3]);
     if (!timer_pending(s->slice)) {
-        timer_mod(s->slice, (time / HB_SLICE_NS + 1) * HB_SLICE_NS);
+        /* The end of the slice it happened in. The last instruction of a
+         * slice ends with the slice, and what it does is of that slice
+         * and not of the next: the stop is then at this very moment,
+         * before anything else runs. (Were it a slice later, the board
+         * would hear of the change there, or here if it happened to have
+         * said to stop here: and the Pi would read the board's answer a
+         * slice later in the one case than in the other.) */
+        timer_mod(s->slice, QEMU_ALIGN_UP(time, HB_SLICE_NS));
     }
 }
 
