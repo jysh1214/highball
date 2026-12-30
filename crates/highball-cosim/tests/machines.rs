@@ -1787,7 +1787,8 @@ fn a_raspberry_pi_that_sleeps_stops_where_it_is_told_to() {
     // The clock of a machine that sleeps skips to the next timer, be it the
     // one that wakes it or the one that stops it, and no further. It has gone
     // further by chance: once in some thousands of stops, with eight of them
-    // at work at once.
+    // at work at once. (On a computer with few processors it was rarer, and
+    // this test did not always see it.)
     let elsewhere = each_at_once(&[(); 8], |()| {
         let mut pi = pi_without_a_board("tests/firmware/pi/doze.elf");
         let stops = (1..=20_000).map(|slice| slice * SLICE / NS);
@@ -1817,6 +1818,14 @@ fn a_raspberry_pi_that_goes_off_at_the_moment_of_a_stop_is_off() {
             ran = pi.run(ran.time + step, end - soonest.time);
         }
         assert_eq!((ran.time, ran.over), (end, Some(Over::Off)));
+    }
+    // One that starts again at such a moment does that, and is not off. Told
+    // to stop a nanosecond sooner, it is not over yet.
+    let again = "tests/firmware/pi/restart.elf";
+    let end = pi_without_a_board(again).run(MS / NS, 0).time;
+    for (until, over) in [(end, Some(Over::Reboot)), (end - 1, None)] {
+        let ran = pi_without_a_board(again).run(until, 0);
+        assert_eq!((ran.time, ran.over), (until, over));
     }
 }
 

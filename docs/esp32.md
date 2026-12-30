@@ -77,9 +77,11 @@ QEMU by hand, afterwards, or says what is still missing:
 | `HIGHBALL_QEMU_ESP32=/path/to/qemu-system-xtensa` | running | Uses that QEMU, in preference to the one that was built with highball. It has to have the bridge and the patches in it, and the ROM in `../share/qemu` from where it is: `third-party/build-qemu-esp32.sh WORK OUT` makes such a one in `OUT` |
 
 A `HIGHBALL_QEMU_ESP32` that names no file is an error, not a reason to
-look further. A QEMU without the bridge, with a bridge of another age than
-this highball, or without the ROM is refused when an ESP32 starts, with a
-message that says which. With no QEMU at all it says `an ESP32 runs in
+look further. A QEMU without the bridge, with one that does not talk the way
+this highball does, or without the ROM is refused when an ESP32 starts, with
+a message that says which. One that is only older is not refused: it runs
+without what has been repaired in the bridge and the patches since, so build
+it again when highball changes. With no QEMU at all it says `an ESP32 runs in
 Espressif's QEMU, with a device of highball's built into it, and there is
 none`, and how to come by one. To leave the build out for good, say so once
 in `.cargo/config.toml`: `HIGHBALL_BUILD_QEMU_ESP32 = "0"` under `[env]`.
