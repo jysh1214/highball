@@ -23,8 +23,9 @@
  * bridge stops everything (it holds QEMU's lock while it waits) and
  * reports to the board. A sleeping machine stops there too, because the
  * skip goes no further than the next timer, and this one is the next.
- * QEMU is started with -S, its processors held, and the bridge lets the
- * first of them go itself.
+ * (It would go further now and then, if the bridge did not see to it: see
+ * hb_is_idle().) QEMU is started with -S, its processors held, and the
+ * bridge lets the first of them go itself.
  *
  * One processor. A Pi has four, and QEMU runs them in turn, a share of
  * instructions each. But other threads of QEMU cut a turn short whenever
@@ -77,11 +78,14 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/accel.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
+#include "accel/accel-cpu-ops.h"
+#include "accel/accel-ops.h"
 #include "exec/icount.h"
 #include "hw/core/cpu.h"
 #include "hw/core/irq.h"
@@ -537,6 +541,28 @@ static void hb_screen(HighballState *s)
 
 /* ----------------------------------------------------------------- time */
 
+/* QEMU's main loop skips to the next timer when every processor sleeps.
+ * This is what it asks about one that does: whether the clock is up to
+ * date with it.
+ *
+ * A processor goes to sleep without QEMU's lock, and only afterwards is
+ * the clock told of the instructions that it executed since the clock was
+ * last read. A main loop that looks in between, as it now and then does,
+ * works out the way to the next timer from a clock that is slow. With
+ * those instructions counted as well the clock is past the timer, by as
+ * many nanoseconds: the machine wakes late, or stops where nobody said to,
+ * and on the next run it does not. So a processor does not count as asleep
+ * while there are instructions of its to count. (The skip is not lost for
+ * that: the main loop is woken again once they have been.) */
+static bool hb_is_idle(CPUState *cpu)
+{
+    /* That it sleeps was read before this; the clock is read after it. */
+    smp_rmb();
+    return qatomic_load_acquire(&cpu->icount_budget) == 0;
+}
+
+static void hb_bite(void *opaque);
+
 /* Stop: tell the board how far the machine got and what its pins did on
  * the way, then do as it says until it says to run on. Everything of QEMU
  * waits meanwhile, since whoever calls this holds its lock. */
@@ -550,6 +576,13 @@ static void hb_stop(void *opaque)
 
     timer_del(s->slice);
     timer_del(s->lease);
+    /* If the watchdog runs out at this very moment the machine is over, and
+     * does not stop first: which of the two timers QEMU comes to first goes
+     * by which was set first, and that by how the board cuts time up. */
+    if (timer_pending(s->bite) &&
+        timer_expired(s->bite, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))) {
+        hb_bite(s);
+    }
     g_string_append_printf(s->report, "t %" PRId64 " %d\n",
                            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
                            chr ? qemu_chr_be_can_write(chr) : 0);
@@ -661,6 +694,7 @@ static void hb_begin(void *opaque)
                      " the processors itself, when the board says so");
         _exit(1);
     }
+    ACCEL_GET_CLASS(current_accel())->ops->cpu_thread_is_idle = hb_is_idle;
     hb_stop(s);
     vm_start();
     /* The other processors stay as they are. (Whoever would run them is

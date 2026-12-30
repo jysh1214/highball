@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use highball_cosim::qemu::{Boot, Emulator, Qemu};
+use highball_cosim::qemu::{Boot, Emulator, Over, Qemu};
 use highball_cosim::spike::Spike;
 use highball_cosim::{Host, esp32};
 use serde_json::{Value as Json, json};
@@ -1776,6 +1776,47 @@ fn a_raspberry_pi_stops_at_the_end_of_the_slice_in_which_a_pin_changed() {
             let changed = ran.changes[0].0 * NS;
             assert_eq!(ran.time * NS, changed.next_multiple_of(SLICE), "{elf}");
         }
+    }
+}
+
+#[test]
+fn a_raspberry_pi_that_sleeps_stops_where_it_is_told_to() {
+    if !qemu() {
+        return;
+    }
+    // The clock of a machine that sleeps skips to the next timer, be it the
+    // one that wakes it or the one that stops it, and no further. It has gone
+    // further by chance: once in some thousands of stops, with eight of them
+    // at work at once.
+    let elsewhere = each_at_once(&[(); 8], |()| {
+        let mut pi = pi_without_a_board("tests/firmware/pi/doze.elf");
+        let stops = (1..=20_000).map(|slice| slice * SLICE / NS);
+        stops
+            .filter(|until| pi.run(*until, 0).time != *until)
+            .count()
+    });
+    assert_eq!(elsewhere, [0; 8]);
+}
+
+#[test]
+fn a_raspberry_pi_that_goes_off_at_the_moment_of_a_stop_is_off() {
+    if !qemu() {
+        return;
+    }
+    // The program switches the Pi off as many instructions later as the
+    // levels on its pins say, so that it can be made to happen where a slice
+    // ends, and where the machine stops anyway.
+    let off = "tests/firmware/pi/off.elf";
+    let soonest = pi_without_a_board(off).run(MS / NS, 0);
+    assert_eq!(soonest.over, Some(Over::Off));
+    let end = soonest.time.next_multiple_of(SLICE / NS);
+    for step in [end, SLICE / NS] {
+        let mut pi = pi_without_a_board(off);
+        let mut ran = pi.run(step, end - soonest.time);
+        while ran.over.is_none() && ran.time < end {
+            ran = pi.run(ran.time + step, end - soonest.time);
+        }
+        assert_eq!((ran.time, ran.over), (end, Some(Over::Off)));
     }
 }
 
